@@ -1,0 +1,1 @@
+{"model":"lfm3-vl:2b","messages":[{"role":"user","content":"请用一句话解释为什么天空是蓝色的。"}],"stream":false,"think":false,"options":{"temperature":0.1,"top_k":50,"top_p":1.0,"repeat_penalty":1.1,"repeat_last_n":-1,"seed":42,"num_predict":80}}

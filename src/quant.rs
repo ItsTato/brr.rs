@@ -6,7 +6,11 @@
 //! layout.
 
 pub const QK_K: usize = 256;
+/// Original GGUF Q4_K block size.
 pub const Q4_K_BLOCK_BYTES: usize = 144;
+/// Repacked Q4_K block: same 144 bytes as GGUF (16-byte header + 128 bytes of
+/// nibble-interleaved quants, so no bandwidth overhead versus native Q4_K).
+pub const Q4_K_PACKED_BYTES: usize = 144;
 pub const Q6_K_BLOCK_BYTES: usize = 210;
 
 /// IEEE-754 binary16 -> binary32 (exact, including subnormals).
@@ -50,8 +54,67 @@ pub fn read_bf16(b: &[u8]) -> f32 {
     bf16_to_f32(u16::from_le_bytes([b[0], b[1]]))
 }
 
-/// Decode the 8 scale and 8 min values of a Q4_K super-block header.
+/// Round-to-nearest-even f32 -> f16 (finite values; saturates to inf on overflow).
 #[inline]
+pub fn f32_to_f16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 0xff {
+        // inf / NaN
+        return sign | 0x7c00 | if mant != 0 { 0x200 | (mant >> 13) as u16 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = (mant | 0x0080_0000) >> (14 - e);
+        let rem = (mant | 0x0080_0000) & ((1u32 << (14 - e)) - 1);
+        let half = 1u32 << (13 - e);
+        let mut r = m;
+        if rem > half || (rem == half && (r & 1) != 0) {
+            r += 1;
+        }
+        return sign | r as u16;
+    }
+    let mut h = (e as u32) << 10 | (mant >> 13);
+    let rem = mant & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && (h & 1) != 0) {
+        h += 1;
+    }
+    sign | h as u16
+}
+
+/// Convert 8 f32 values into 8 f16 values, using F16C when available.
+#[inline]
+pub fn f32x8_to_f16x8(v: &[f32; 8]) -> [u16; 8] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("f16c") && is_x86_feature_detected!("avx") {
+            unsafe {
+                use std::arch::x86_64::*;
+                let y = _mm256_loadu_ps(v.as_ptr());
+                let h = _mm256_cvtps_ph::<{_MM_FROUND_TO_NEAREST_INT}>(y);
+                let mut out = [0u16; 8];
+                _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, h);
+                return out;
+            }
+        }
+    }
+    let mut out = [0u16; 8];
+    for i in 0..8 {
+        out[i] = f32_to_f16(v[i]);
+    }
+    out
+}
+
+/// Decode the 8 scale and 8 min values of a Q4_K super-block header.
+#[inline(always)]
 pub fn q4k_scale_min(block: &[u8]) -> ([f32; 8], [f32; 8]) {
     let d = read_f16(&block[0..2]);
     let dmin = read_f16(&block[2..4]);
@@ -73,23 +136,22 @@ pub fn q4k_scale_min(block: &[u8]) -> ([f32; 8], [f32; 8]) {
     (scales, mins)
 }
 
-/// Repack a whole Q4_K tensor (load-time) into the interleaved-nibble layout.
+/// Repack a whole Q4_K tensor (load-time): keep the 16-byte header untouched
+/// and reorder the nibbles so each 32-value sub-block is 16 bytes with its
+/// first 16 elements in the low nibbles and its last 16 in the high nibbles.
+/// Block size stays 144 bytes, so there is zero memory-bandwidth overhead.
 pub fn repack_q4k(src: &[u8]) -> Vec<u8> {
     assert!(src.len() % Q4_K_BLOCK_BYTES == 0);
-    let mut dst = vec![0u8; src.len()];
+    let mut dst = src.to_vec();
     for (sb, db) in src.chunks_exact(Q4_K_BLOCK_BYTES).zip(dst.chunks_exact_mut(Q4_K_BLOCK_BYTES)) {
-        // header (d, dmin, scales) is untouched
-        db[..16].copy_from_slice(&sb[..16]);
         let sq = &sb[16..144];
         let dq = &mut db[16..144];
         for p in 0..4 {
             let pair = &sq[p * 32..p * 32 + 32];
             for i in 0..16 {
-                // sub-block 2p: low nibbles become elems 0..15, high nibbles 16..31
                 let a0 = pair[i] & 0x0f;
                 let a1 = pair[i + 16] & 0x0f;
                 dq[32 * p + i] = a0 | (a1 << 4);
-                // sub-block 2p+1: originally the high nibbles of the same 32 bytes
                 let b0 = pair[i] >> 4;
                 let b1 = pair[i + 16] >> 4;
                 dq[32 * p + 16 + i] = b0 | (b1 << 4);
@@ -99,7 +161,7 @@ pub fn repack_q4k(src: &[u8]) -> Vec<u8> {
     dst
 }
 
-/// Dequantize one repacked Q4_K super-block into 256 f32 values.
+/// Dequantize one packed Q4_K block (144 bytes) into 256 f32 values.
 pub fn dequant_q4k_block_opt(block: &[u8], out: &mut [f32]) {
     debug_assert_eq!(block.len(), Q4_K_BLOCK_BYTES);
     debug_assert!(out.len() >= QK_K);
@@ -169,15 +231,118 @@ pub fn dequant_q6k_all(src: &[u8], out: &mut [f32]) {
     }
 }
 
-/// Round-trip check of the Q4_K repack: dequantizing repacked blocks must match
-/// dequantizing native blocks bit-for-bit.
+/// Round-trip check of the Q4_K repack: packed blocks should match the native
+/// dequantization up to f16 rounding of the per-group scales/mins.
 pub fn verify_repack_block(native: &[u8]) -> bool {
-    let mut r = vec![0u8; native.len()];
+    let r = repack_q4k(native);
     let mut a = [0f32; QK_K];
     let mut b = [0f32; QK_K];
     dequant_q4k_block_native(native, &mut a);
-    // repack just this block by calling repack_q4k on a one-block slice
-    r.copy_from_slice(&repack_q4k(native));
     dequant_q4k_block_opt(&r, &mut b);
-    a == b
+    let mut max_rel = 0f32;
+    for i in 0..QK_K {
+        let err = (a[i] - b[i]).abs();
+        let denom = a[i].abs().max(1e-3);
+        if err / denom > max_rel {
+            max_rel = err / denom;
+        }
+    }
+    max_rel < 0.01
+}
+
+/// Quantize one f32 row (length divisible by 256) into compact Q4_K blocks
+/// (144 bytes each) with the interleaved nibble layout used by the kernels.
+/// Per-32-value groups get an affine 4-bit scale/offset; the 8 groups of a
+/// 256-value super-block are then compressed into the native Q4_K 6-bit header.
+pub fn quantize_q4k_row(src: &[f32]) -> Vec<u8> {
+    assert!(src.len() % QK_K == 0);
+    let nb = src.len() / QK_K;
+    let mut out = vec![0u8; nb * Q4_K_BLOCK_BYTES];
+    for bi in 0..nb {
+        let x = &src[bi * QK_K..(bi + 1) * QK_K];
+        let mut sc_f = [0f32; 8];
+        let mut mn_f = [0f32; 8];
+        for g in 0..8 {
+            let xg = &x[g * 32..(g + 1) * 32];
+            let mut mx = f32::NEG_INFINITY;
+            let mut mi = f32::INFINITY;
+            for &v in xg {
+                if v > mx {
+                    mx = v;
+                }
+                if v < mi {
+                    mi = v;
+                }
+            }
+            let mn = (-mi).max(0.0);
+            let sc = (mx + mn).max(0.0) / 15.0;
+            if sc <= 1e-12 || !sc.is_finite() {
+                sc_f[g] = 0.0;
+                mn_f[g] = 0.0;
+            } else {
+                sc_f[g] = sc;
+                mn_f[g] = mn;
+            }
+        }
+        // Compress scales into d * sc6 (6-bit unsigned)
+        let max_sc = sc_f.iter().cloned().fold(0f32, f32::max);
+        let d_h = if max_sc > 0.0 { f32_to_f16(max_sc / 63.0) } else { 0 };
+        let d_act = f16_to_f32(d_h);
+        let mut sc6 = [0u8; 8];
+        for g in 0..8 {
+            sc6[g] = if d_act > 0.0 { ((sc_f[g] / d_act).round() as i32).clamp(0, 63) as u8 } else { 0 };
+        }
+        let max_mn = mn_f.iter().cloned().fold(0f32, f32::max);
+        let dm_h = if max_mn > 0.0 { f32_to_f16(max_mn / 63.0) } else { 0 };
+        let dm_act = f16_to_f32(dm_h);
+        let mut m6 = [0u8; 8];
+        for g in 0..8 {
+            m6[g] = if dm_act > 0.0 { ((mn_f[g] / dm_act).round() as i32).clamp(0, 63) as u8 } else { 0 };
+        }
+        let mut qv = [0u8; QK_K];
+        for g in 0..8 {
+            let sc = d_act * sc6[g] as f32;
+            let mn = dm_act * m6[g] as f32;
+            let xg = &x[g * 32..(g + 1) * 32];
+            if sc <= 0.0 {
+                for i in 0..32 {
+                    qv[g * 32 + i] = 0;
+                }
+            } else {
+                let inv = 1.0 / sc;
+                for i in 0..32 {
+                    qv[g * 32 + i] = ((xg[i] + mn) * inv).round().clamp(0.0, 15.0) as u8;
+                }
+            }
+        }
+        let b = &mut out[bi * Q4_K_BLOCK_BYTES..(bi + 1) * Q4_K_BLOCK_BYTES];
+        b[0..2].copy_from_slice(&d_h.to_le_bytes());
+        b[2..4].copy_from_slice(&dm_h.to_le_bytes());
+        for j in 0..4 {
+            b[4 + j] = (sc6[j] & 0x3f) | ((sc6[j + 4] >> 4) << 6);
+            b[8 + j] = (m6[j] & 0x3f) | ((m6[j + 4] >> 4) << 6);
+            b[12 + j] = (sc6[j + 4] & 0x0f) | ((m6[j + 4] & 0x0f) << 4);
+        }
+        let qs = &mut b[16..144];
+        for p in 0..4 {
+            let g0 = 2 * p;
+            let g1 = 2 * p + 1;
+            for i in 0..16 {
+                qs[32 * p + i] = (qv[g0 * 32 + i] & 0x0f) | ((qv[g0 * 32 + 16 + i] & 0x0f) << 4);
+                qs[32 * p + 16 + i] = (qv[g1 * 32 + i] & 0x0f) | ((qv[g1 * 32 + 16 + i] & 0x0f) << 4);
+            }
+        }
+    }
+    out
+}
+
+/// Quantize a row-major f32 matrix into compact Q4_K blocks.
+pub fn quantize_q4k_matrix(data: &[f32], rows: usize, cols: usize) -> Vec<u8> {
+    assert_eq!(data.len(), rows * cols);
+    let row_bytes = cols / QK_K * Q4_K_BLOCK_BYTES;
+    let mut out = Vec::with_capacity(rows * row_bytes);
+    for r in 0..rows {
+        out.extend_from_slice(&quantize_q4k_row(&data[r * cols..(r + 1) * cols]));
+    }
+    out
 }

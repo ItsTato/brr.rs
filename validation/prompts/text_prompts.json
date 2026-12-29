@@ -1,0 +1,107 @@
+{
+  "format": 1,
+  "model": "lfm3-vl:2b",
+  "description": "Text prompts for validating the LFM3-VL-2B inference engine (text-only path). Modes reference the same greedy/sampling settings as capture.py. 'num_predict' is used when think=false, 'num_predict_think' when think=true.",
+  "modes": [
+    {
+      "id": "greedy",
+      "think": false,
+      "runs": 2,
+      "check": "exact",
+      "options": {"temperature": 0, "top_k": 50, "top_p": 1.0, "repeat_penalty": 1.1, "repeat_last_n": -1}
+    },
+    {
+      "id": "greedy_think",
+      "think": true,
+      "runs": 2,
+      "check": "exact",
+      "options": {"temperature": 0, "top_k": 50, "top_p": 1.0, "repeat_penalty": 1.1, "repeat_last_n": -1}
+    },
+    {
+      "id": "greedy_pure",
+      "think": false,
+      "runs": 1,
+      "check": "exact",
+      "options": {"temperature": 0, "top_k": 50, "top_p": 1.0, "repeat_penalty": 1.0, "repeat_last_n": -1}
+    },
+    {
+      "id": "greedy_pure_think",
+      "think": true,
+      "runs": 1,
+      "check": "exact",
+      "options": {"temperature": 0, "top_k": 50, "top_p": 1.0, "repeat_penalty": 1.0, "repeat_last_n": -1}
+    },
+    {
+      "id": "sample",
+      "think": false,
+      "runs": 1,
+      "check": "reference",
+      "options": {"temperature": 0.1, "top_k": 50, "top_p": 1.0, "repeat_penalty": 1.1, "repeat_last_n": -1, "seed": 42}
+    },
+    {
+      "id": "sample_think",
+      "think": true,
+      "runs": 1,
+      "check": "reference",
+      "options": {"temperature": 0.1, "top_k": 50, "top_p": 1.0, "repeat_penalty": 1.1, "repeat_last_n": -1, "seed": 42}
+    }
+  ],
+  "prompts": [
+    {
+      "id": "factual_sky",
+      "category": "factual",
+      "description": "Simple factual question, one-word answer.",
+      "messages": [{"role": "user", "content": "What color is the sky on a clear sunny day? Answer in one word."}],
+      "num_predict": 16,
+      "num_predict_think": 96
+    },
+    {
+      "id": "general_planets",
+      "category": "factual",
+      "description": "General knowledge with two facts in one short sentence.",
+      "messages": [{"role": "user", "content": "Name the largest planet in our solar system and the planet closest to the Sun. Answer in one short sentence."}],
+      "num_predict": 48,
+      "num_predict_think": 128
+    },
+    {
+      "id": "math_bookstore",
+      "category": "math",
+      "description": "Small multi-step arithmetic word problem.",
+      "messages": [{"role": "user", "content": "A bookstore sells notebooks for $4 each and pens for $2 each. Mia buys 3 notebooks and 5 pens. How much does she pay in total? Show your steps, then give the final answer."}],
+      "num_predict": 128,
+      "num_predict_think": 192
+    },
+    {
+      "id": "instruction_primes",
+      "category": "instruction",
+      "description": "Strict output-format instruction (exactly three comma-separated primes > 10, nothing else).",
+      "messages": [{"role": "user", "content": "List exactly three prime numbers greater than 10, separated by commas, and nothing else."}],
+      "num_predict": 48,
+      "num_predict_think": 160
+    },
+    {
+      "id": "code_palindrome",
+      "category": "code",
+      "description": "Simple algorithm in Python, code-only output.",
+      "messages": [{"role": "user", "content": "Write a Python function `is_palindrome(s)` that returns True if `s` is a palindrome, else False. Output only the code in a single code block."}],
+      "num_predict": 144,
+      "num_predict_think": 256
+    },
+    {
+      "id": "multilingual_zh",
+      "category": "multilingual",
+      "description": "Non-English (Simplified Chinese) question; exercises multi-byte UTF-8 and CJK tokenization.",
+      "messages": [{"role": "user", "content": "请用一句话解释为什么天空是蓝色的。"}],
+      "num_predict": 80,
+      "num_predict_think": 160
+    },
+    {
+      "id": "long_summary",
+      "category": "long",
+      "description": "Long prompt (about 600 tokens) summarization; exceeds the 256-token sliding-window attention layers and exercises the long-context path.",
+      "messages": [{"role": "user", "content": "Honeybee colonies are often described as superorganisms, and the comparison is more than a metaphor. A single worker bee is a small, short-lived insect with a limited repertoire of behaviors, yet a colony of tens of thousands can regulate its temperature, allocate labor, build intricate wax combs, and choose a new home with a precision that looks almost deliberative.\n\nForaging is a useful place to start. When a scout finds a rich patch of flowers, she returns to the hive and performs a waggle dance on the vertical comb. The angle of the dance relative to gravity encodes the direction of the flowers relative to the sun, while the duration of the waggle phase encodes distance. Nearby recruits do not simply copy her; they may follow several dancers, weigh the advertised sites, and leave only after a threshold of excitement has been reached. The colony therefore samples the landscape through many independent scouts and concentrates its effort on the best patches it has found so far.\n\nNest-site selection follows a similar logic. When a colony outgrows its cavity, hundreds of scouts search for hollow trees and other suitable openings, then advertise their discoveries with dances of different intensities. Good sites attract more visitors, and once a site gathers a quorum of scouts, the swarm commits to it. The process is decentralized: no bee compares all the options, and no single leader gives the order to depart. Instead, positive feedback amplifies good choices while fatigue and competition dampen poor ones.\n\nTemperature control is another collective achievement. The brood nest is kept near thirty-five degrees Celsius even when the air outside is far colder or hotter. In cold weather, workers form a dense cluster and generate heat by shivering their flight muscles, with bees on the outside pressing inward and others rotating through the warm core. In hot weather, foragers collect water and spread it over the comb while others fan their wings to drive evaporation. During winter, the colony survives on stored honey, burning it slowly and shifting the cluster upward as the food beneath them is consumed.\n\nNone of these abilities requires a blueprint or a central planner. They emerge from local rules, chemical signals, vibration, and repeated interaction among individuals. That is why the honeybee is a favorite subject for biologists, computer scientists, and economists alike: the hive shows how small, noisy, partial decisions can add up to something remarkably coherent.\n\nSummarize the passage in three sentences or fewer."}],
+      "num_predict": 112,
+      "num_predict_think": 192
+    }
+  ]
+}

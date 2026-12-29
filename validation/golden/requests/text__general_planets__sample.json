@@ -1,0 +1,1 @@
+{"model":"lfm3-vl:2b","messages":[{"role":"user","content":"Name the largest planet in our solar system and the planet closest to the Sun. Answer in one short sentence."}],"stream":false,"think":false,"options":{"temperature":0.1,"top_k":50,"top_p":1.0,"repeat_penalty":1.1,"repeat_last_n":-1,"seed":42,"num_predict":48}}

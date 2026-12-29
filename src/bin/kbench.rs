@@ -31,8 +31,9 @@ fn main() {
         *v = ((s >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0;
     }
     let raw4 = g.tensor_bytes("blk.0.ffn_gate.weight").unwrap();
+    let native_row = 2048 / 256 * 144;
     let rb4 = 2048 / 256 * 144;
-    let rep = brr::quant::repack_q4k(&raw4[..rb4]);
+    let rep = brr::quant::repack_q4k(&raw4[..native_row]);
     let raw6 = g.tensor_bytes("token_embd.weight").unwrap();
     let row6 = &raw6[..2048 / 256 * 210];
     let xq4 = XQuant::new(&x, 1, 2048, true, false);
@@ -43,7 +44,7 @@ fn main() {
     for &threads in &[1usize, 2, 4, 8] {
         let nrows = 4096usize;
         // need 4096 rows of data; ffn_gate has 7680 rows => use slice of raw bytes
-        let mat = Mat::from_q4k_raw(nrows, 2048, &raw4[..nrows * rb4]);
+        let mat = Mat::from_q4k_raw(nrows, 2048, &raw4[..nrows * native_row]);
         let pool = brr::pool::Pool::new(threads);
         let mut y = vec![0f32; nrows];
         let _ = mat.matvec(&x, &mut y, &pool);
@@ -62,5 +63,121 @@ fn main() {
             nrows as f64 * rb4 as f64 * iters as f64 / dt / 1e9,
             nrows as f64 * 2048.0 * iters as f64 / dt / 1e9
         );
+    }
+
+    // Prefill GEMM throughput: 7680 rows x 2048 cols, t tokens
+    for &t in &[8usize, 64, 130] {
+        let rows = 256usize;
+        let mat = Mat::from_q4k_raw(rows, 2048, &raw4[..rows * native_row]);
+        let mut xm = vec![0f32; t * 2048];
+        let mut s2: u64 = 99;
+        for v in xm.iter_mut() {
+            s2 = s2.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *v = ((s2 >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0;
+        }
+        let pool = brr::pool::Pool::new(4);
+        let mut ym = vec![0f32; t * rows];
+        mat.matmul(&xm, t, &mut ym, &pool);
+        let iters = 20;
+        let t0 = std::time::Instant::now();
+        let mut sink = 0f32;
+        for _ in 0..iters {
+            mat.matmul(&xm, t, &mut ym, &pool);
+            sink += std::hint::black_box(ym[0]);
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        std::hint::black_box(sink);
+        let wts = rows as f64 * 2048.0 * t as f64 * iters as f64;
+        println!("q4k matmul {}x2048 t={} 4T: {:.2} ms/call, {:.1} Gweights-tokens/s, {:.1} GFLOP/s", rows, t, dt / iters as f64 * 1e3, wts / dt / 1e9, 2.0 * wts / dt / 1e9);
+    }
+
+    // Fused micro-kernel microbenchmarks (hot L1 data): 8 tokens x 1 row, and 4 rows x 2 tokens
+    if brr::kernels::has_avx2() {
+        unsafe {
+            let xq8 = XQuant::new(&vec![0.01f32; 8 * 2048], 8, 2048, true, false);
+            let mut out8 = [0f32; 8];
+            let iters = 300_000usize;
+            let t0 = std::time::Instant::now();
+            let mut acc = 0f32;
+            for _ in 0..iters {
+                brr::kernels::avx2::dot_q4k_row_q8_8t(&rep, &xq8, 0, &mut out8);
+                acc += out8[0];
+            }
+            let dt = t0.elapsed().as_secs_f64();
+            std::hint::black_box(acc);
+            println!("fused 1row x 8tok hot 2048: {:.1} ns/row, {:.1} Gweights-tokens/s, {:.1} GFLOP/s (1 thread)", dt / iters as f64 * 1e9, 2048.0 * 8.0 * iters as f64 / dt / 1e9, 2.0 * 2048.0 * 8.0 * iters as f64 / dt / 1e9);
+
+            let xq2 = XQuant::new(&vec![0.01f32; 2 * 2048], 2, 2048, true, false);
+            // contiguous 4 fake rows: clone packed row 4x
+            let mut four = Vec::new();
+            for _ in 0..4 { four.extend_from_slice(&rep); }
+            let mut out42 = [[0f32; 2]; 4];
+            let t0 = std::time::Instant::now();
+            let mut acc = 0f32;
+            for _ in 0..iters {
+                brr::kernels::avx2::dot_q4k_4rows_q8_2t(four.as_ptr(), rb4, &xq2, 0, &mut out42);
+                acc += out42[0][0];
+            }
+            let dt = t0.elapsed().as_secs_f64();
+            std::hint::black_box(acc);
+            println!("fused 4row x 2tok hot 2048: {:.1} ns/call, {:.1} Gweights-tokens/s, {:.1} GFLOP/s (1 thread)", dt / iters as f64 * 1e9, 4.0 * 2048.0 * 2.0 * iters as f64 / dt / 1e9, 2.0 * 4.0 * 2048.0 * 2.0 * iters as f64 / dt / 1e9);
+        }
+    }
+
+    if brr::kernels::has_avx2() {
+        unsafe {
+            let xq4 = XQuant::new(&vec![0.01f32; 4 * 2048], 4, 2048, true, false);
+            let mut four = Vec::new();
+            for _ in 0..2 { four.extend_from_slice(&rep); }
+            let mut out24 = [[0f32; 4]; 2];
+            let iters = 300_000usize;
+            let t0 = std::time::Instant::now();
+            let mut acc = 0f32;
+            for _ in 0..iters {
+                brr::kernels::avx2::dot_q4k_2rows_q8_4t(four.as_ptr(), rb4, &xq4, 0, &mut out24);
+                acc += out24[0][0];
+            }
+            let dt = t0.elapsed().as_secs_f64();
+            std::hint::black_box(acc);
+            println!("fused 2row x 4tok hot 2048: {:.1} ns/call, {:.1} Gweights-tokens/s, {:.1} GFLOP/s (1 thread)", dt / iters as f64 * 1e9, 2.0 * 2048.0 * 4.0 * iters as f64 / dt / 1e9, 2.0 * 2.0 * 2048.0 * 4.0 * iters as f64 / dt / 1e9);
+        }
+    }
+    // XQuant construction cost (currently paid inside every matmul)
+    for &(t, cols) in &[(1usize, 2048usize), (130, 2048), (130, 7680)] {
+        let xv = vec![0.01f32; t * cols];
+        let it = if t == 1 { 20000 } else { 50 };
+        let t0 = std::time::Instant::now();
+        for _ in 0..it {
+            let q = XQuant::new(&xv, t, cols, true, true);
+            std::hint::black_box(&q);
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        println!("XQuant::new t={} cols={}: {:.3} ms/call", t, cols, dt / it as f64 * 1e3);
+    }
+
+    // Large FFN-sized matmul 7680x2048, 4 threads
+    for &t in &[64usize, 130, 512] {
+        let rows = 7680usize;
+        let mat = Mat::from_q4k_raw(rows, 2048, &raw4[..rows * native_row]);
+        let mut xm = vec![0f32; t * 2048];
+        let mut s2: u64 = 7;
+        for v in xm.iter_mut() {
+            s2 = s2.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *v = ((s2 >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0;
+        }
+        let pool = brr::pool::Pool::new(4);
+        let mut ym = vec![0f32; t * rows];
+        mat.matmul(&xm, t, &mut ym, &pool);
+        let iters = if t == 512 { 2 } else { 4 };
+        let t0 = std::time::Instant::now();
+        let mut sink = 0f32;
+        for _ in 0..iters {
+            mat.matmul(&xm, t, &mut ym, &pool);
+            sink += std::hint::black_box(ym[0]);
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        std::hint::black_box(sink);
+        let wts = rows as f64 * 2048.0 * t as f64 * iters as f64;
+        println!("BIG q4k matmul 7680x2048 t={} 4T: {:.1} ms/call, {:.1} Gweights-tokens/s, {:.1} GFLOP/s", t, dt / iters as f64 * 1e3, wts / dt / 1e9, 2.0 * wts / dt / 1e9);
     }
 }

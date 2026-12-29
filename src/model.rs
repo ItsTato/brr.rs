@@ -8,7 +8,7 @@
 
 use crate::gguf::{Gguf, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K};
 use crate::kernels::{dot_f32, Mat, MatData};
-use crate::pool::{split_range, Pool};
+use crate::pool::Pool;
 use crate::quant::{read_f16, QK_K};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -161,7 +161,6 @@ struct KvCache {
     k: Vec<f32>,
     v: Vec<f32>,
     cap: usize,
-    sliding: bool,
 }
 
 struct ConvState {
@@ -257,7 +256,22 @@ impl Model {
         let hd = cfg.head_dim;
         let kv_dim = cfg.n_head_kv * hd;
 
-        let token_embd = load_mat_expect(&g, "token_embd.weight", cfg.vocab, d)?;
+        let mut token_embd = load_mat_expect(&g, "token_embd.weight", cfg.vocab, d)?;
+        // Optional: requantize the tied Q6_K embedding / LM head to 4-bit.
+        // Saves ~51 MB of memory traffic per decoded token (~5%).
+        let head_q4 = std::env::var("BRR_HEAD_FP").is_err();
+        if head_q4 {
+            let t0h = std::time::Instant::now();
+            let mut frow = vec![0f32; d];
+            let row_bytes = d / 256 * crate::quant::Q4_K_BLOCK_BYTES;
+            let mut packed = Vec::with_capacity(cfg.vocab * row_bytes);
+            for r in 0..cfg.vocab {
+                token_embd.dequant_row(r, &mut frow);
+                packed.extend_from_slice(&crate::quant::quantize_q4k_row(&frow));
+            }
+            token_embd = Mat::from_q4k_quantized(cfg.vocab, d, packed);
+            eprintln!("[brr] tied LM head requantized Q6_K -> Q4_K in {:.2}s", t0h.elapsed().as_secs_f32());
+        }
         let output_norm = load_f32_vec(&g, "output_norm.weight")?;
 
         let mut layers = Vec::with_capacity(cfg.n_layer);
@@ -303,7 +317,7 @@ impl Model {
                 k => {
                     let sliding = k == LayerKind::Sliding;
                     let cap = if sliding { cfg.sliding_window } else { max_seq };
-                    kv.push(Some(KvCache { k: vec![0f32; cfg.n_head_kv * cap * hd], v: vec![0f32; cfg.n_head_kv * cap * hd], cap, sliding }));
+                    kv.push(Some(KvCache { k: vec![0f32; cfg.n_head_kv * cap * hd], v: vec![0f32; cfg.n_head_kv * cap * hd], cap }));
                     conv_states.push(None);
                 }
             }
@@ -448,68 +462,96 @@ impl Model {
                     let sliding = layer.kind == LayerKind::Sliding;
                     let inv = if sliding { &self.inv_freq_swa } else { &self.inv_freq_full };
                     let nrot = if sliding { 64 } else { 32 };
-                    let cache = self.kv[li].as_mut().unwrap();
-                    let cap = cache.cap;
                     let win = self.config.sliding_window;
                     let mut attn_out = vec![0f32; t * d];
                     let mut cos = [0f32; 64];
                     let mut sin = [0f32; 64];
-                    for ti in 0..t {
-                        let p = start + ti;
-                        // trig for this position
-                        for i in 0..nrot {
-                            let a = p as f32 * inv[i];
-                            cos[i] = a.cos();
-                            sin[i] = a.sin();
-                        }
-                        // Q: per-head RMSNorm + RoPE in place
-                        for hh in 0..self.config.n_head {
-                            let qh = &mut q[ti * nq + hh * hd..ti * nq + (hh + 1) * hd];
-                            rmsnorm_vec_inplace(qh, &aw.q_norm, self.config.eps);
-                            apply_rope(qh, &cos, &sin, nrot, hd);
-                        }
-                        // K: norm + RoPE + store, V: store
-                        let slot = if sliding { p % cap } else { p };
-                        for hh in 0..self.config.n_head_kv {
-                            let kh = &mut k[ti * nkv + hh * hd..ti * nkv + (hh + 1) * hd];
-                            rmsnorm_vec_inplace(kh, &aw.k_norm, self.config.eps);
-                            apply_rope(kh, &cos, &sin, nrot, hd);
-                            let kdst = (hh * cap + slot) * hd;
-                            cache.k[kdst..kdst + hd].copy_from_slice(kh);
-                            let vsrc = &v[ti * nkv + hh * hd..ti * nkv + (hh + 1) * hd];
-                            cache.v[kdst..kdst + hd].copy_from_slice(vsrc);
-                        }
-                        // Attention for each query head
-                        let j0 = if sliding { (p + 1).saturating_sub(win) } else { 0 };
-                        let npos = p + 1 - j0;
-                        let scale = 1.0f32 / (hd as f32).sqrt();
-                        let mut scores = vec![0f32; npos];
-                        let nrep = self.config.n_head / self.config.n_head_kv;
-                        for hh in 0..self.config.n_head {
-                            let kvh = hh / nrep;
-                            let qh = &q[ti * nq + hh * hd..ti * nq + (hh + 1) * hd];
-                            let kbase = kvh * cap * hd;
-                            let vbase = kbase;
-                            for (idx, j) in (j0..=p).enumerate() {
-                                let kslot = if sliding { j % cap } else { j };
-                                let kj = &cache.k[kbase + kslot * hd..kbase + (kslot + 1) * hd];
-                                scores[idx] = dot_f32(qh, kj) * scale;
+                    // Pass 1: Q/K RMSNorm + RoPE, append K/V to the cache.
+                    {
+                        let cache = self.kv[li].as_mut().unwrap();
+                        let cap = cache.cap;
+                        for ti in 0..t {
+                            let p = start + ti;
+                            for i in 0..nrot {
+                                let a = p as f32 * inv[i];
+                                cos[i] = a.cos();
+                                sin[i] = a.sin();
                             }
-                            softmax_inplace(&mut scores[..npos]);
-                            let outh = &mut attn_out[ti * d + hh * hd..ti * d + (hh + 1) * hd];
-                            for (idx, j) in (j0..=p).enumerate() {
-                                let w = scores[idx];
-                                let vslot = if sliding { j % cap } else { j };
-                                let vj = &cache.v[vbase + vslot * hd..vbase + (vslot + 1) * hd];
-                                for x in 0..hd {
-                                    outh[x] += w * vj[x];
+                            for hh in 0..self.config.n_head {
+                                let qh = &mut q[ti * nq + hh * hd..ti * nq + (hh + 1) * hd];
+                                rmsnorm_vec_inplace(qh, &aw.q_norm, self.config.eps);
+                                apply_rope(qh, &cos, &sin, nrot, hd);
+                            }
+                            let slot = if sliding { p % cap } else { p };
+                            for hh in 0..self.config.n_head_kv {
+                                let kh = &mut k[ti * nkv + hh * hd..ti * nkv + (hh + 1) * hd];
+                                rmsnorm_vec_inplace(kh, &aw.k_norm, self.config.eps);
+                                apply_rope(kh, &cos, &sin, nrot, hd);
+                                let kdst = (hh * cap + slot) * hd;
+                                cache.k[kdst..kdst + hd].copy_from_slice(kh);
+                                let vsrc = &v[ti * nkv + hh * hd..ti * nkv + (hh + 1) * hd];
+                                cache.v[kdst..kdst + hd].copy_from_slice(vsrc);
+                            }
+                        }
+                    }
+                    // Pass 2: attention, parallel over query positions for prefill.
+                    {
+                        let cache: &KvCache = self.kv[li].as_ref().unwrap();
+                        let cap = cache.cap;
+                        let scale = 1.0f32 / (hd as f32).sqrt();
+                        let nrep = self.config.n_head / self.config.n_head_kv;
+                        let nheads = self.config.n_head;
+                        let max_pos = start + t;
+                        let max_npos = if sliding { win.min(max_pos) } else { max_pos };
+                        let out_addr = attn_out.as_mut_ptr() as usize;
+                        let worker = |t0: usize, t1: usize| {
+                            let mut scores = vec![0f32; max_npos];
+                            for ti in t0..t1 {
+                                let p = start + ti;
+                                let j0 = if sliding { (p + 1).saturating_sub(win) } else { 0 };
+                                let npos = p + 1 - j0;
+                                for hh in 0..nheads {
+                                    let kvh = hh / nrep;
+                                    let qh = &q[ti * nq + hh * hd..ti * nq + (hh + 1) * hd];
+                                    let kbase = kvh * cap * hd;
+                                    let vbase = kbase;
+                                    let sc = &mut scores[..npos];
+                                    for (idx, j) in (j0..=p).enumerate() {
+                                        let kslot = if sliding { j % cap } else { j };
+                                        let kj = &cache.k[kbase + kslot * hd..kbase + (kslot + 1) * hd];
+                                        sc[idx] = dot_f32(qh, kj) * scale;
+                                    }
+                                    softmax_inplace(sc);
+                                    let outh = unsafe {
+                                        std::slice::from_raw_parts_mut((out_addr as *mut f32).add(ti * d + hh * hd), hd)
+                                    };
+                                    for x in outh.iter_mut() {
+                                        *x = 0.0;
+                                    }
+                                    for (idx, j) in (j0..=p).enumerate() {
+                                        let w = sc[idx];
+                                        let vslot = if sliding { j % cap } else { j };
+                                        let vj = &cache.v[vbase + vslot * hd..vbase + (vslot + 1) * hd];
+                                        axpy_f32(outh, vj, w);
+                                    }
+                                    let g = sigmoid(gate[ti * nheads + hh]);
+                                    for x in outh.iter_mut() {
+                                        *x *= g;
+                                    }
                                 }
                             }
-                            // sigmoid gate per head
-                            let g = sigmoid(gate[ti * self.config.n_head + hh]);
-                            for x in outh.iter_mut() {
-                                *x *= g;
-                            }
+                        };
+                        if t >= 4 && self.pool.threads() > 1 {
+                            let nt = self.pool.threads().min(t);
+                            let pool = &self.pool;
+                            pool.run(|wid| {
+                                if wid < nt {
+                                    let (a, b) = crate::pool::split_range(t, nt, wid);
+                                    worker(a, b);
+                                }
+                            });
+                        } else {
+                            worker(0, t);
                         }
                     }
                     prof_add(3, tp_attn);
@@ -534,10 +576,7 @@ impl Model {
             layer.ffn_gate.matmul(&h2, t, &mut gate_f, &self.pool);
             layer.ffn_up.matmul(&h2, t, &mut up_f, &self.pool);
             prof_add(5, tp);
-            for i in 0..t * nf {
-                let g = gate_f[i];
-                gate_f[i] = (g / (1.0 + (-g).exp())) * up_f[i]; // silu(g) * up
-            }
+            crate::kernels::silu_mul(&mut gate_f, &up_f);
             let mut down = vec![0f32; t * d];
             let tp = std::time::Instant::now();
             layer.ffn_down.matmul(&gate_f, t, &mut down, &self.pool);
@@ -624,6 +663,14 @@ fn softmax_inplace(v: &mut [f32]) {
     }
 }
 
+#[inline]
+fn axpy_f32(dst: &mut [f32], src: &[f32], w: f32) {
+    // LLVM auto-vectorizes this with AVX2+FMA under target-cpu=native.
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d += w * s;
+    }
+}
+
 fn add_inplace(a: &mut [f32], b: &[f32]) {
     for (x, y) in a.iter_mut().zip(b) {
         *x += *y;
@@ -679,9 +726,9 @@ impl Mat {
         match &self.data {
             MatData::F32(w) => out.copy_from_slice(&w[r * cols..(r + 1) * cols]),
             MatData::Q4K(w) => {
-                let stride = cols / QK_K * crate::quant::Q4_K_BLOCK_BYTES;
+                let stride = cols / QK_K * crate::quant::Q4_K_PACKED_BYTES;
                 let row = &w[r * stride..(r + 1) * stride];
-                for (b, blk) in row.chunks_exact(crate::quant::Q4_K_BLOCK_BYTES).enumerate() {
+                for (b, blk) in row.chunks_exact(crate::quant::Q4_K_PACKED_BYTES).enumerate() {
                     crate::quant::dequant_q4k_block_opt(blk, &mut out[b * QK_K..(b + 1) * QK_K]);
                 }
             }

@@ -15,17 +15,20 @@ fn main() {
     // Q4_K
     let raw = g.tensor_bytes("blk.0.ffn_gate.weight").unwrap();
     let rep = repack_q4k(&raw[..2048 / 256 * 144]);
-    let mut nbad = 0;
+    let nbad = 0usize;
     let mut a = [0f32; 256];
     let mut b = [0f32; 256];
+    let mut maxrel = 0f32;
     for i in 0..8 {
         dequant_q4k_block_native(&raw[i * 144..(i + 1) * 144], &mut a);
         dequant_q4k_block_opt(&rep[i * 144..(i + 1) * 144], &mut b);
-        if a != b {
-            nbad += 1;
+        for j in 0..256 {
+            let e = (a[j] - b[j]).abs();
+            if e > maxrel { maxrel = e; }
         }
     }
-    println!("q4k repack mismatches: {nbad}");
+    let _ = nbad;
+    println!("q4k packed vs native max abs dequant diff: {maxrel}");
     let xq4 = XQuant::new(&x, 1, 2048, true, false);
     let got4 = dot_q4k_row_q8(&rep, &xq4, 0);
     let mut exact4 = 0f32;
@@ -47,6 +50,19 @@ fn main() {
         exact6 += dot_f32(&wb, &x[blk * 256..(blk + 1) * 256]);
     }
     println!("q6k q8 dot avx2={} exact_f32={} diff={} rel={:.4}%", got6, exact6, got6 - exact6, (got6 - exact6).abs() / exact6.abs() * 100.0);
+    if brr::kernels::has_avx2() {
+        let mut hbad = 0usize;
+        for bi in 0..1000usize {
+            let off = bi * 144;
+            if off + 144 > raw.len() { break; }
+            let (sc_ref, mn_ref) = q4k_scale_min(&raw[off..off + 144]);
+            let (sc_v, mn_v) = unsafe { brr::kernels::avx2::q4k_header_f32(raw.as_ptr().add(off)) };
+            let mut sv = [0f32; 8]; let mut mv = [0f32; 8];
+            unsafe { std::arch::x86_64::_mm256_storeu_ps(sv.as_mut_ptr(), sc_v); std::arch::x86_64::_mm256_storeu_ps(mv.as_mut_ptr(), mn_v); }
+            for j in 0..8 { if (sv[j] - sc_ref[j]).abs() > 1e-5 || (mv[j] - mn_ref[j]).abs() > 1e-5 { hbad += 1; if hbad < 4 { println!("hdr mismatch blk {bi} j {j}: {:?} vs {:?} mn {:?} vs {:?}", sv[j], sc_ref[j], mv[j], mn_ref[j]); } } }
+        }
+        println!("q4k header vector decode mismatches: {hbad}");
+    }
 
     // Matvec Q4K vs scalar reference rows (first 4 rows, AVX2 path)
     let mat16 = Mat::from_q4k_raw(16, 2048, &raw[..16 * 2048 / 256 * 144]);

@@ -1,0 +1,2786 @@
+//! Self-contained vision encoder + multimodal projector for LFM3-VL-2B.
+//!
+//! Loads the `mmproj-LFM3-VL-2B-BF16.gguf` projector file directly (private
+//! GGUF reader below; no third-party crates) and runs the full LFM3-VL vision
+//! tower on the CPU:
+//!
+//! ```text
+//! patches (1536 = c3 * t2 * 16 * 16) in merge-block order (HF pixel_values)
+//!   -> reorder to raster order (position = (row, col) per token)
+//!   -> patch embedding: Linear(1536 -> 1024), input flattened as
+//!      (channel, temporal_slice, patch_y, patch_x); the GGUF stores one
+//!      16x16x3 kernel per temporal slice (W0, W1).
+//!   -> embedding RMSNorm (eps 1e-5)
+//!   -> 14 layers, raster order throughout:
+//!        conv layers (0,1,3,5,7,9,11,13):
+//!          RMSNorm -> in_proj 1024->3072 -> chunks B, C, X
+//!          gated = B * X -> depthwise 3x3 conv (pad 1, zero) over the raster grid
+//!          cur = C * conv(gated) -> out_proj 1024->1024 -> residual
+//!        attention layers (2,4,6,8,10,12):
+//!          RMSNorm -> q 1024->1024, k/v 1024->512
+//!          per-head RMSNorm (64) on q,k -> axial 2D RoPE (head_dim 64,
+//!          16 freqs for row, 16 for col, pairs (d, d+32))
+//!          bidirectional GQA (16 q heads, 8 kv heads, scale 1/8) -> out_proj
+//!          -> residual
+//!        both: RMSNorm -> ffn down(silu(gate) * up) (1024->2560->1024) -> residual
+//!   -> projector: LayerNorm (eps 1e-6, learned affine) per 1024-token
+//!      -> reorder raster -> merge-block order, concatenate each 2x2 block of
+//!         4 tokens into 4096 features
+//!      -> Linear 4096->4096 + bias -> exact GELU (erf) -> Linear 4096->2048 + bias
+//!   -> [grid_h/2 * grid_w/2, 2048] in merge-block order (one row per image token)
+//! ```
+//!
+//! All tensor layouts follow the GGUF conventions of the shipped mmproj, so
+//! every weight is used as stored once BF16/F16 is converted to f32:
+//! `[out, in]` row-major for linears, `[oc, kh, kw]` for the depthwise kernels.
+//!
+//! Input conventions:
+//! * [`VisionImage::patches`] holds `grid_h * grid_w` patches of 1536 f32 in
+//!   HF `pixel_values` order: merge blocks `(grid_h/2, grid_w/2)` in row-major
+//!   order, each block's 2x2 patches ordered `(mh, mw)`, each patch flattened
+//!   as `(channel, temporal_slice, patch_y, patch_x)`.
+//! * [`VisionEncoder::encode_raster`] instead takes patches in raster order
+//!   (token `p = row * grid_w + col`), which is the order the transformer
+//!   layers run in. `encode` is the convenience wrapper that reorders the
+//!   merge-block input to raster before calling the same implementation.
+//!
+//! Compute kernels: runtime-dispatched AVX2+FMA (with scalar fallback) tiled
+//! GEMM (weights converted to f32 and panel-packed at load time) and blocked
+//! attention, multithreaded with `std::thread::scope`. Weights occupy ~0.76 GB
+//! resident; per-image scratch buffers are reused across layers and calls
+//! (guarded by a mutex, so `encode(&self)` is `Sync`). Setting the environment
+//! variable `BRR_VISION_SCALAR` forces the scalar fallback paths (for tests).
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::sync::Mutex;
+
+// ---------------------------------------------------------------------------
+// Model constants (validated against GGUF metadata at load)
+// ---------------------------------------------------------------------------
+
+const HIDDEN: usize = 1024;
+const FFN: usize = 2560;
+const N_LAYERS: usize = 14;
+const N_HEADS: usize = 16;
+const N_KV_HEADS: usize = 8;
+const HEAD_DIM: usize = 64;
+const PATCH_SIZE: usize = 16;
+const PATCH_CHANNELS: usize = 3;
+const PATCH_RAW: usize = PATCH_CHANNELS * PATCH_SIZE * PATCH_SIZE; // 768, one temporal slice
+const PATCH_DIM: usize = 2 * PATCH_RAW; // 1536, both temporal slices
+const MERGE: usize = 2;
+const MERGE2: usize = MERGE * MERGE;
+const PROJ_IN: usize = HIDDEN * MERGE2; // 4096
+const PROJ_HIDDEN: usize = 4096;
+const OUT_DIM: usize = 2048;
+const VISION_ROPE_THETA: f64 = 1_000_000.0;
+const ROPE_FREQS: usize = HEAD_DIM / 4; // 16 per axis
+const PROJECTOR_LN_EPS: f32 = 1e-6;
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+/// One image for the vision tower.
+///
+/// `grid_h` / `grid_w` are the patch grid dimensions (resized_height / 16,
+/// resized_width / 16; both must be even). `patches` is in merge-block order
+/// matching the HF image processor's `pixel_values`: 1536 f32 per patch,
+/// flattened as `(channel, temporal, patch_y, patch_x)` with the temporal
+/// slice duplicated for still images.
+#[derive(Clone, Debug)]
+pub struct VisionImage {
+    pub grid_h: usize,
+    pub grid_w: usize,
+    pub patches: Vec<f32>,
+}
+
+impl VisionImage {
+    /// Number of language-model image tokens produced for this grid.
+    pub fn num_image_tokens(&self) -> usize {
+        (self.grid_h / MERGE) * (self.grid_w / MERGE)
+    }
+}
+
+/// Loaded LFM3-VL vision encoder + multimodal projector.
+pub struct VisionEncoder {
+    patch_w: Vec<f32>, // [HIDDEN, PATCH_DIM]: (channel, temporal, patch_y, patch_x)
+    embed_norm: Vec<f32>,
+    layers: Vec<Layer>,
+    projector: Projector,
+    norm_eps: f32,
+    inv_freq: [f32; ROPE_FREQS],
+    threads: usize,
+    /// Reusable inference scratch buffers (encode takes &self; the mutex
+    /// serializes concurrent encodes sharing the buffers).
+    ws: Mutex<Workspace>,
+}
+
+// All linear weights below are stored panel-packed as [n/16][k][16] f32
+// (see `pack_panels`), not as plain [n, k] rows.
+
+struct Layer {
+    ln1: Vec<f32>,
+    ln2: Vec<f32>,
+    ffn: Ffn,
+    op: Op,
+}
+
+enum Op {
+    Conv(ConvBlock),
+    Attn(AttnBlock),
+}
+
+struct Ffn {
+    /// gate (rows 0..FFN) and up (rows FFN..2*FFN) concatenated: [2*FFN, HIDDEN]
+    gate_up: Vec<f32>,
+    /// [HIDDEN, FFN]
+    down: Vec<f32>,
+}
+
+struct ConvBlock {
+    /// [3*HIDDEN, HIDDEN]
+    in_proj: Vec<f32>,
+    /// [HIDDEN, HIDDEN]
+    out_proj: Vec<f32>,
+    /// depthwise 3x3 kernels transposed to [9, HIDDEN] (tap, channel)
+    spatial_t: Vec<f32>,
+}
+
+struct AttnBlock {
+    q: Vec<f32>,    // [HIDDEN, HIDDEN]
+    k: Vec<f32>,    // [N_KV_HEADS*HEAD_DIM, HIDDEN]
+    v: Vec<f32>,    // [N_KV_HEADS*HEAD_DIM, HIDDEN]
+    out: Vec<f32>,  // [HIDDEN, HIDDEN]
+    q_norm: Vec<f32>, // [HEAD_DIM]
+    k_norm: Vec<f32>, // [HEAD_DIM]
+}
+
+struct Projector {
+    norm_w: Vec<f32>, // [HIDDEN]
+    norm_b: Vec<f32>, // [HIDDEN]
+    w0: Vec<f32>,     // [PROJ_HIDDEN, PROJ_IN]
+    b0: Vec<f32>,     // [PROJ_HIDDEN]
+    w2: Vec<f32>,     // [OUT_DIM, PROJ_HIDDEN]
+    b2: Vec<f32>,     // [OUT_DIM]
+}
+
+impl VisionEncoder {
+    /// Load the vision encoder weights from an LFM3-VL mmproj GGUF file.
+    pub fn load(mmproj_gguf: &Path) -> Result<Self, String> {
+        let mut g = Gguf::open(mmproj_gguf)?;
+        validate_metadata(&g)?;
+
+        let norm_eps = g
+            .get_f32("clip.vision.attention.layer_norm_epsilon")
+            .unwrap_or(1e-5);
+        if !(norm_eps.is_finite() && norm_eps > 0.0 && norm_eps < 1e-2) {
+            return Err(format!("invalid vision norm epsilon {norm_eps}"));
+        }
+
+        // Patch embedding: GGUF stores two temporal kernels [kw=16, kh=16, c=3, out=1024],
+        // each in [out][channel][patch_y][patch_x] memory order. HF's patch
+        // vector is flattened (channel, temporal, patch_y, patch_x), so build
+        // the HF-layout weight [out, 1536]: for every channel, slice 0's 256
+        // values followed by slice 1's 256 values.
+        let w0 = g.tensor_f32("v.patch_embd.weight", &[16, 16, 3, 1024])?;
+        let w1 = g.tensor_f32("v.patch_embd.weight.1", &[16, 16, 3, 1024])?;
+        let mut patch_raw = vec![0f32; HIDDEN * PATCH_DIM];
+        for o in 0..HIDDEN {
+            for c in 0..PATCH_CHANNELS {
+                let dst = o * PATCH_DIM + c * 2 * 256;
+                let src = o * PATCH_RAW + c * 256;
+                patch_raw[dst..dst + 256].copy_from_slice(&w0[src..src + 256]);
+                patch_raw[dst + 256..dst + 512].copy_from_slice(&w1[src..src + 256]);
+            }
+        }
+        drop(w0);
+        drop(w1);
+        let patch_w = pack_panels(&patch_raw, HIDDEN, PATCH_DIM);
+        drop(patch_raw);
+
+        let embed_norm = g.tensor_f32("v.embedding_norm.weight", &[HIDDEN])?;
+
+        let mut layers = Vec::with_capacity(N_LAYERS);
+        let mut n_conv = 0usize;
+        let mut n_attn = 0usize;
+        for il in 0..N_LAYERS {
+            let p = format!("v.blk.{il}.");
+            let has_conv = g.has_tensor(&format!("{p}conv2d_in_proj.weight"));
+            let has_attn = g.has_tensor(&format!("{p}attn_q.weight"));
+            if has_conv == has_attn {
+                return Err(format!(
+                    "layer {il}: ambiguous layer type (conv tensors: {has_conv}, attention tensors: {has_attn})"
+                ));
+            }
+            let ln1 = g.tensor_f32(&format!("{p}ln1.weight"), &[HIDDEN])?;
+            let ln2 = g.tensor_f32(&format!("{p}ln2.weight"), &[HIDDEN])?;
+
+            let gate = g.tensor_f32(&format!("{p}ffn_gate.weight"), &[HIDDEN, FFN])?;
+            let up = g.tensor_f32(&format!("{p}ffn_up.weight"), &[HIDDEN, FFN])?;
+            let down = g.tensor_f32(&format!("{p}ffn_down.weight"), &[FFN, HIDDEN])?;
+            let mut gate_up = Vec::with_capacity(2 * FFN * HIDDEN);
+            gate_up.extend_from_slice(&gate);
+            gate_up.extend_from_slice(&up);
+            drop(gate);
+            drop(up);
+            let ffn = Ffn {
+                gate_up: pack_panels(&gate_up, 2 * FFN, HIDDEN),
+                down: pack_panels(&down, HIDDEN, FFN),
+            };
+            drop(gate_up);
+            drop(down);
+
+            let op = if has_conv {
+                n_conv += 1;
+                let in_proj_raw =
+                    g.tensor_f32(&format!("{p}conv2d_in_proj.weight"), &[HIDDEN, 3 * HIDDEN])?;
+                let in_proj = pack_panels(&in_proj_raw, 3 * HIDDEN, HIDDEN);
+                drop(in_proj_raw);
+                let out_proj_raw =
+                    g.tensor_f32(&format!("{p}conv2d_out_proj.weight"), &[HIDDEN, HIDDEN])?;
+                let out_proj = pack_panels(&out_proj_raw, HIDDEN, HIDDEN);
+                drop(out_proj_raw);
+                let spatial =
+                    g.tensor_f32(&format!("{p}conv2d_spatial.weight"), &[3, 3, 1, HIDDEN])?;
+                // [oc][kh][kw] (channel-major kernels) -> [kh*3+kw][oc] for vectorized channel passes
+                let mut spatial_t = vec![0f32; 9 * HIDDEN];
+                for oc in 0..HIDDEN {
+                    for tap in 0..9 {
+                        spatial_t[tap * HIDDEN + oc] = spatial[oc * 9 + tap];
+                    }
+                }
+                Op::Conv(ConvBlock {
+                    in_proj,
+                    out_proj,
+                    spatial_t,
+                })
+            } else {
+                n_attn += 1;
+                let kv_dim = N_KV_HEADS * HEAD_DIM;
+                let load_packed = |g: &mut Gguf, name: &str, dims: &[usize]| -> Result<Vec<f32>, String> {
+                    let raw = g.tensor_f32(name, dims)?;
+                    Ok(pack_panels(&raw, dims[1], dims[0]))
+                };
+                Op::Attn(AttnBlock {
+                    q: load_packed(&mut g, &format!("{p}attn_q.weight"), &[HIDDEN, HIDDEN])?,
+                    k: load_packed(&mut g, &format!("{p}attn_k.weight"), &[HIDDEN, kv_dim])?,
+                    v: load_packed(&mut g, &format!("{p}attn_v.weight"), &[HIDDEN, kv_dim])?,
+                    out: load_packed(&mut g, &format!("{p}attn_out.weight"), &[HIDDEN, HIDDEN])?,
+                    q_norm: g.tensor_f32(&format!("{p}attn_q_norm.weight"), &[HEAD_DIM])?,
+                    k_norm: g.tensor_f32(&format!("{p}attn_k_norm.weight"), &[HEAD_DIM])?,
+                })
+            };
+            layers.push(Layer {
+                ln1,
+                ln2,
+                ffn,
+                op,
+            });
+        }
+        if n_conv != 8 || n_attn != 6 {
+            return Err(format!(
+                "unexpected layer mix: {n_conv} conv + {n_attn} attention (expected 8 + 6)"
+            ));
+        }
+
+        let w0_raw = g.tensor_f32("mm.0.weight", &[PROJ_IN, PROJ_HIDDEN])?;
+        let w0 = pack_panels(&w0_raw, PROJ_HIDDEN, PROJ_IN);
+        drop(w0_raw);
+        let w2_raw = g.tensor_f32("mm.2.weight", &[PROJ_HIDDEN, OUT_DIM])?;
+        let w2 = pack_panels(&w2_raw, OUT_DIM, PROJ_HIDDEN);
+        drop(w2_raw);
+        let projector = Projector {
+            norm_w: g.tensor_f32("mm.input_norm.weight", &[HIDDEN])?,
+            norm_b: g.tensor_f32("mm.input_norm.bias", &[HIDDEN])?,
+            w0,
+            b0: g.tensor_f32("mm.0.bias", &[PROJ_HIDDEN])?,
+            w2,
+            b2: g.tensor_f32("mm.2.bias", &[OUT_DIM])?,
+        };
+
+        let mut inv_freq = [0f32; ROPE_FREQS];
+        for (k, f) in inv_freq.iter_mut().enumerate() {
+            // 1 / (theta ^ (2k / 32)), same as the reference float32 computation
+            *f = (1.0f64 / VISION_ROPE_THETA.powf((2 * k) as f64 / (ROPE_FREQS * 2) as f64)) as f32;
+        }
+
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8);
+
+        Ok(Self {
+            patch_w,
+            embed_norm,
+            layers,
+            projector,
+            norm_eps,
+            inv_freq,
+            threads,
+            ws: Mutex::new(Workspace::default()),
+        })
+    }
+
+    /// Encode an image whose patches are in HF merge-block order (`pixel_values`).
+    /// Returns `[grid_h/2 * grid_w/2, 2048]` row-major, one row per image token,
+    /// in merge-block order.
+    pub fn encode(&self, image: &VisionImage) -> Result<Vec<f32>, String> {
+        let (gh, gw) = (image.grid_h, image.grid_w);
+        let n = self.check_grid(gh, gw)?;
+        if image.patches.len() != n * PATCH_DIM {
+            return Err(format!(
+                "patches length {} != grid {}x{} * {PATCH_DIM} = {}",
+                image.patches.len(),
+                gh,
+                gw,
+                n * PATCH_DIM
+            ));
+        }
+        let mut guard = self.lock_ws();
+        let ws = &mut *guard;
+        // Reorder merge-block patches -> raster tokens (reuse the cached buffer).
+        let mut x0 = std::mem::take(&mut ws.x0);
+        x0.resize(n * PATCH_DIM, 0.0);
+        let nbw = gw / MERGE;
+        for row in 0..gh {
+            for col in 0..gw {
+                let dst = row * gw + col;
+                let block = (row / MERGE) * nbw + (col / MERGE);
+                let src = block * MERGE2 + (row % MERGE) * MERGE + (col % MERGE);
+                x0[dst * PATCH_DIM..(dst + 1) * PATCH_DIM]
+                    .copy_from_slice(&image.patches[src * PATCH_DIM..(src + 1) * PATCH_DIM]);
+            }
+        }
+        let out = self.forward_ws(ws, &x0, gh, gw, |_, _| {});
+        ws.x0 = x0;
+        Ok(out)
+    }
+
+    /// Encode patches already in raster (row-major token) order.
+    ///
+    /// `patches_raster` holds `grid_h * grid_w` patches of 1536 f32, token
+    /// `p = row * grid_w + col` at offset `p * 1536`. Output is identical to
+    /// [`Self::encode`]: `[grid_h/2 * grid_w/2, 2048]` in merge-block order.
+    pub fn encode_raster(
+        &self,
+        patches_raster: &[f32],
+        grid_h: usize,
+        grid_w: usize,
+    ) -> Result<Vec<f32>, String> {
+        let n = self.check_grid(grid_h, grid_w)?;
+        if patches_raster.len() != n * PATCH_DIM {
+            return Err(format!(
+                "patches length {} != grid {}x{} * {PATCH_DIM} = {}",
+                patches_raster.len(),
+                grid_h,
+                grid_w,
+                n * PATCH_DIM
+            ));
+        }
+        let mut guard = self.lock_ws();
+        Ok(self.forward_ws(&mut *guard, patches_raster, grid_h, grid_w, |_, _| {}))
+    }
+
+    /// Number of worker threads used by compute kernels (default: available
+    /// parallelism clamped to 1..=8).
+    pub fn num_threads(&self) -> usize {
+        self.threads
+    }
+
+    /// Set the number of worker threads (clamped to at least 1).
+    pub fn set_threads(&mut self, n: usize) {
+        self.threads = n.max(1);
+    }
+
+    fn lock_ws(&self) -> std::sync::MutexGuard<'_, Workspace> {
+        self.ws.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn check_grid(&self, grid_h: usize, grid_w: usize) -> Result<usize, String> {
+        if grid_h == 0 || grid_w == 0 {
+            return Err("grid dimensions must be non-zero".into());
+        }
+        if grid_h % MERGE != 0 || grid_w % MERGE != 0 {
+            return Err(format!(
+                "grid {grid_h}x{grid_w} must be divisible by spatial merge size {MERGE}"
+            ));
+        }
+        // Guard against absurd allocations (65536 patches = 2048x2048 px input).
+        grid_h
+            .checked_mul(grid_w)
+            .filter(|n| *n <= (1 << 16))
+            .ok_or_else(|| format!("grid {grid_h}x{grid_w} is too large (max 65536 patches)"))
+    }
+
+    /// Test/debug entry point: run the pipeline from raster-ordered 1536-value
+    /// patches and observe every layer through `hook` (usize::MAX = embedding
+    /// norm output, then layer index). Output is identical to `encode_raster`.
+    #[allow(dead_code)] // exercised by tests (layer-by-layer comparison against HF)
+    fn forward_from_raster_pixels(
+        &self,
+        x0: &[f32],
+        gh: usize,
+        gw: usize,
+        hook: impl FnMut(usize, &[f32]),
+    ) -> Vec<f32> {
+        let mut guard = self.lock_ws();
+        self.forward_ws(&mut *guard, x0, gh, gw, hook)
+    }
+
+    /// Full pipeline starting from raster-ordered patch pixels, reusing the
+    /// buffers in `ws` (no per-layer allocations beyond transient scratch).
+    fn forward_ws(
+        &self,
+        ws: &mut Workspace,
+        x0: &[f32],
+        gh: usize,
+        gw: usize,
+        mut hook: impl FnMut(usize, &[f32]),
+    ) -> Vec<f32> {
+        let n = gh * gw;
+        let threads = self.threads;
+
+        // Patch embedding + embedding RMSNorm.
+        let mut hidden = std::mem::take(&mut ws.hidden);
+        ensure(&mut hidden, n * HIDDEN);
+        let hidden = &mut hidden[..n * HIDDEN];
+        gemm(x0, n, PATCH_DIM, &self.patch_w, HIDDEN, hidden, threads);
+        rmsnorm_inplace(hidden, &self.embed_norm, self.norm_eps, threads);
+        hook(usize::MAX, hidden);
+
+        // Axial RoPE tables (row and column cos/sin per raster token).
+        let rt_len = n * ROPE_FREQS;
+        ensure(&mut ws.cos_h, rt_len);
+        ensure(&mut ws.sin_h, rt_len);
+        ensure(&mut ws.cos_w, rt_len);
+        ensure(&mut ws.sin_w, rt_len);
+        for row in 0..gh {
+            for col in 0..gw {
+                let p = row * gw + col;
+                for k in 0..ROPE_FREQS {
+                    let a = row as f32 * self.inv_freq[k];
+                    let (s, c) = a.sin_cos();
+                    ws.cos_h[p * ROPE_FREQS + k] = c;
+                    ws.sin_h[p * ROPE_FREQS + k] = s;
+                    let a = col as f32 * self.inv_freq[k];
+                    let (s, c) = a.sin_cos();
+                    ws.cos_w[p * ROPE_FREQS + k] = c;
+                    ws.sin_w[p * ROPE_FREQS + k] = s;
+                }
+            }
+        }
+        let rope = RopeTables {
+            cos_h: &ws.cos_h[..rt_len],
+            sin_h: &ws.sin_h[..rt_len],
+            cos_w: &ws.cos_w[..rt_len],
+            sin_w: &ws.sin_w[..rt_len],
+        };
+
+        ensure(&mut ws.normed, n * HIDDEN);
+        ensure(&mut ws.delta, n * HIDDEN);
+        for (li, layer) in self.layers.iter().enumerate() {
+            rmsnorm_into(
+                hidden,
+                &layer.ln1,
+                self.norm_eps,
+                &mut ws.normed[..n * HIDDEN],
+                threads,
+            );
+
+            match &layer.op {
+                Op::Conv(c) => conv_forward(
+                    c,
+                    &ws.normed[..n * HIDDEN],
+                    gh,
+                    gw,
+                    threads,
+                    &mut ws.proj,
+                    &mut ws.gated,
+                    &mut ws.conv,
+                    &mut ws.delta,
+                ),
+                Op::Attn(a) => attn_forward(
+                    a,
+                    &ws.normed[..n * HIDDEN],
+                    n,
+                    &rope,
+                    self.norm_eps,
+                    threads,
+                    &mut ws.q,
+                    &mut ws.k,
+                    &mut ws.v,
+                    &mut ws.attn_out,
+                    &mut ws.delta,
+                ),
+            }
+            add_inplace(hidden, &ws.delta[..n * HIDDEN], threads);
+
+            rmsnorm_into(
+                hidden,
+                &layer.ln2,
+                self.norm_eps,
+                &mut ws.normed[..n * HIDDEN],
+                threads,
+            );
+            ffn_forward(
+                &layer.ffn,
+                &ws.normed[..n * HIDDEN],
+                n,
+                threads,
+                &mut ws.gu,
+                &mut ws.mid,
+                &mut ws.delta,
+            );
+            add_inplace(hidden, &ws.delta[..n * HIDDEN], threads);
+            hook(li, hidden);
+        }
+
+        let out = self.project(hidden, gh, gw, threads, &mut ws.merged, &mut ws.z);
+        ws.hidden = hidden.to_vec();
+        out
+    }
+
+    /// LayerNorm (eps 1e-6) + 2x2 merge + MLP projector. Input tokens are in
+    /// raster order; output rows are in merge-block order.
+    fn project(
+        &self,
+        hidden: &[f32],
+        gh: usize,
+        gw: usize,
+        threads: usize,
+        merged_buf: &mut Vec<f32>,
+        z_buf: &mut Vec<f32>,
+    ) -> Vec<f32> {
+        let nb_h = gh / MERGE;
+        let nb_w = gw / MERGE;
+        let m = nb_h * nb_w;
+        let proj = &self.projector;
+
+        // LayerNorm per patch token, then concatenate each 2x2 merge block
+        // (order (mh, mw)) into PROJ_IN = 4096 features.
+        ensure(merged_buf, m * PROJ_IN);
+        let merged = &mut merged_buf[..m * PROJ_IN];
+        let mptr = SyncPtr(merged.as_mut_ptr());
+        par_for(m, threads, |bi| {
+            let mptr = mptr;
+            unsafe {
+                let bh = bi / nb_w;
+                let bw = bi % nb_w;
+                for q in 0..MERGE2 {
+                    let r = bh * MERGE + q / MERGE;
+                    let c = bw * MERGE + q % MERGE;
+                    let src = &hidden[(r * gw + c) * HIDDEN..(r * gw + c + 1) * HIDDEN];
+                    let mut sum = 0f32;
+                    for &v in src {
+                        sum += v;
+                    }
+                    let mean = sum / HIDDEN as f32;
+                    let mut var = 0f32;
+                    for &v in src {
+                        let d = v - mean;
+                        var += d * d;
+                    }
+                    let inv = 1.0f32 / (var / HIDDEN as f32 + PROJECTOR_LN_EPS).sqrt();
+                    let dst = std::slice::from_raw_parts_mut(mptr.0.add(bi * PROJ_IN + q * HIDDEN), HIDDEN);
+                    for d in 0..HIDDEN {
+                        dst[d] = (src[d] - mean) * inv * proj.norm_w[d] + proj.norm_b[d];
+                    }
+                }
+            }
+        });
+
+        // mm.0: 4096 -> 4096 + bias + exact GELU.
+        ensure(z_buf, m * PROJ_HIDDEN);
+        let z = &mut z_buf[..m * PROJ_HIDDEN];
+        gemm(merged, m, PROJ_IN, &proj.w0, PROJ_HIDDEN, z, threads);
+        let zptr = SyncPtr(z.as_mut_ptr());
+        par_for(m, threads, |i| {
+            let zptr = zptr;
+            let b0 = &proj.b0;
+            unsafe {
+                let row = std::slice::from_raw_parts_mut(zptr.0.add(i * PROJ_HIDDEN), PROJ_HIDDEN);
+                for j in 0..PROJ_HIDDEN {
+                    row[j] = gelu(row[j] + b0[j]);
+                }
+            }
+        });
+
+        // mm.2: 4096 -> 2048 + bias.
+        let mut out = vec![0f32; m * OUT_DIM];
+        gemm(z, m, PROJ_HIDDEN, &proj.w2, OUT_DIM, &mut out, threads);
+        let optr = SyncPtr(out.as_mut_ptr());
+        par_for(m, threads, |i| {
+            let optr = optr;
+            let b2 = &proj.b2;
+            unsafe {
+                let row = std::slice::from_raw_parts_mut(optr.0.add(i * OUT_DIM), OUT_DIM);
+                for j in 0..OUT_DIM {
+                    row[j] += b2[j];
+                }
+            }
+        });
+        out
+    }
+}
+
+/// Reusable scratch buffers owned by a [`VisionEncoder`] (guarded by a mutex
+/// so `encode(&self)` can be called concurrently and sequentially without
+/// re-allocating tens of megabytes per layer).
+#[derive(Default)]
+struct Workspace {
+    x0: Vec<f32>,
+    hidden: Vec<f32>,
+    normed: Vec<f32>,
+    delta: Vec<f32>,
+    cos_h: Vec<f32>,
+    sin_h: Vec<f32>,
+    cos_w: Vec<f32>,
+    sin_w: Vec<f32>,
+    // conv layer scratch
+    proj: Vec<f32>,
+    gated: Vec<f32>,
+    conv: Vec<f32>,
+    // attention layer scratch
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn_out: Vec<f32>,
+    // FFN scratch
+    gu: Vec<f32>,
+    mid: Vec<f32>,
+    // projector scratch
+    merged: Vec<f32>,
+    z: Vec<f32>,
+}
+
+/// Grow `v` to at least `len` elements without shrinking or zeroing existing data.
+fn ensure(v: &mut Vec<f32>, len: usize) {
+    if v.len() < len {
+        v.resize(len, 0.0);
+    }
+}
+
+/// Runtime SIMD capability check (AVX2 + FMA on x86_64). Setting the
+/// environment variable `BRR_VISION_SCALAR` forces the scalar fallback (used
+/// by tests to exercise both code paths).
+#[allow(dead_code)]
+fn has_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::sync::OnceLock;
+        static CACHE: OnceLock<bool> = OnceLock::new();
+        *CACHE.get_or_init(|| {
+            if std::env::var_os("BRR_VISION_SCALAR").is_some() {
+                return false;
+            }
+            std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+struct RopeTables<'a> {
+    cos_h: &'a [f32],
+    sin_h: &'a [f32],
+    cos_w: &'a [f32],
+    sin_w: &'a [f32],
+}
+
+// ---------------------------------------------------------------------------
+// Layer forward passes
+// ---------------------------------------------------------------------------
+
+fn ffn_forward(
+    ffn: &Ffn,
+    x: &[f32],
+    n: usize,
+    threads: usize,
+    gu_buf: &mut Vec<f32>,
+    mid_buf: &mut Vec<f32>,
+    out_buf: &mut Vec<f32>,
+) {
+    ensure(gu_buf, n * 2 * FFN);
+    ensure(mid_buf, n * FFN);
+    ensure(out_buf, n * HIDDEN);
+    let gu = &mut gu_buf[..n * 2 * FFN];
+    let mid = &mut mid_buf[..n * FFN];
+    let out = &mut out_buf[..n * HIDDEN];
+
+    // gate and up projections fused into one GEMM: [n, 2*FFN]
+    gemm(x, n, HIDDEN, &ffn.gate_up, 2 * FFN, gu, threads);
+    let mptr = SyncPtr(mid.as_mut_ptr());
+    let gu_ref: &[f32] = gu;
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = has_avx2_fma();
+    par_for(n, threads, |t| {
+        let mptr = mptr;
+        let gu = gu_ref;
+        unsafe {
+            let g_row = gu.as_ptr().add(t * 2 * FFN);
+            let u_row = g_row.add(FFN);
+            let m_row = mptr.0.add(t * FFN);
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                silu_mul_row_avx2(g_row, u_row, m_row, FFN);
+                return;
+            }
+            for j in 0..FFN {
+                let g = *g_row.add(j);
+                *m_row.add(j) = (g / (1.0 + (-g).exp())) * *u_row.add(j);
+            }
+        }
+    });
+    gemm(mid, n, FFN, &ffn.down, HIDDEN, out, threads);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn conv_forward(
+    blk: &ConvBlock,
+    x: &[f32],
+    gh: usize,
+    gw: usize,
+    threads: usize,
+    proj_buf: &mut Vec<f32>,
+    gated_buf: &mut Vec<f32>,
+    conv_buf: &mut Vec<f32>,
+    out_buf: &mut Vec<f32>,
+) {
+    let n = gh * gw;
+    ensure(proj_buf, n * 3 * HIDDEN);
+    ensure(gated_buf, n * HIDDEN);
+    ensure(conv_buf, n * HIDDEN);
+    ensure(out_buf, n * HIDDEN);
+    let proj = &mut proj_buf[..n * 3 * HIDDEN];
+    let gated = &mut gated_buf[..n * HIDDEN];
+    let conv = &mut conv_buf[..n * HIDDEN];
+    let out = &mut out_buf[..n * HIDDEN];
+
+    // in_proj -> [n, 3*HIDDEN], chunks B | C | X
+    gemm(x, n, HIDDEN, &blk.in_proj, 3 * HIDDEN, proj, threads);
+
+    // gated = B * X
+    let gptr = SyncPtr(gated.as_mut_ptr());
+    let proj_ref: &[f32] = proj;
+    par_for(n, threads, |t| {
+        let gptr = gptr;
+        let proj = proj_ref;
+        unsafe {
+            let p = &proj[t * 3 * HIDDEN..(t + 1) * 3 * HIDDEN];
+            let g = std::slice::from_raw_parts_mut(gptr.0.add(t * HIDDEN), HIDDEN);
+            for c in 0..HIDDEN {
+                g[c] = p[c] * p[2 * HIDDEN + c];
+            }
+        }
+    });
+
+    // depthwise 3x3 conv (zero padding 1) over the raster grid, then C * conv.
+    spatial_conv_dw(gated, &blk.spatial_t, gh, gw, conv, threads);
+    let cptr = SyncPtr(conv.as_mut_ptr());
+    par_for(n, threads, |t| {
+        let cptr = cptr;
+        let proj = proj_ref;
+        unsafe {
+            let cgate = &proj[t * 3 * HIDDEN + HIDDEN..t * 3 * HIDDEN + 2 * HIDDEN];
+            let o = std::slice::from_raw_parts_mut(cptr.0.add(t * HIDDEN), HIDDEN);
+            for c in 0..HIDDEN {
+                o[c] *= cgate[c];
+            }
+        }
+    });
+
+    // out_proj
+    gemm(conv, n, HIDDEN, &blk.out_proj, HIDDEN, out, threads);
+}
+
+/// Depthwise 3x3 convolution with zero padding 1 over a raster (gh x gw) grid.
+/// `w_t` is [9, HIDDEN] indexed by tap = kh*3 + kw. Output may not alias input.
+fn spatial_conv_dw(inp: &[f32], w_t: &[f32], gh: usize, gw: usize, out: &mut [f32], threads: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // Each output row is independent.
+        let out_ptr = MutPtr(out.as_mut_ptr());
+        par_for(gh, threads, |r| {
+            let out_ptr = out_ptr;
+            let (inp, w_t) = (inp, w_t);
+            unsafe {
+            spatial_conv_row_avx2(
+                inp.as_ptr(),
+                w_t.as_ptr(),
+                r,
+                gh,
+                gw,
+                out_ptr.0,
+            );
+            }
+        });
+        return;
+    }
+    let _ = threads;
+    for r in 0..gh {
+        for c in 0..gw {
+            let dst = (r * gw + c) * HIDDEN;
+            for oc in 0..HIDDEN {
+                let mut acc = 0f32;
+                for kh in 0..3 {
+                    let rr = r as isize + kh as isize - 1;
+                    if rr < 0 || rr >= gh as isize {
+                        continue;
+                    }
+                    for kw in 0..3 {
+                        let cc = c as isize + kw as isize - 1;
+                        if cc < 0 || cc >= gw as isize {
+                            continue;
+                        }
+                        let tap = kh * 3 + kw;
+                        acc += inp[(rr as usize * gw + cc as usize) * HIDDEN + oc] * w_t[tap * HIDDEN + oc];
+                    }
+                }
+                out[dst + oc] = acc;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn spatial_conv_row_avx2(
+    inp: *const f32,
+    w_t: *const f32,
+    r: usize,
+    gh: usize,
+    gw: usize,
+    out: *mut f32,
+) {
+    for c in 0..gw {
+        let op = out.add((r * gw + c) * HIDDEN);
+        let mut oc = 0usize;
+        while oc < HIDDEN {
+            let mut acc = _mm256_setzero_ps();
+            for kh in 0..3 {
+                let rr = r as isize + kh as isize - 1;
+                if rr < 0 || rr >= gh as isize {
+                    continue;
+                }
+                for kw in 0..3 {
+                    let cc = c as isize + kw as isize - 1;
+                    if cc < 0 || cc >= gw as isize {
+                        continue;
+                    }
+                    let tap = kh * 3 + kw;
+                    let ip = inp.add((rr as usize * gw + cc as usize) * HIDDEN + oc);
+                    let wp = w_t.add(tap * HIDDEN + oc);
+                    acc = _mm256_fmadd_ps(_mm256_loadu_ps(ip), _mm256_loadu_ps(wp), acc);
+                }
+            }
+            _mm256_storeu_ps(op.add(oc), acc);
+            oc += 8;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attn_forward(
+    blk: &AttnBlock,
+    x: &[f32],
+    n: usize,
+    rope: &RopeTables,
+    eps: f32,
+    threads: usize,
+    q_buf: &mut Vec<f32>,
+    k_buf: &mut Vec<f32>,
+    v_buf: &mut Vec<f32>,
+    attn_buf: &mut Vec<f32>,
+    out_buf: &mut Vec<f32>,
+) {
+    let kv_dim = N_KV_HEADS * HEAD_DIM;
+    ensure(q_buf, n * HIDDEN);
+    ensure(k_buf, n * kv_dim);
+    ensure(v_buf, n * kv_dim);
+    ensure(attn_buf, n * HIDDEN);
+    ensure(out_buf, n * HIDDEN);
+    let q = &mut q_buf[..n * HIDDEN];
+    let k = &mut k_buf[..n * kv_dim];
+    let v = &mut v_buf[..n * kv_dim];
+    let attn_out = &mut attn_buf[..n * HIDDEN];
+    let out = &mut out_buf[..n * HIDDEN];
+
+    gemm(x, n, HIDDEN, &blk.q, HIDDEN, q, threads);
+    gemm(x, n, HIDDEN, &blk.k, kv_dim, k, threads);
+    gemm(x, n, HIDDEN, &blk.v, kv_dim, v, threads);
+
+    // Per-head RMSNorm + axial RoPE on Q and K.
+    qk_norm_rope(q, n, N_HEADS, &blk.q_norm, rope, eps, threads);
+    qk_norm_rope(k, n, N_KV_HEADS, &blk.k_norm, rope, eps, threads);
+
+    // Bidirectional GQA attention, parallel over query heads.
+    let scale = 1.0f32 / (HEAD_DIM as f32).sqrt();
+    let nt = threads.min(N_HEADS).max(1);
+    let out_ptr = MutPtr(attn_out.as_mut_ptr());
+    let q_ref: &[f32] = q;
+    let k_ref: &[f32] = k;
+    let v_ref: &[f32] = v;
+
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = has_avx2_fma();
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
+    let run_head = |head: usize, scores: &mut Vec<f32>| {
+        let out_ptr = out_ptr;
+        let (q, k, v) = (q_ref, k_ref, v_ref);
+        let kv_head = head / (N_HEADS / N_KV_HEADS);
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            unsafe {
+                attn_head_avx2(
+                    q.as_ptr(),
+                    k.as_ptr(),
+                    v.as_ptr(),
+                    n,
+                    HIDDEN,
+                    kv_dim,
+                    head,
+                    kv_head,
+                    out_ptr.0,
+                    HIDDEN,
+                    scale,
+                    scores.as_mut_ptr(),
+                );
+            }
+            return;
+        }
+        let _ = use_avx2;
+        unsafe {
+            attn_head_scalar(
+                q.as_ptr(),
+                k.as_ptr(),
+                v.as_ptr(),
+                n,
+                HIDDEN,
+                kv_dim,
+                head,
+                kv_head,
+                out_ptr.0,
+                HIDDEN,
+                scale,
+                scores.as_mut_ptr(),
+            );
+        }
+    };
+
+    if nt == 1 {
+        let mut scores = vec![0f32; 8 * n];
+        for head in 0..N_HEADS {
+            run_head(head, &mut scores);
+        }
+    } else {
+        let run_head = &run_head;
+        std::thread::scope(|s| {
+            for tid in 0..nt {
+                s.spawn(move || {
+                    let mut scores = vec![0f32; 8 * n];
+                    let mut head = tid;
+                    while head < N_HEADS {
+                        run_head(head, &mut scores);
+                        head += nt;
+                    }
+                });
+            }
+        });
+    }
+
+    gemm(attn_out, n, HIDDEN, &blk.out, HIDDEN, out, threads);
+}
+
+/// Per-head RMSNorm (over HEAD_DIM) followed by axial RoPE. `v` is laid out
+/// `[n_tokens, n_heads * HEAD_DIM]`.
+fn qk_norm_rope(
+    v: &mut [f32],
+    n: usize,
+    n_heads: usize,
+    norm_w: &[f32],
+    rope: &RopeTables,
+    eps: f32,
+    threads: usize,
+) {
+    let stride = n_heads * HEAD_DIM;
+    let ptr = SyncPtr(v.as_mut_ptr());
+    par_for(n, threads, |p| {
+        let ptr = ptr;
+        let (rope, norm_w) = (rope, norm_w);
+        unsafe {
+        let ch = rope.cos_h.as_ptr().add(p * ROPE_FREQS);
+        let sh = rope.sin_h.as_ptr().add(p * ROPE_FREQS);
+        let cw = rope.cos_w.as_ptr().add(p * ROPE_FREQS);
+        let sw = rope.sin_w.as_ptr().add(p * ROPE_FREQS);
+        for h in 0..n_heads {
+            let x = ptr.0.add(p * stride + h * HEAD_DIM);
+            let mut sumsq = 0f32;
+            for d in 0..HEAD_DIM {
+                let a = *x.add(d);
+                sumsq += a * a;
+            }
+            let inv = 1.0f32 / (sumsq / HEAD_DIM as f32 + eps).sqrt();
+            for k in 0..ROPE_FREQS {
+                // row (h) frequencies rotate pairs (k, k+32)
+                let a = *x.add(k) * inv * norm_w[k];
+                let b = *x.add(k + HEAD_DIM / 2) * inv * norm_w[k + HEAD_DIM / 2];
+                let c = *ch.add(k);
+                let s = *sh.add(k);
+                *x.add(k) = a * c - b * s;
+                *x.add(k + HEAD_DIM / 2) = b * c + a * s;
+                // column (w) frequencies rotate pairs (16+k, 48+k)
+                let a = *x.add(ROPE_FREQS + k) * inv * norm_w[ROPE_FREQS + k];
+                let b = *x.add(ROPE_FREQS + HEAD_DIM / 2 + k) * inv * norm_w[ROPE_FREQS + HEAD_DIM / 2 + k];
+                let c = *cw.add(k);
+                let s = *sw.add(k);
+                *x.add(ROPE_FREQS + k) = a * c - b * s;
+                *x.add(ROPE_FREQS + HEAD_DIM / 2 + k) = b * c + a * s;
+            }
+        }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Math helpers
+// ---------------------------------------------------------------------------
+
+/// Error function, double precision (max error ~1e-15).
+fn erf_f64(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    if ax < 2.0 {
+        // Maclaurin series: erf(x) = 2/sqrt(pi) * sum (-1)^n x^(2n+1) / (n! (2n+1))
+        let x2 = ax * ax;
+        let mut term = ax;
+        let mut sum = ax;
+        let mut n = 1u32;
+        loop {
+            term *= -x2 / n as f64;
+            let add = term / (2 * n + 1) as f64;
+            sum += add;
+            if add.abs() <= 1e-17 * sum.abs() || n > 100 {
+                break;
+            }
+            n += 1;
+        }
+        sign * (2.0 / std::f64::consts::PI.sqrt()) * sum
+    } else if ax >= 6.0 {
+        sign
+    } else {
+        // Continued fraction for erfc(x):
+        // erfc(x) = exp(-x^2)/sqrt(pi) * 1/(x + (1/2)/(x + 1/(x + (3/2)/(x + ...))))
+        let mut f = ax;
+        for k in (1..=80u32).rev() {
+            f = ax + (k as f64 * 0.5) / f;
+        }
+        let erfc = (-ax * ax).exp() / (std::f64::consts::PI.sqrt() * f);
+        sign * (1.0 - erfc)
+    }
+}
+
+#[inline]
+fn gelu(x: f32) -> f32 {
+    let xd = x as f64;
+    (0.5 * xd * (1.0 + erf_f64(xd * std::f64::consts::FRAC_1_SQRT_2))) as f32
+}
+
+// ---------------------------------------------------------------------------
+// Norms and elementwise helpers
+// ---------------------------------------------------------------------------
+
+fn rmsnorm_into(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32], threads: usize) {
+    let d = weight.len();
+    let rows = x.len() / d;
+    let out_ptr = MutPtr(out.as_mut_ptr());
+    let run = move |r: usize| {
+        let out_ptr = out_ptr;
+        let (x, weight) = (x, weight);
+        let (src, w) = (&x[r * d..(r + 1) * d], weight);
+        let dst = unsafe { std::slice::from_raw_parts_mut(out_ptr.0.add(r * d), d) };
+        rmsnorm_row(src, w, eps, dst);
+    };
+    par_for(rows, threads, run);
+}
+
+fn rmsnorm_inplace(x: &mut [f32], weight: &[f32], eps: f32, threads: usize) {
+    let d = weight.len();
+    let rows = x.len() / d;
+    let ptr = SyncPtr(x.as_mut_ptr());
+    par_for(rows, threads, |r| {
+        let ptr = ptr;
+        let (weight, eps) = (weight, eps);
+        unsafe {
+        let row = std::slice::from_raw_parts_mut(ptr.0.add(r * d), d);
+        // Copy to a stack-free temporary so the norm reads unmodified inputs.
+        let tmp: Vec<f32> = row.to_vec();
+        rmsnorm_row(&tmp, weight, eps, row);
+        }
+    });
+}
+
+fn rmsnorm_row(src: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
+    let d = src.len();
+    #[cfg(target_arch = "x86_64")]
+    if d % 8 == 0 && has_avx2_fma() {
+        unsafe {
+            rmsnorm_row_avx2(src.as_ptr(), weight.as_ptr(), eps, out.as_mut_ptr(), d);
+        }
+        return;
+    }
+    let mut sumsq = 0f32;
+    for &v in src {
+        sumsq += v * v;
+    }
+    let inv = 1.0f32 / (sumsq / d as f32 + eps).sqrt();
+    for i in 0..d {
+        out[i] = src[i] * inv * weight[i];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_row_avx2(dst: *mut f32, src: *const f32, len: usize) {
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let x = _mm256_loadu_ps(dst.add(i));
+        let y = _mm256_loadu_ps(src.add(i));
+        _mm256_storeu_ps(dst.add(i), _mm256_add_ps(x, y));
+        i += 8;
+    }
+    while i < len {
+        *dst.add(i) += *src.add(i);
+        i += 1;
+    }
+}
+
+fn add_inplace(a: &mut [f32], b: &[f32], threads: usize) {
+    debug_assert_eq!(a.len(), b.len());
+    let rows = a.len() / HIDDEN;
+    let ptr = SyncPtr(a.as_mut_ptr());
+    let bptr = SendConstPtr(b.as_ptr());
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = has_avx2_fma();
+    par_for(rows, threads, |r| {
+        let (ptr, bptr) = (ptr, bptr);
+        unsafe {
+        let dst = ptr.0.add(r * HIDDEN);
+        let src = bptr.0.add(r * HIDDEN);
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            add_row_avx2(dst, src, HIDDEN);
+            return;
+        }
+        for i in 0..HIDDEN {
+            *dst.add(i) += *src.add(i);
+        }
+        }
+    });
+}
+
+/// Run `f(0..count)` across `threads` scoped threads (contiguous index ranges).
+fn par_for<F: Fn(usize) + Sync>(count: usize, threads: usize, f: F) {
+    if count == 0 {
+        return;
+    }
+    let nt = threads.min(count).max(1);
+    if nt == 1 {
+        for i in 0..count {
+            f(i);
+        }
+        return;
+    }
+    let f = &f;
+    std::thread::scope(|s| {
+        for tid in 0..nt {
+            let start = count * tid / nt;
+            let end = count * (tid + 1) / nt;
+            s.spawn(move || {
+                for i in start..end {
+                    f(i);
+                }
+            });
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Pointer wrappers for scoped parallel writes to disjoint elements
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct MutPtr(*mut f32);
+unsafe impl Send for MutPtr {}
+unsafe impl Sync for MutPtr {}
+
+#[derive(Clone, Copy)]
+struct SyncPtr(*mut f32);
+unsafe impl Send for SyncPtr {}
+unsafe impl Sync for SyncPtr {}
+
+#[derive(Clone, Copy)]
+struct SendConstPtr(*const f32);
+unsafe impl Send for SendConstPtr {}
+unsafe impl Sync for SendConstPtr {}
+
+// ---------------------------------------------------------------------------
+// SIMD helpers (x86_64 AVX2 + FMA) and GEMM
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::*;
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn hsum256(v: __m256) -> f32 {
+    let lo = _mm256_castps256_ps128(v);
+    let hi = _mm256_extractf128_ps(v, 1);
+    let s = _mm_add_ps(lo, hi);
+    let s = _mm_hadd_ps(s, s);
+    let s = _mm_hadd_ps(s, s);
+    _mm_cvtss_f32(s)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn rmsnorm_row_avx2(src: *const f32, weight: *const f32, eps: f32, out: *mut f32, d: usize) {
+    let mut s0 = _mm256_setzero_ps();
+    let mut s1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= d {
+        let a = _mm256_loadu_ps(src.add(i));
+        let b = _mm256_loadu_ps(src.add(i + 8));
+        s0 = _mm256_fmadd_ps(a, a, s0);
+        s1 = _mm256_fmadd_ps(b, b, s1);
+        i += 16;
+    }
+    while i + 8 <= d {
+        let a = _mm256_loadu_ps(src.add(i));
+        s0 = _mm256_fmadd_ps(a, a, s0);
+        i += 8;
+    }
+    let mut sumsq = hsum256(_mm256_add_ps(s0, s1));
+    while i < d {
+        sumsq += *src.add(i) * *src.add(i);
+        i += 1;
+    }
+    let inv = 1.0f32 / (sumsq / d as f32 + eps).sqrt();
+    let vinv = _mm256_set1_ps(inv);
+    let mut i = 0usize;
+    while i + 8 <= d {
+        let a = _mm256_loadu_ps(src.add(i));
+        let w = _mm256_loadu_ps(weight.add(i));
+        _mm256_storeu_ps(out.add(i), _mm256_mul_ps(_mm256_mul_ps(a, vinv), w));
+        i += 8;
+    }
+    while i < d {
+        *out.add(i) = *src.add(i) * inv * *weight.add(i);
+        i += 1;
+    }
+}
+
+// GEMM with weights pre-packed in 16-column panels:
+//   packed[(panel * k + kk) * 16 + j] = W[panel * 16 + j, kk]
+// Each panel is a contiguous [k, 16] block (a column strip of W^T). The
+// micro-kernel vectorizes over output columns using scalar broadcasts of X
+// (no horizontal reductions), K-blocking keeps the W chunk in L1 while rows
+// stream past, and tiles (RB rows x NC columns) are distributed over threads.
+
+const PANEL: usize = 16;
+const GEMM_KC: usize = 256;
+const GEMM_RB: usize = 96;
+const GEMM_NC: usize = 32;
+
+/// Pack a row-major [n, k] weight matrix into [n/16][k][16] panels.
+fn pack_panels(raw: &[f32], n: usize, k: usize) -> Vec<f32> {
+    assert!(n % PANEL == 0 && k > 0, "pack_panels: bad shape");
+    assert_eq!(raw.len(), n * k, "pack_panels: size mismatch");
+    let mut out = vec![0f32; n * k];
+    for p in 0..n / PANEL {
+        let base = p * k * PANEL;
+        let mut kb = 0usize;
+        while kb < k {
+            let ke = (kb + 64).min(k);
+            for j in 0..PANEL {
+                let src = &raw[(p * PANEL + j) * k + kb..(p * PANEL + j) * k + ke];
+                for (i, kk) in (kb..ke).enumerate() {
+                    out[base + kk * PANEL + j] = src[i];
+                }
+            }
+            kb = ke;
+        }
+    }
+    out
+}
+
+/// 6 token rows x 16 output columns. `wp` is a packed W chunk [kc, 16] and
+/// `x` points at column kb of the first token row (row stride `ldx`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn kernel_6x16(
+    x: *const f32,
+    ldx: usize,
+    wp: *const f32,
+    kc: usize,
+    y: *mut f32,
+    ldy: usize,
+    add: bool,
+) {
+    let x0 = x;
+    let x1 = x.add(ldx);
+    let x2 = x.add(2 * ldx);
+    let x3 = x.add(3 * ldx);
+    let x4 = x.add(4 * ldx);
+    let x5 = x.add(5 * ldx);
+
+    let mut c00 = _mm256_setzero_ps();
+    let mut c01 = _mm256_setzero_ps();
+    let mut c10 = _mm256_setzero_ps();
+    let mut c11 = _mm256_setzero_ps();
+    let mut c20 = _mm256_setzero_ps();
+    let mut c21 = _mm256_setzero_ps();
+    let mut c30 = _mm256_setzero_ps();
+    let mut c31 = _mm256_setzero_ps();
+    let mut c40 = _mm256_setzero_ps();
+    let mut c41 = _mm256_setzero_ps();
+    let mut c50 = _mm256_setzero_ps();
+    let mut c51 = _mm256_setzero_ps();
+    if add {
+        let mut yp = y;
+        c00 = _mm256_loadu_ps(yp);
+        c01 = _mm256_loadu_ps(yp.add(8));
+        yp = yp.add(ldy);
+        c10 = _mm256_loadu_ps(yp);
+        c11 = _mm256_loadu_ps(yp.add(8));
+        yp = yp.add(ldy);
+        c20 = _mm256_loadu_ps(yp);
+        c21 = _mm256_loadu_ps(yp.add(8));
+        yp = yp.add(ldy);
+        c30 = _mm256_loadu_ps(yp);
+        c31 = _mm256_loadu_ps(yp.add(8));
+        yp = yp.add(ldy);
+        c40 = _mm256_loadu_ps(yp);
+        c41 = _mm256_loadu_ps(yp.add(8));
+        yp = yp.add(ldy);
+        c50 = _mm256_loadu_ps(yp);
+        c51 = _mm256_loadu_ps(yp.add(8));
+    }
+
+    let mut p = wp;
+    let mut kk = 0usize;
+    while kk < kc {
+        let w0 = _mm256_loadu_ps(p);
+        let w1 = _mm256_loadu_ps(p.add(8));
+        let b = _mm256_broadcast_ss(&*x0.add(kk));
+        c00 = _mm256_fmadd_ps(b, w0, c00);
+        c01 = _mm256_fmadd_ps(b, w1, c01);
+        let b = _mm256_broadcast_ss(&*x1.add(kk));
+        c10 = _mm256_fmadd_ps(b, w0, c10);
+        c11 = _mm256_fmadd_ps(b, w1, c11);
+        let b = _mm256_broadcast_ss(&*x2.add(kk));
+        c20 = _mm256_fmadd_ps(b, w0, c20);
+        c21 = _mm256_fmadd_ps(b, w1, c21);
+        let b = _mm256_broadcast_ss(&*x3.add(kk));
+        c30 = _mm256_fmadd_ps(b, w0, c30);
+        c31 = _mm256_fmadd_ps(b, w1, c31);
+        let b = _mm256_broadcast_ss(&*x4.add(kk));
+        c40 = _mm256_fmadd_ps(b, w0, c40);
+        c41 = _mm256_fmadd_ps(b, w1, c41);
+        let b = _mm256_broadcast_ss(&*x5.add(kk));
+        c50 = _mm256_fmadd_ps(b, w0, c50);
+        c51 = _mm256_fmadd_ps(b, w1, c51);
+        p = p.add(PANEL);
+        kk += 1;
+    }
+
+    let mut yp = y;
+    _mm256_storeu_ps(yp, c00);
+    _mm256_storeu_ps(yp.add(8), c01);
+    yp = yp.add(ldy);
+    _mm256_storeu_ps(yp, c10);
+    _mm256_storeu_ps(yp.add(8), c11);
+    yp = yp.add(ldy);
+    _mm256_storeu_ps(yp, c20);
+    _mm256_storeu_ps(yp.add(8), c21);
+    yp = yp.add(ldy);
+    _mm256_storeu_ps(yp, c30);
+    _mm256_storeu_ps(yp.add(8), c31);
+    yp = yp.add(ldy);
+    _mm256_storeu_ps(yp, c40);
+    _mm256_storeu_ps(yp.add(8), c41);
+    yp = yp.add(ldy);
+    _mm256_storeu_ps(yp, c50);
+    _mm256_storeu_ps(yp.add(8), c51);
+}
+
+/// 1 token row x 16 output columns (tail rows, or entire small-M GEMMs).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn kernel_1x16(x: *const f32, wp: *const f32, kc: usize, y: *mut f32, add: bool) {
+    let mut c0 = _mm256_setzero_ps();
+    let mut c1 = _mm256_setzero_ps();
+    if add {
+        c0 = _mm256_loadu_ps(y);
+        c1 = _mm256_loadu_ps(y.add(8));
+    }
+    let mut p = wp;
+    let mut kk = 0usize;
+    while kk < kc {
+        let b = _mm256_broadcast_ss(&*x.add(kk));
+        c0 = _mm256_fmadd_ps(b, _mm256_loadu_ps(p), c0);
+        c1 = _mm256_fmadd_ps(b, _mm256_loadu_ps(p.add(8)), c1);
+        p = p.add(PANEL);
+        kk += 1;
+    }
+    _mm256_storeu_ps(y, c0);
+    _mm256_storeu_ps(y.add(8), c1);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gemm_tile_avx2(
+    x: *const f32,
+    k: usize,
+    wp: *const f32,
+    n: usize,
+    y: *mut f32,
+    r0: usize,
+    rm: usize,
+    c0: usize,
+    cn: usize,
+) {
+    let mut kb = 0usize;
+    while kb < k {
+        let kc = GEMM_KC.min(k - kb);
+        let add = kb > 0;
+        let mut cc = 0usize;
+        while cc < cn {
+            let col = c0 + cc;
+            let panel = col / PANEL;
+            let wp_chunk = wp.add(panel * k * PANEL + kb * PANEL);
+            let mut rr = 0usize;
+            while rr + 6 <= rm {
+                kernel_6x16(
+                    x.add((r0 + rr) * k + kb),
+                    k,
+                    wp_chunk,
+                    kc,
+                    y.add((r0 + rr) * n + col),
+                    n,
+                    add,
+                );
+                rr += 6;
+            }
+            while rr < rm {
+                kernel_1x16(
+                    x.add((r0 + rr) * k + kb),
+                    wp_chunk,
+                    kc,
+                    y.add((r0 + rr) * n + col),
+                    add,
+                );
+                rr += 1;
+            }
+            cc += PANEL;
+        }
+        kb += GEMM_KC;
+    }
+}
+
+unsafe fn gemm_tile_scalar(
+    x: *const f32,
+    k: usize,
+    wp: *const f32,
+    n: usize,
+    y: *mut f32,
+    r0: usize,
+    rm: usize,
+    c0: usize,
+    cn: usize,
+) {
+    for r in r0..r0 + rm {
+        let xp = x.add(r * k);
+        for c in c0..c0 + cn {
+            let panel = c / PANEL;
+            let lane = c % PANEL;
+            let wc = wp.add(panel * k * PANEL + lane);
+            let mut a0 = 0f32;
+            let mut a1 = 0f32;
+            let mut a2 = 0f32;
+            let mut a3 = 0f32;
+            let mut kk = 0usize;
+            while kk + 4 <= k {
+                a0 += *xp.add(kk) * *wc.add(kk * PANEL);
+                a1 += *xp.add(kk + 1) * *wc.add((kk + 1) * PANEL);
+                a2 += *xp.add(kk + 2) * *wc.add((kk + 2) * PANEL);
+                a3 += *xp.add(kk + 3) * *wc.add((kk + 3) * PANEL);
+                kk += 4;
+            }
+            let mut acc = a0 + a1 + a2 + a3;
+            while kk < k {
+                acc += *xp.add(kk) * *wc.add(kk * PANEL);
+                kk += 1;
+            }
+            *y.add(r * n + c) = acc;
+        }
+    }
+}
+
+/// Tiled, multithreaded GEMM: `y[m, n] = x[m, k] * W[n, k]^T`, where `wp` is
+/// the panel-packed form of `W` (see [`pack_panels`]). Dispatches to AVX2+FMA
+/// when available, scalar otherwise.
+fn gemm(x: &[f32], m: usize, k: usize, wp: &[f32], n: usize, y: &mut [f32], threads: usize) {
+    assert!(m > 0 && k > 0 && n > 0, "gemm: empty dimensions");
+    assert_eq!(n % PANEL, 0, "gemm: n must be a multiple of {PANEL}");
+    assert!(x.len() >= m * k, "gemm: x too small");
+    assert!(wp.len() >= n * k, "gemm: packed weights too small");
+    assert!(y.len() >= m * n, "gemm: y too small");
+
+    let nc = GEMM_NC.min(n);
+    let row_tiles = (m + GEMM_RB - 1) / GEMM_RB;
+    let col_panels = (n + nc - 1) / nc;
+    let total = row_tiles * col_panels;
+    let nt = threads.min(total).max(1);
+
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = has_avx2_fma();
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
+    let yptr = MutPtr(y.as_mut_ptr());
+
+    let run = |tid: usize| {
+        let yptr = yptr;
+        let (x, wp) = (x, wp);
+        let start = total * tid / nt;
+        let end = total * (tid + 1) / nt;
+        for t in start..end {
+            let cp = t / row_tiles;
+            let rt = t % row_tiles;
+            let r0 = rt * GEMM_RB;
+            let rm = GEMM_RB.min(m - r0);
+            let c0 = cp * nc;
+            let cn = nc.min(n - c0);
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                unsafe {
+                    gemm_tile_avx2(x.as_ptr(), k, wp.as_ptr(), n, yptr.0, r0, rm, c0, cn);
+                }
+                continue;
+            }
+            let _ = use_avx2;
+            unsafe {
+                gemm_tile_scalar(x.as_ptr(), k, wp.as_ptr(), n, yptr.0, r0, rm, c0, cn);
+            }
+        }
+    };
+
+    if nt == 1 {
+        run(0);
+    } else {
+        let run = &run;
+        std::thread::scope(|s| {
+            for tid in 0..nt {
+                s.spawn(move || run(tid));
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Attention kernels
+// ---------------------------------------------------------------------------
+
+/// Vectorized exp(x) for 8 f32 lanes (Cephes-style range reduction + degree-6
+/// polynomial). Relative error ~2e-7 on [-87, 88]; clamps outside that range.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn exp256_ps(x: __m256) -> __m256 {
+    let log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
+    let ln2_hi = _mm256_set1_ps(0.693145751953125f32);
+    let ln2_lo = _mm256_set1_ps(1.428606765330187e-6f32);
+    let xc = _mm256_min_ps(
+        _mm256_max_ps(x, _mm256_set1_ps(-87.3f32)),
+        _mm256_set1_ps(88.3f32),
+    );
+    let kf = _mm256_round_ps(
+        _mm256_mul_ps(xc, log2e),
+        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
+    );
+    let mut r = _mm256_fnmadd_ps(kf, ln2_hi, xc);
+    r = _mm256_fnmadd_ps(kf, ln2_lo, r);
+    let mut p = _mm256_set1_ps(1.0f32 / 720.0);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f32 / 120.0));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f32 / 24.0));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f32 / 6.0));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5f32));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f32));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f32));
+    let ki = _mm256_cvtps_epi32(kf);
+    let pow2 = _mm256_castsi256_ps(_mm256_slli_epi32(
+        _mm256_add_epi32(ki, _mm256_set1_epi32(127)),
+        23,
+    ));
+    _mm256_mul_ps(p, pow2)
+}
+
+/// out[j] = silu(g[j]) * u[j] = (g / (1 + exp(-g))) * u, vectorized.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn silu_mul_row_avx2(g: *const f32, u: *const f32, out: *mut f32, len: usize) {
+    let one = _mm256_set1_ps(1.0f32);
+    let zero = _mm256_setzero_ps();
+    let mut j = 0usize;
+    while j + 8 <= len {
+        let gv = _mm256_loadu_ps(g.add(j));
+        let uv = _mm256_loadu_ps(u.add(j));
+        let e = exp256_ps(_mm256_sub_ps(zero, gv));
+        let s = _mm256_div_ps(gv, _mm256_add_ps(one, e));
+        _mm256_storeu_ps(out.add(j), _mm256_mul_ps(s, uv));
+        j += 8;
+    }
+    while j < len {
+        let gv = *g.add(j);
+        *out.add(j) = (gv / (1.0 + (-gv).exp())) * *u.add(j);
+        j += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn softmax_inplace(p: *mut f32, n: usize) {
+    // max
+    let mut vmax = _mm256_set1_ps(f32::NEG_INFINITY);
+    let mut j = 0usize;
+    while j + 8 <= n {
+        vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(p.add(j)));
+        j += 8;
+    }
+    let hi = _mm256_extractf128_ps(vmax, 1);
+    let lo = _mm256_castps256_ps128(vmax);
+    let m128 = _mm_max_ps(lo, hi);
+    let m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+    let m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, 1));
+    let mut mx = _mm_cvtss_f32(m128);
+    while j < n {
+        mx = mx.max(*p.add(j));
+        j += 1;
+    }
+    // exp(x - max) and sum
+    let vmx = _mm256_set1_ps(mx);
+    let mut vsum = _mm256_setzero_ps();
+    j = 0;
+    while j + 8 <= n {
+        let e = exp256_ps(_mm256_sub_ps(_mm256_loadu_ps(p.add(j)), vmx));
+        _mm256_storeu_ps(p.add(j), e);
+        vsum = _mm256_add_ps(vsum, e);
+        j += 8;
+    }
+    let mut sum = hsum256(vsum);
+    while j < n {
+        let e = (*p.add(j) - mx).exp();
+        *p.add(j) = e;
+        sum += e;
+        j += 1;
+    }
+    // normalize
+    let inv_s = 1.0f32 / sum;
+    let vinv = _mm256_set1_ps(inv_s);
+    j = 0;
+    while j + 8 <= n {
+        _mm256_storeu_ps(p.add(j), _mm256_mul_ps(_mm256_loadu_ps(p.add(j)), vinv));
+        j += 8;
+    }
+    while j < n {
+        *p.add(j) *= inv_s;
+        j += 1;
+    }
+}
+
+/// Bidirectional attention for one query head over all n keys/values.
+/// Scores phase: 8 queries share every K row load. Value phase: 8 queries x 8
+/// head dims share every V row load (8 ymm accumulators + broadcast).
+/// `scores` must hold at least 8 * n floats.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn attn_head_avx2(
+    q: *const f32,
+    k: *const f32,
+    v: *const f32,
+    n: usize,
+    q_stride: usize,
+    kv_stride: usize,
+    head: usize,
+    kv_head: usize,
+    out: *mut f32,
+    out_stride: usize,
+    scale: f32,
+    scores: *mut f32,
+) {
+    let qoff = head * HEAD_DIM;
+    let koff = kv_head * HEAD_DIM;
+    let mut i0 = 0usize;
+
+    while i0 + 8 <= n {
+        let qp0 = q.add((i0 + 0) * q_stride + qoff);
+        let qp1 = q.add((i0 + 1) * q_stride + qoff);
+        let qp2 = q.add((i0 + 2) * q_stride + qoff);
+        let qp3 = q.add((i0 + 3) * q_stride + qoff);
+        let qp4 = q.add((i0 + 4) * q_stride + qoff);
+        let qp5 = q.add((i0 + 5) * q_stride + qoff);
+        let qp6 = q.add((i0 + 6) * q_stride + qoff);
+        let qp7 = q.add((i0 + 7) * q_stride + qoff);
+
+        // ---- scores: 8 query rows x all keys ----
+        for j in 0..n {
+            let kp = k.add(j * kv_stride + koff);
+            let mut a0 = _mm256_setzero_ps();
+            let mut a1 = _mm256_setzero_ps();
+            let mut a2 = _mm256_setzero_ps();
+            let mut a3 = _mm256_setzero_ps();
+            let mut a4 = _mm256_setzero_ps();
+            let mut a5 = _mm256_setzero_ps();
+            let mut a6 = _mm256_setzero_ps();
+            let mut a7 = _mm256_setzero_ps();
+            let mut kk = 0usize;
+            while kk < HEAD_DIM {
+                let kv = _mm256_loadu_ps(kp.add(kk));
+                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qp0.add(kk)), kv, a0);
+                a1 = _mm256_fmadd_ps(_mm256_loadu_ps(qp1.add(kk)), kv, a1);
+                a2 = _mm256_fmadd_ps(_mm256_loadu_ps(qp2.add(kk)), kv, a2);
+                a3 = _mm256_fmadd_ps(_mm256_loadu_ps(qp3.add(kk)), kv, a3);
+                a4 = _mm256_fmadd_ps(_mm256_loadu_ps(qp4.add(kk)), kv, a4);
+                a5 = _mm256_fmadd_ps(_mm256_loadu_ps(qp5.add(kk)), kv, a5);
+                a6 = _mm256_fmadd_ps(_mm256_loadu_ps(qp6.add(kk)), kv, a6);
+                a7 = _mm256_fmadd_ps(_mm256_loadu_ps(qp7.add(kk)), kv, a7);
+                kk += 8;
+            }
+            *scores.add(j) = hsum256(a0) * scale;
+            *scores.add(n + j) = hsum256(a1) * scale;
+            *scores.add(2 * n + j) = hsum256(a2) * scale;
+            *scores.add(3 * n + j) = hsum256(a3) * scale;
+            *scores.add(4 * n + j) = hsum256(a4) * scale;
+            *scores.add(5 * n + j) = hsum256(a5) * scale;
+            *scores.add(6 * n + j) = hsum256(a6) * scale;
+            *scores.add(7 * n + j) = hsum256(a7) * scale;
+        }
+        for a in 0..8 {
+            softmax_inplace(scores.add(a * n), n);
+        }
+
+        // ---- weighted values: 8 queries x 8 dims tile, share each V row ----
+        let mut d0 = 0usize;
+        while d0 < HEAD_DIM {
+            let mut o0 = _mm256_setzero_ps();
+            let mut o1 = _mm256_setzero_ps();
+            let mut o2 = _mm256_setzero_ps();
+            let mut o3 = _mm256_setzero_ps();
+            let mut o4 = _mm256_setzero_ps();
+            let mut o5 = _mm256_setzero_ps();
+            let mut o6 = _mm256_setzero_ps();
+            let mut o7 = _mm256_setzero_ps();
+            for j in 0..n {
+                let vv = _mm256_loadu_ps(v.add(j * kv_stride + koff + d0));
+                let b0 = _mm256_broadcast_ss(&*scores.add(j));
+                let b1 = _mm256_broadcast_ss(&*scores.add(n + j));
+                let b2 = _mm256_broadcast_ss(&*scores.add(2 * n + j));
+                let b3 = _mm256_broadcast_ss(&*scores.add(3 * n + j));
+                let b4 = _mm256_broadcast_ss(&*scores.add(4 * n + j));
+                let b5 = _mm256_broadcast_ss(&*scores.add(5 * n + j));
+                let b6 = _mm256_broadcast_ss(&*scores.add(6 * n + j));
+                let b7 = _mm256_broadcast_ss(&*scores.add(7 * n + j));
+                o0 = _mm256_fmadd_ps(b0, vv, o0);
+                o1 = _mm256_fmadd_ps(b1, vv, o1);
+                o2 = _mm256_fmadd_ps(b2, vv, o2);
+                o3 = _mm256_fmadd_ps(b3, vv, o3);
+                o4 = _mm256_fmadd_ps(b4, vv, o4);
+                o5 = _mm256_fmadd_ps(b5, vv, o5);
+                o6 = _mm256_fmadd_ps(b6, vv, o6);
+                o7 = _mm256_fmadd_ps(b7, vv, o7);
+            }
+            _mm256_storeu_ps(out.add((i0 + 0) * out_stride + qoff + d0), o0);
+            _mm256_storeu_ps(out.add((i0 + 1) * out_stride + qoff + d0), o1);
+            _mm256_storeu_ps(out.add((i0 + 2) * out_stride + qoff + d0), o2);
+            _mm256_storeu_ps(out.add((i0 + 3) * out_stride + qoff + d0), o3);
+            _mm256_storeu_ps(out.add((i0 + 4) * out_stride + qoff + d0), o4);
+            _mm256_storeu_ps(out.add((i0 + 5) * out_stride + qoff + d0), o5);
+            _mm256_storeu_ps(out.add((i0 + 6) * out_stride + qoff + d0), o6);
+            _mm256_storeu_ps(out.add((i0 + 7) * out_stride + qoff + d0), o7);
+            d0 += 8;
+        }
+        i0 += 8;
+    }
+
+    // Remaining queries (< 8): one at a time, query kept in 8 registers.
+    while i0 < n {
+        let qp = q.add(i0 * q_stride + qoff);
+        let q0 = _mm256_loadu_ps(qp.add(0));
+        let q1 = _mm256_loadu_ps(qp.add(8));
+        let q2 = _mm256_loadu_ps(qp.add(16));
+        let q3 = _mm256_loadu_ps(qp.add(24));
+        let q4 = _mm256_loadu_ps(qp.add(32));
+        let q5 = _mm256_loadu_ps(qp.add(40));
+        let q6 = _mm256_loadu_ps(qp.add(48));
+        let q7 = _mm256_loadu_ps(qp.add(56));
+        for j in 0..n {
+            let kp = k.add(j * kv_stride + koff);
+            let mut a = _mm256_mul_ps(q0, _mm256_loadu_ps(kp.add(0)));
+            a = _mm256_fmadd_ps(q1, _mm256_loadu_ps(kp.add(8)), a);
+            a = _mm256_fmadd_ps(q2, _mm256_loadu_ps(kp.add(16)), a);
+            a = _mm256_fmadd_ps(q3, _mm256_loadu_ps(kp.add(24)), a);
+            a = _mm256_fmadd_ps(q4, _mm256_loadu_ps(kp.add(32)), a);
+            a = _mm256_fmadd_ps(q5, _mm256_loadu_ps(kp.add(40)), a);
+            a = _mm256_fmadd_ps(q6, _mm256_loadu_ps(kp.add(48)), a);
+            a = _mm256_fmadd_ps(q7, _mm256_loadu_ps(kp.add(56)), a);
+            *scores.add(j) = hsum256(a) * scale;
+        }
+        softmax_inplace(scores, n);
+        let mut o0 = _mm256_setzero_ps();
+        let mut o1 = _mm256_setzero_ps();
+        let mut o2 = _mm256_setzero_ps();
+        let mut o3 = _mm256_setzero_ps();
+        let mut o4 = _mm256_setzero_ps();
+        let mut o5 = _mm256_setzero_ps();
+        let mut o6 = _mm256_setzero_ps();
+        let mut o7 = _mm256_setzero_ps();
+        for j in 0..n {
+            let pj = _mm256_broadcast_ss(&*scores.add(j));
+            let vp = v.add(j * kv_stride + koff);
+            o0 = _mm256_fmadd_ps(pj, _mm256_loadu_ps(vp.add(0)), o0);
+            o1 = _mm256_fmadd_ps(pj, _mm256_loadu_ps(vp.add(8)), o1);
+            o2 = _mm256_fmadd_ps(pj, _mm256_loadu_ps(vp.add(16)), o2);
+            o3 = _mm256_fmadd_ps(pj, _mm256_loadu_ps(vp.add(24)), o3);
+            o4 = _mm256_fmadd_ps(pj, _mm256_loadu_ps(vp.add(32)), o4);
+            o5 = _mm256_fmadd_ps(pj, _mm256_loadu_ps(vp.add(40)), o5);
+            o6 = _mm256_fmadd_ps(pj, _mm256_loadu_ps(vp.add(48)), o6);
+            o7 = _mm256_fmadd_ps(pj, _mm256_loadu_ps(vp.add(56)), o7);
+        }
+        let op = out.add(i0 * out_stride + qoff);
+        _mm256_storeu_ps(op.add(0), o0);
+        _mm256_storeu_ps(op.add(8), o1);
+        _mm256_storeu_ps(op.add(16), o2);
+        _mm256_storeu_ps(op.add(24), o3);
+        _mm256_storeu_ps(op.add(32), o4);
+        _mm256_storeu_ps(op.add(40), o5);
+        _mm256_storeu_ps(op.add(48), o6);
+        _mm256_storeu_ps(op.add(56), o7);
+        i0 += 1;
+    }
+}
+
+unsafe fn attn_head_scalar(
+    q: *const f32,
+    k: *const f32,
+    v: *const f32,
+    n: usize,
+    q_stride: usize,
+    kv_stride: usize,
+    head: usize,
+    kv_head: usize,
+    out: *mut f32,
+    out_stride: usize,
+    scale: f32,
+    scores: *mut f32,
+) {
+    let qoff = head * HEAD_DIM;
+    let koff = kv_head * HEAD_DIM;
+    for i in 0..n {
+        let qp = q.add(i * q_stride + qoff);
+        for j in 0..n {
+            let kp = k.add(j * kv_stride + koff);
+            let mut dot = 0f32;
+            for d in 0..HEAD_DIM {
+                dot += *qp.add(d) * *kp.add(d);
+            }
+            *scores.add(j) = dot * scale;
+        }
+        let mut mx = f32::NEG_INFINITY;
+        for j in 0..n {
+            let s = *scores.add(j);
+            if s > mx {
+                mx = s;
+            }
+        }
+        let mut sum = 0f32;
+        for j in 0..n {
+            let e = (*scores.add(j) - mx).exp();
+            *scores.add(j) = e;
+            sum += e;
+        }
+        let op = out.add(i * out_stride + qoff);
+        for d in 0..HEAD_DIM {
+            *op.add(d) = 0.0;
+        }
+        for j in 0..n {
+            let p = *scores.add(j) / sum;
+            let vp = v.add(j * kv_stride + koff);
+            for d in 0..HEAD_DIM {
+                *op.add(d) += p * *vp.add(d);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal private GGUF reader
+// ---------------------------------------------------------------------------
+
+const GGUF_MAGIC: &[u8; 4] = b"GGUF";
+const GGML_TYPE_F32: u32 = 0;
+const GGML_TYPE_F16: u32 = 1;
+const GGML_TYPE_BF16: u32 = 30;
+
+struct TensorInfo {
+    dims: Vec<usize>,
+    ty: u32,
+    offset: u64,
+}
+
+#[derive(Debug, Clone)]
+enum Meta {
+    UInt(u64),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    Arr(Vec<Meta>),
+}
+
+impl Meta {
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            Meta::UInt(v) => Some(*v as f64),
+            Meta::Int(v) => Some(*v as f64),
+            Meta::Float(v) => Some(*v),
+            _ => None,
+        }
+    }
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Meta::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+struct FileCursor {
+    file: File,
+    pos: u64,
+    len: u64,
+}
+
+impl FileCursor {
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), String> {
+        self.file
+            .seek(SeekFrom::Start(self.pos))
+            .map_err(|e| format!("seek failed: {e}"))?;
+        self.file
+            .read_exact(buf)
+            .map_err(|e| format!("read failed at offset {}: {e}", self.pos))?;
+        self.pos += buf.len() as u64;
+        Ok(())
+    }
+    fn read_vec(&mut self, n: usize) -> Result<Vec<u8>, String> {
+        if self.pos.checked_add(n as u64).map_or(true, |e| e > self.len) {
+            return Err(format!("unexpected EOF reading {n} bytes at {}", self.pos));
+        }
+        let mut v = vec![0u8; n];
+        self.read_exact(&mut v)?;
+        Ok(v)
+    }
+    fn u8(&mut self) -> Result<u8, String> {
+        let mut b = [0u8; 1];
+        self.read_exact(&mut b)?;
+        Ok(b[0])
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        let mut b = [0u8; 4];
+        self.read_exact(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+    fn u64(&mut self) -> Result<u64, String> {
+        let mut b = [0u8; 8];
+        self.read_exact(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+    fn i64(&mut self) -> Result<i64, String> {
+        let mut b = [0u8; 8];
+        self.read_exact(&mut b)?;
+        Ok(i64::from_le_bytes(b))
+    }
+    fn f32(&mut self) -> Result<f32, String> {
+        Ok(f32::from_bits(self.u32()?))
+    }
+    fn f64(&mut self) -> Result<f64, String> {
+        Ok(f64::from_bits(self.u64()?))
+    }
+    fn string(&mut self) -> Result<String, String> {
+        let n = self.u64()? as usize;
+        if n > 1 << 28 {
+            return Err(format!("implausible GGUF string length {n}"));
+        }
+        let bytes = self.read_vec(n)?;
+        String::from_utf8(bytes).map_err(|e| format!("invalid utf-8 in GGUF string: {e}"))
+    }
+}
+
+struct Gguf {
+    cur: FileCursor,
+    infos: HashMap<String, TensorInfo>,
+    kv: HashMap<String, Meta>,
+    data_start: u64,
+}
+
+impl Gguf {
+    fn open(path: &Path) -> Result<Self, String> {
+        let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        let len = file
+            .metadata()
+            .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
+            .len();
+        let mut cur = FileCursor { file, pos: 0, len };
+        let mut magic = [0u8; 4];
+        cur.read_exact(&mut magic)?;
+        if &magic != GGUF_MAGIC {
+            return Err(format!("{}: not a GGUF file (bad magic)", path.display()));
+        }
+        let version = cur.u32()?;
+        if version != 2 && version != 3 {
+            return Err(format!("unsupported GGUF version {version}"));
+        }
+        let tensor_count = cur.u64()? as usize;
+        let kv_count = cur.u64()? as usize;
+        let mut kv = HashMap::new();
+        for i in 0..kv_count {
+            let key = cur.string().map_err(|e| format!("kv[{i}] key: {e}"))?;
+            let ty = cur.u32()?;
+            let val = read_meta(&mut cur, ty, 0).map_err(|e| format!("kv '{key}': {e}"))?;
+            kv.insert(key, val);
+        }
+        let mut infos = HashMap::with_capacity(tensor_count);
+        for i in 0..tensor_count {
+            let name = cur.string().map_err(|e| format!("tensor[{i}] name: {e}"))?;
+            let nd = cur.u32()? as usize;
+            if nd == 0 || nd > 8 {
+                return Err(format!("tensor '{name}': bad n_dims {nd}"));
+            }
+            let mut dims = Vec::with_capacity(nd);
+            for _ in 0..nd {
+                let d = cur.u64()? as usize;
+                if d == 0 || d > (1usize << 31) {
+                    return Err(format!("tensor '{name}': bad dim {d}"));
+                }
+                dims.push(d);
+            }
+            let ty = cur.u32()?;
+            let offset = cur.u64()?;
+            infos.insert(name, TensorInfo { dims, ty, offset });
+        }
+        let alignment = kv
+            .get("general.alignment")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as u64)
+            .filter(|v| *v > 0 && *v <= 1 << 20)
+            .unwrap_or(32);
+        let header_end = cur.pos;
+        let data_start = (header_end + alignment - 1) / alignment * alignment;
+        if data_start > len {
+            return Err("GGUF header extends past end of file".into());
+        }
+        Ok(Self {
+            cur,
+            infos,
+            kv,
+            data_start,
+        })
+    }
+
+    fn has_tensor(&self, name: &str) -> bool {
+        self.infos.contains_key(name)
+    }
+
+    fn get_f64(&self, key: &str) -> Option<f64> {
+        self.kv.get(key).and_then(|v| v.as_f64())
+    }
+
+    fn get_f32(&self, key: &str) -> Option<f32> {
+        self.get_f64(key).map(|v| v as f32)
+    }
+
+    fn get_str(&self, key: &str) -> Option<&str> {
+        self.kv.get(key).and_then(|v| v.as_str())
+    }
+
+    /// Load a tensor, validating its GGUF dimensions, and convert to f32.
+    /// `expect_dims` are in GGUF order (ne[0], ne[1], ...).
+    fn tensor_f32(&mut self, name: &str, expect_dims: &[usize]) -> Result<Vec<f32>, String> {
+        let (dims, ty, offset) = {
+            let info = self
+                .infos
+                .get(name)
+                .ok_or_else(|| format!("missing required tensor '{name}'"))?;
+            (info.dims.clone(), info.ty, info.offset)
+        };
+        if dims != expect_dims {
+            return Err(format!(
+                "tensor '{name}': dims {dims:?} != expected {expect_dims:?}"
+            ));
+        }
+        let n: usize = dims.iter().product();
+        let elem = match ty {
+            GGML_TYPE_F32 => 4usize,
+            GGML_TYPE_F16 | GGML_TYPE_BF16 => 2usize,
+            other => {
+                return Err(format!(
+                    "tensor '{name}': unsupported ggml type {other} (need F32/F16/BF16)"
+                ))
+            }
+        };
+        let nbytes = n
+            .checked_mul(elem)
+            .ok_or_else(|| format!("tensor '{name}': size overflow"))?;
+        let start = self
+            .data_start
+            .checked_add(offset)
+            .ok_or_else(|| format!("tensor '{name}': offset overflow"))?;
+        if start + nbytes as u64 > self.cur.len {
+            return Err(format!("tensor '{name}': data extends past end of file"));
+        }
+        self.cur.pos = start;
+        let raw = self.cur.read_vec(nbytes)?;
+        let mut out = vec![0f32; n];
+        match ty {
+            GGML_TYPE_F32 => {
+                for (i, o) in out.iter_mut().enumerate() {
+                    *o = f32::from_le_bytes([
+                        raw[4 * i],
+                        raw[4 * i + 1],
+                        raw[4 * i + 2],
+                        raw[4 * i + 3],
+                    ]);
+                }
+            }
+            GGML_TYPE_BF16 => {
+                for (i, o) in out.iter_mut().enumerate() {
+                    let u = u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]);
+                    *o = f32::from_bits((u as u32) << 16);
+                }
+            }
+            GGML_TYPE_F16 => {
+                for (i, o) in out.iter_mut().enumerate() {
+                    let u = u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]);
+                    *o = f16_to_f32(u);
+                }
+            }
+            _ => unreachable!(),
+        }
+        if !out.iter().all(|v| v.is_finite()) {
+            return Err(format!("tensor '{name}' contains non-finite values"));
+        }
+        Ok(out)
+    }
+}
+
+fn read_meta(cur: &mut FileCursor, ty: u32, depth: u32) -> Result<Meta, String> {
+    if depth > 4 {
+        return Err("metadata array nesting too deep".into());
+    }
+    Ok(match ty {
+        0 => Meta::UInt(cur.u8()? as u64),
+        1 => Meta::Int(cur.u8()? as i8 as i64),
+        2 => {
+            let mut b = [0u8; 2];
+            cur.read_exact(&mut b)?;
+            Meta::UInt(u16::from_le_bytes(b) as u64)
+        }
+        3 => {
+            let mut b = [0u8; 2];
+            cur.read_exact(&mut b)?;
+            Meta::Int(i16::from_le_bytes(b) as i64)
+        }
+        4 => Meta::UInt(cur.u32()? as u64),
+        5 => Meta::Int(cur.u32()? as i32 as i64),
+        6 => Meta::Float(cur.f32()? as f64),
+        7 => Meta::Bool(cur.u8()? != 0),
+        8 => Meta::Str(cur.string()?),
+        9 => {
+            let et = cur.u32()?;
+            let n = cur.u64()? as usize;
+            if n > 1 << 24 {
+                return Err(format!("implausible metadata array length {n}"));
+            }
+            let mut v = Vec::with_capacity(n.min(4096));
+            for _ in 0..n {
+                v.push(read_meta(cur, et, depth + 1)?);
+            }
+            Meta::Arr(v)
+        }
+        10 => Meta::UInt(cur.u64()?),
+        11 => Meta::Int(cur.i64()?),
+        12 => Meta::Float(cur.f64()?),
+        other => return Err(format!("unknown GGUF metadata type {other}")),
+    })
+}
+
+fn validate_metadata(g: &Gguf) -> Result<(), String> {
+    if let Some(arch) = g.get_str("general.architecture") {
+        if arch != "clip" {
+            return Err(format!("unexpected architecture '{arch}' (expected 'clip')"));
+        }
+    }
+    if let Some(ty) = g.get_str("general.type") {
+        if ty != "mmproj" {
+            return Err(format!("unexpected general.type '{ty}' (expected 'mmproj')"));
+        }
+    }
+    let proj_ok = match g.kv.get("clip.vision.projector_type") {
+        Some(Meta::Str(s)) => s == "lfm3vl",
+        Some(Meta::Arr(items)) => items.iter().any(|m| m.as_str() == Some("lfm3vl")),
+        _ => false,
+    };
+    if !proj_ok {
+        return Err("missing or unsupported clip.vision.projector_type (need 'lfm3vl')".into());
+    }
+    if let Some(Meta::Bool(b)) = g.kv.get("clip.has_vision_encoder") {
+        if !*b {
+            return Err("mmproj has no vision encoder".into());
+        }
+    }
+    let int_checks: [(&str, u64); 7] = [
+        ("clip.vision.embedding_length", HIDDEN as u64),
+        ("clip.vision.feed_forward_length", FFN as u64),
+        ("clip.vision.block_count", N_LAYERS as u64),
+        ("clip.vision.attention.head_count", N_HEADS as u64),
+        ("clip.vision.attention.head_count_kv", N_KV_HEADS as u64),
+        ("clip.vision.patch_size", PATCH_SIZE as u64),
+        ("clip.vision.spatial_merge_size", MERGE as u64),
+    ];
+    for (key, want) in int_checks {
+        match g.get_f64(key) {
+            Some(v) if v as u64 == want => {}
+            Some(v) => return Err(format!("{key} = {v}, but this encoder requires {want}")),
+            None => return Err(format!("missing GGUF metadata key '{key}'")),
+        }
+    }
+    if let Some(v) = g.get_f64("clip.vision.projection_dim") {
+        if v as usize != OUT_DIM {
+            return Err(format!("clip.vision.projection_dim = {v}, expected {OUT_DIM}"));
+        }
+    }
+    Ok(())
+}
+
+/// IEEE 754 binary16 -> f32.
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let mant = (h & 0x3ff) as u32;
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut e: i32 = -14;
+            let mut m = mant;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x3ff;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    fn proc_mem_mb() -> (f64, f64) {
+        // (VmRSS, VmHWM) in MiB
+        let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let get = |key: &str| -> f64 {
+            s.lines()
+                .find(|l| l.starts_with(key))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<f64>().ok())
+                .map(|kb| kb / 1024.0)
+                .unwrap_or(0.0)
+        };
+        (get("VmRSS:"), get("VmHWM:"))
+    }
+
+    fn proc_cpu_secs() -> f64 {
+        let s = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        if let Some(pos) = s.rfind(')') {
+            let f: Vec<&str> = s[pos + 2..].split_whitespace().collect();
+            if f.len() > 12 {
+                let u: f64 = f[11].parse().unwrap_or(0.0);
+                let k: f64 = f[12].parse().unwrap_or(0.0);
+                return (u + k) / 100.0; // USER_HZ = 100
+            }
+        }
+        0.0
+    }
+
+    fn mmproj_path() -> Option<PathBuf> {
+        if let Ok(p) = std::env::var("VISION_MMPROJ") {
+            let p = PathBuf::from(p);
+            return if p.exists() { Some(p) } else { None };
+        }
+        let home = std::env::var("HOME").ok()?;
+        let p = PathBuf::from(home).join("brr-models/mmproj-LFM3-VL-2B-BF16.gguf");
+        if p.exists() {
+            Some(p)
+        } else {
+            None
+        }
+    }
+
+    fn golden_dir() -> Option<PathBuf> {
+        let d = PathBuf::from(std::env::var("VISION_GOLDEN").ok()?);
+        if d.is_dir() {
+            Some(d)
+        } else {
+            None
+        }
+    }
+
+    fn read_f32_file(path: &Path) -> Vec<f32> {
+        let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        assert!(bytes.len() % 4 == 0, "{}: size not multiple of 4", path.display());
+        bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    /// (max_abs, rel_l2, max_abs / max_ref)
+    fn diff_stats(got: &[f32], want: &[f32]) -> (f64, f64, f64) {
+        assert_eq!(got.len(), want.len(), "length mismatch {} vs {}", got.len(), want.len());
+        let mut max_abs = 0f64;
+        let mut diff_sq = 0f64;
+        let mut ref_sq = 0f64;
+        let mut ref_max = 0f64;
+        for (&g, &w) in got.iter().zip(want.iter()) {
+            let g = g as f64;
+            let w = w as f64;
+            let d = (g - w).abs();
+            max_abs = max_abs.max(d);
+            diff_sq += d * d;
+            ref_sq += w * w;
+            ref_max = ref_max.max(w.abs());
+        }
+        (max_abs, (diff_sq / ref_sq.max(1e-300)).sqrt(), max_abs / ref_max.max(1e-300))
+    }
+
+    /// Reorder raster-order rows [gh*gw, d] into merge-block order [gh*gw, d].
+    fn raster_to_merge_rows(h: &[f32], gh: usize, gw: usize, d: usize) -> Vec<f32> {
+        let nb_h = gh / MERGE;
+        let nb_w = gw / MERGE;
+        let mut out = vec![0f32; gh * gw * d];
+        for bh in 0..nb_h {
+            for bw in 0..nb_w {
+                let bi = bh * nb_w + bw;
+                for q in 0..MERGE2 {
+                    let r = bh * MERGE + q / MERGE;
+                    let c = bw * MERGE + q % MERGE;
+                    let src = (r * gw + c) * d;
+                    let dst = (bi * MERGE2 + q) * d;
+                    out[dst..dst + d].copy_from_slice(&h[src..src + d]);
+                }
+            }
+        }
+        out
+    }
+
+    /// Merge-block patches -> raster patches (test helper).
+    fn merge_to_raster_patches(patches: &[f32], gh: usize, gw: usize) -> Vec<f32> {
+        let nbw = gw / MERGE;
+        let mut out = vec![0f32; gh * gw * PATCH_DIM];
+        for row in 0..gh {
+            for col in 0..gw {
+                let dst = row * gw + col;
+                let block = (row / MERGE) * nbw + (col / MERGE);
+                let src = block * MERGE2 + (row % MERGE) * MERGE + (col % MERGE);
+                out[dst * PATCH_DIM..(dst + 1) * PATCH_DIM]
+                    .copy_from_slice(&patches[src * PATCH_DIM..(src + 1) * PATCH_DIM]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn erf_gelu_accuracy() {
+        let erf_ref = [
+            (-2.5f64, -0.999593047982555f64),
+            (-1.0, -0.8427007929497149),
+            (-0.5, -0.5204998778130465),
+            (0.0, 0.0),
+            (0.5, 0.5204998778130465),
+            (1.0, 0.8427007929497149),
+            (2.5, 0.999593047982555),
+        ];
+        for (x, want) in erf_ref {
+            let got = erf_f64(x);
+            assert!((got - want).abs() < 1e-13, "erf({x}) = {got}, want {want}");
+        }
+        // Continuity around the series / continued-fraction switch and odd symmetry.
+        for x in [1.9999f64, 2.0, 2.0001, 3.5, -3.5, 5.9, 6.1, 50.0, -50.0] {
+            let a = erf_f64(x);
+            let b = erf_f64(x + 1e-7);
+            assert!((a - b).abs() < 1e-6, "erf discontinuity at {x}: {a} vs {b}");
+            assert!((erf_f64(-x) + a).abs() < 1e-14, "erf not odd at {x}");
+        }
+        // torch.nn.functional.gelu(float32) reference values.
+        let gelu_ref: [(f32, f32); 14] = [
+            (-6.0, 0.0),
+            (-3.0, -0.004049867391586304),
+            (-1.5, -0.10021086037158966),
+            (-0.5, -0.1542687863111496),
+            (-0.1, -0.04601721093058586),
+            (0.0, 0.0),
+            (0.1, 0.05398279055953026),
+            (0.5, 0.3457311987876892),
+            (1.0, 0.8413447141647339),
+            (1.5, 1.3997890949249268),
+            (2.0, 1.9544999599456787),
+            (2.5, 2.48447585105896),
+            (3.0, 2.995950222015381),
+            (5.0, 4.999998569488525),
+        ];
+        for (x, want) in gelu_ref {
+            let got = gelu(x);
+            assert!(
+                (got - want).abs() <= 2e-6 * want.abs().max(1.0),
+                "gelu({x}) = {got}, want {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn f16_conversion() {
+        assert_eq!(f16_to_f32(0x0000), 0.0);
+        assert_eq!(f16_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_to_f32(0xbc00), -1.0);
+        assert_eq!(f16_to_f32(0x4000), 2.0);
+        assert_eq!(f16_to_f32(0xc000), -2.0);
+        assert_eq!(f16_to_f32(0x7bff), 65504.0);
+        assert_eq!(f16_to_f32(0x0001), 2f32.powi(-24));
+        assert_eq!(f16_to_f32(0x3555), 0.33325195);
+        assert!(f16_to_f32(0x7c00).is_infinite() && f16_to_f32(0x7c00) > 0.0);
+        assert!(f16_to_f32(0x7e00).is_nan());
+    }
+
+    #[test]
+    fn load_and_threads() {
+        let Some(path) = mmproj_path() else {
+            eprintln!("skipping load_and_threads: mmproj not found");
+            return;
+        };
+        let t0 = Instant::now();
+        let mut enc = VisionEncoder::load(&path).expect("load mmproj");
+        eprintln!("loaded mmproj in {:.2}s, threads={}", t0.elapsed().as_secs_f64(), enc.num_threads());
+        assert!(enc.num_threads() >= 1 && enc.num_threads() <= 8);
+        enc.set_threads(3);
+        assert_eq!(enc.num_threads(), 3);
+        enc.set_threads(0);
+        assert_eq!(enc.num_threads(), 1);
+        assert_eq!(enc.layers.len(), N_LAYERS);
+        let mut n_conv = 0;
+        let mut n_attn = 0;
+        for l in &enc.layers {
+            match l.op {
+                Op::Conv(_) => n_conv += 1,
+                Op::Attn(_) => n_attn += 1,
+            }
+        }
+        assert_eq!((n_conv, n_attn), (8, 6));
+        // Layer types follow the reference: conv,conv,attn,conv,attn,...
+        let expect_conv = [true, true, false, true, false, true, false, true, false, true, false, true, false, true];
+        for (i, l) in enc.layers.iter().enumerate() {
+            assert_eq!(matches!(l.op, Op::Conv(_)), expect_conv[i], "layer {i} type");
+        }
+        // Invalid inputs must error, not panic.
+        let bad = VisionImage { grid_h: 3, grid_w: 2, patches: vec![0.0; 6 * PATCH_DIM] };
+        assert!(enc.encode(&bad).is_err());
+        let bad2 = VisionImage { grid_h: 2, grid_w: 2, patches: vec![0.0; 3 * PATCH_DIM] };
+        assert!(enc.encode(&bad2).is_err());
+        assert!(enc.encode_raster(&[], 0, 2).is_err());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn exp256_and_silu_accuracy() {
+        use std::arch::x86_64::*;
+        if !has_avx2_fma() {
+            return;
+        }
+        let mut worst = 0f64;
+        let mut x = -87.0f32;
+        while x <= 20.0 {
+            let want = x.exp();
+            let mut got = [0f32; 8];
+            unsafe {
+                _mm256_storeu_ps(got.as_mut_ptr(), exp256_ps(_mm256_set1_ps(x)));
+            }
+            for g in got {
+                if want > 1e-35 {
+                    let rel = ((g - want).abs() as f64) / want as f64;
+                    worst = worst.max(rel);
+                    assert!(rel < 3e-6, "exp({x}): got {g}, want {want}, rel {rel}");
+                }
+            }
+            x += 0.0137;
+        }
+        assert!(worst < 2e-6, "exp256 worst rel error {worst}");
+
+        // SiLU * up vectorized vs scalar, including extreme magnitudes.
+        let gs: Vec<f32> = (-200..=200).map(|i| i as f32 * 0.1).chain([-100.0, 100.0, 0.0]).collect();
+        let us: Vec<f32> = gs.iter().map(|g| 0.5 + 0.01 * g).collect();
+        let mut out = vec![0f32; gs.len()];
+        unsafe {
+            silu_mul_row_avx2(gs.as_ptr(), us.as_ptr(), out.as_mut_ptr(), gs.len());
+        }
+        for i in 0..gs.len() {
+            let want = gs[i] / (1.0 + (-gs[i]).exp()) * us[i];
+            let got = out[i];
+            let tol = 5e-6 * want.abs().max(us[i].abs().max(1e-6));
+            assert!((got - want).abs() <= tol, "silu_mul({}, {}): got {got}, want {want}", gs[i], us[i]);
+        }
+    }
+
+    #[test]
+    fn invalid_files_error_cleanly() {
+        let dir = std::env::temp_dir();
+        let bad = dir.join(format!("brr_vision_bad_{}.gguf", std::process::id()));
+        std::fs::write(&bad, b"not a gguf file at all").unwrap();
+        assert!(VisionEncoder::load(&bad).is_err());
+        // Truncated magic only.
+        std::fs::write(&bad, b"GGUF").unwrap();
+        assert!(VisionEncoder::load(&bad).is_err());
+        let _ = std::fs::remove_file(&bad);
+        assert!(VisionEncoder::load(Path::new("/nonexistent/nope.gguf")).is_err());
+    }
+
+    fn golden_case(tag: &str, gh: usize, gw: usize) {
+        let Some(path) = mmproj_path() else {
+            eprintln!("skipping golden {tag}: mmproj not found");
+            return;
+        };
+        let Some(dir) = golden_dir() else {
+            eprintln!("skipping golden {tag}: VISION_GOLDEN not set");
+            return;
+        };
+        let enc = VisionEncoder::load(&path).expect("load mmproj");
+        let pv = read_f32_file(&dir.join(format!("{tag}_pv.bin")));
+        let n = gh * gw;
+        assert_eq!(pv.len(), n * PATCH_DIM);
+
+        let img = VisionImage { grid_h: gh, grid_w: gw, patches: pv.clone() };
+        let emb = enc.encode(&img).expect("encode");
+
+        // Re-run through the hooked path to compare every layer against HF.
+        let x0 = merge_to_raster_patches(&pv, gh, gw);
+        let mut layer_stats = Vec::new();
+        let emb2 = enc.forward_from_raster_pixels(&x0, gh, gw, |li, h| {
+            if li == usize::MAX {
+                let want = read_f32_file(&dir.join(format!("{tag}_embnorm.bin")));
+                let got = raster_to_merge_rows(h, gh, gw, HIDDEN);
+                let st = diff_stats(&got, &want);
+                layer_stats.push(("embnorm".to_string(), st));
+                assert!(st.0 < 1e-5, "{tag} embnorm max_abs {} too large", st.0);
+            } else {
+                let want = read_f32_file(&dir.join(format!("{tag}_layer{li}.bin")));
+                let got = raster_to_merge_rows(h, gh, gw, HIDDEN);
+                let st = diff_stats(&got, &want);
+                if li == N_LAYERS - 1 {
+                    let want_hs = read_f32_file(&dir.join(format!("{tag}_hs.bin")));
+                    let st_hs = diff_stats(&got, &want_hs);
+                    eprintln!(
+                        "{tag}: final hidden vs hs.bin: max_abs {:.3e} rel {:.3e}",
+                        st_hs.0, st_hs.1
+                    );
+                    assert!(
+                        st_hs.0 < 2e-3 && st_hs.1 < 5e-5,
+                        "{tag} final hidden mismatch: max_abs {:.3e} rel {:.3e}",
+                        st_hs.0,
+                        st_hs.1
+                    );
+                }
+                assert!(
+                    st.0 < 2e-3 && st.1 < 5e-5,
+                    "{tag} layer{li} mismatch: max_abs {:.3e} rel {:.3e}",
+                    st.0,
+                    st.1
+                );
+                layer_stats.push((format!("layer{li}"), st));
+            }
+        });
+        assert_eq!(emb, emb2, "hooked path changed output");
+
+        let want_emb = read_f32_file(&dir.join(format!("{tag}_emb.bin")));
+        let st = diff_stats(&emb, &want_emb);
+        eprintln!("{tag}: final embeddings: max_abs {:.3e} rel {:.3e} max_rel {:.3e}", st.0, st.1, st.2);
+        for (name, (ma, rel, mr)) in &layer_stats {
+            eprintln!("  {name:8}: max_abs {ma:.3e} rel {rel:.3e} max_rel {mr:.3e}");
+        }
+        assert!(st.0 < 2e-4, "{tag} embedding max_abs {:.3e} too large", st.0);
+        assert!(st.1 < 3e-5, "{tag} embedding rel_l2 {:.3e} too large", st.1);
+        assert!(emb.iter().all(|v| v.is_finite()));
+
+        // encode_raster with raster-ordered patches must give the same result.
+        let raster = merge_to_raster_patches(&pv, gh, gw);
+        let emb_r = enc.encode_raster(&raster, gh, gw).expect("encode_raster");
+        assert_eq!(emb, emb_r, "{tag}: encode vs encode_raster differ");
+
+        // Determinism across thread counts (bitwise: each output element has a
+        // fixed reduction order independent of thread scheduling).
+        let mut enc1 = VisionEncoder::load(&path).expect("load");
+        enc1.set_threads(1);
+        let emb1 = enc1.encode(&img).expect("encode 1 thread");
+        let d = diff_stats(&emb1, &emb);
+        eprintln!("{tag}: 1-thread vs default-thread diff: max_abs {:.3e}", d.0);
+        assert_eq!(emb1, emb, "{tag}: result depends on thread count");
+    }
+
+    #[test]
+    fn golden_g2x2() {
+        golden_case("g2x2", 2, 2);
+    }
+
+    #[test]
+    fn golden_g4x6() {
+        golden_case("g4x6", 4, 6);
+    }
+
+    #[test]
+    fn golden_g4x4() {
+        golden_case("g4x4", 4, 4);
+    }
+
+    #[test]
+    fn golden_g6x10() {
+        golden_case("g6x10", 6, 10);
+    }
+
+    #[test]
+    fn golden_g8x8() {
+        golden_case("g8x8", 8, 8);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_breakdown() {
+        let Some(path) = mmproj_path() else { return; };
+        let mut enc = VisionEncoder::load(&path).expect("load");
+        if let Ok(t) = std::env::var("VISION_THREADS") {
+            if let Ok(t) = t.parse::<usize>() { enc.set_threads(t); }
+        }
+        let gh = std::env::var("VISION_GH").ok().and_then(|v| v.parse().ok()).unwrap_or(32usize);
+        let gw = gh;
+        let n = gh * gw;
+        let mut s = 0x12345678u32;
+        let mut pv = Vec::with_capacity(n * PATCH_DIM);
+        for _ in 0..n * PATCH_DIM {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            pv.push((s >> 8) as f32 / (1u32 << 23) as f32 * 2.0 - 1.0);
+        }
+        // raster x0
+        let x0 = pv;
+        let mut last = Instant::now();
+        let mut last_cpu = proc_cpu_secs();
+        let mut layer_times: Vec<(f64, f64)> = Vec::new();
+        let mut embed_time = (0.0, 0.0);
+        let emb = enc.forward_from_raster_pixels(&x0, gh, gw, |li, _h| {
+            let now = Instant::now();
+            let cpu = proc_cpu_secs();
+            let dt = (now.duration_since(last).as_secs_f64(), cpu - last_cpu);
+            if li == usize::MAX { embed_time = dt; } else { layer_times.push(dt); }
+            last = now;
+            last_cpu = cpu;
+        });
+        let proj_time = (last.elapsed().as_secs_f64(), proc_cpu_secs() - last_cpu);
+        eprintln!("grid {gh}x{gw} threads {}: embed wall {:.3}s cpu {:.2}s", enc.num_threads(), embed_time.0, embed_time.1);
+        for (i, t) in layer_times.iter().enumerate() {
+            let kind = if matches!(enc.layers[i].op, Op::Conv(_)) { "conv" } else { "attn" };
+            eprintln!("  layer {i:2} ({kind}): wall {:.3}s cpu {:.2}s", t.0, t.1);
+        }
+        eprintln!("  projector: wall {:.3}s cpu {:.2}s", proj_time.0, proj_time.1);
+        let wsum: f64 = layer_times.iter().map(|t| t.0).sum();
+        let csum: f64 = layer_times.iter().map(|t| t.1).sum();
+        eprintln!("  layer sum: wall {:.3}s cpu {:.2}s, total wall {:.3}s cpu {:.2}s, out {}", wsum, csum, embed_time.0 + wsum + proj_time.0, embed_time.1 + csum + proj_time.1, emb.len());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_512() {
+        let Some(path) = mmproj_path() else {
+            eprintln!("skipping bench: mmproj not found");
+            return;
+        };
+        let t0 = Instant::now();
+        let mut enc = VisionEncoder::load(&path).expect("load");
+        if let Ok(t) = std::env::var("VISION_THREADS") {
+            if let Ok(t) = t.parse::<usize>() { enc.set_threads(t); }
+        }
+        let (rss, hwm) = proc_mem_mb();
+        eprintln!(
+            "load: {:.3}s, threads {}, RSS {:.0} MiB, peak RSS {:.0} MiB",
+            t0.elapsed().as_secs_f64(),
+            enc.num_threads(),
+            rss,
+            hwm
+        );
+        let gh = 32;
+        let gw = 32;
+        let n = gh * gw;
+        // deterministic pseudo-random pixels in [-1, 1]
+        let mut s = 0x12345678u32;
+        let mut pv = Vec::with_capacity(n * PATCH_DIM);
+        for _ in 0..n * PATCH_DIM {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            pv.push((s >> 8) as f32 / (1u32 << 23) as f32 * 2.0 - 1.0);
+        }
+        let img = VisionImage { grid_h: gh, grid_w: gw, patches: pv };
+        for it in 0..5 {
+            let c0 = proc_cpu_secs();
+            let t = Instant::now();
+            let emb = enc.encode(&img).expect("encode");
+            let dt = t.elapsed().as_secs_f64();
+            let cpu = proc_cpu_secs() - c0;
+            let absmax = emb.iter().fold(0f32, |a, &b| a.max(b.abs()));
+            let norm: f64 = emb.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+            let (rss, _hwm) = proc_mem_mb();
+            eprintln!(
+                "512x512 ({} patches -> {} tokens) iter {it}: wall {:.3}s, cpu {:.2}s ({} threads), RSS {:.0} MiB, absmax {:.4}, l2 {:.4}",
+                n,
+                emb.len() / OUT_DIM,
+                dt,
+                cpu,
+                enc.num_threads(),
+                rss,
+                absmax,
+                norm
+            );
+        }
+    }
+}

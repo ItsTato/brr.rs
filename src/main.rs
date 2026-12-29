@@ -1,3 +1,688 @@
+//! brr command line interface: single-turn chat / raw completion / benchmark.
+
+use brr::chat::{self, ChatMessage, ChatOptions};
+use brr::image::{self, RgbImage};
+use brr::model::{Config, Model};
+use brr::sampler::{Sampler, SamplerConfig};
+use brr::tokenizer::Tokenizer;
+use brr::vision::{VisionEncoder, VisionImage};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+struct Common {
+    model: PathBuf,
+    mmproj: Option<PathBuf>,
+    prompt: Option<String>,
+    system: Option<String>,
+    default_system: bool,
+    images: Vec<PathBuf>,
+    max_tokens: usize,
+    threads: usize,
+    ctx: Option<usize>,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    min_p: f32,
+    repetition_penalty: f32,
+    seed: u64,
+    greedy: bool,
+    think: bool,
+    raw: bool,
+    no_bos: bool,
+    ids: Option<Vec<u32>>,
+    stop_ids: Vec<u32>,
+    stats: bool,
+    json: bool,
+    quiet: bool,
+    dump_tokens: bool,
+    runs: usize,
+    warmup: usize,
+    bench_tokens: Option<usize>,
+    ignore_eos: bool,
+}
+
+impl Default for Common {
+    fn default() -> Self {
+        Self {
+            model: PathBuf::new(),
+            mmproj: None,
+            prompt: None,
+            system: None,
+            default_system: false,
+            images: Vec::new(),
+            max_tokens: 128,
+            threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4),
+            ctx: None,
+            temperature: 0.1,
+            top_k: 50,
+            top_p: 1.0,
+            min_p: 0.0,
+            repetition_penalty: 1.1,
+            seed: 0,
+            greedy: false,
+            think: false,
+            raw: false,
+            no_bos: false,
+            ids: None,
+            stop_ids: Vec::new(),
+            stats: false,
+            json: false,
+            quiet: false,
+            dump_tokens: false,
+            runs: 1,
+            warmup: 0,
+            bench_tokens: None,
+            ignore_eos: false,
+        }
+    }
+}
+
+fn usage() {
+    println!(
+        r#"brr {VERSION} — from-scratch CPU inference engine for LFM3-VL-2B
+
+USAGE:
+    brr run   --model <gguf> [options]      Chat / raw completion
+    brr bench --model <gguf> [options]      Prefill + decode throughput benchmark
+    brr info  --model <gguf> [--mmproj <mmproj.gguf>]
+
+COMMON OPTIONS:
+    --model <path>            Language model GGUF (required)
+    --mmproj <path>           Vision projector GGUF (required for --image)
+    --prompt <text>           User prompt (chat mode) or raw text (--raw)
+    --system <text>           Optional system message
+    --default-system          Use Liquid's default system message
+    --image <path>            Attach an image (repeatable)
+    --max-tokens <n>          Maximum new tokens (default 128)
+    --threads <n>             Worker threads (default: logical CPUs)
+    --ctx <n>                 KV cache capacity (default: prompt + max-tokens + margin)
+    --think / --no-think      Enable/disable reasoning (default: --no-think)
+    --raw                     No chat template; feed prompt as raw completion
+    --ids a,b,c               Exact prompt token ids (skips template/tokenizer)
+    --greedy                  Argmax sampling (same as --temp 0)
+    --temp <f>                Temperature (default 0.1)
+    --top-k <n>               Top-k (default 50, 0 = off)
+    --top-p <f>               Top-p (default 1.0)
+    --min-p <f>               Min-p (default 0.0)
+    --repeat-penalty <f>      Repetition penalty (default 1.1)
+    --seed <n>                RNG seed (default 0)
+    --stop-ids a,b            Extra stop token ids
+    --ignore-eos              Do not stop on EOS (benchmarking / debugging)
+    --stats                   Print timing to stderr
+    --json                    Print final result as JSON
+    --quiet                   Suppress banner/stats
+    --dump-tokens             Print prompt token ids to stderr
+
+BENCH OPTIONS (brr bench):
+    --max-tokens <n>          New tokens per run (default 128)
+    --runs <n>                Timed runs (default 1)
+    --warmup <n>              Warmup runs (default 0)
+    --tokens <n>              Synthetic prompt of about n tokens instead of --prompt
+    --greedy / --temp ...     Sampling options apply
+"#
+    );
+}
+
+fn parse_common(args: &[String]) -> Result<Common, String> {
+    let mut c = Common::default();
+    let mut i = 0;
+    let next = |i: &mut usize, name: &str| -> Result<String, String> {
+        *i += 1;
+        if *i >= args.len() {
+            return Err(format!("missing value for {name}"));
+        }
+        Ok(args[*i].clone())
+    };
+    while i < args.len() {
+        let a = args[i].clone();
+        let (key, inline_val) = match a.split_once('=') {
+            Some((k, v)) => (k.to_string(), Some(v.to_string())),
+            None => (a.clone(), None),
+        };
+        let val = |i: &mut usize| -> Result<String, String> {
+            match &inline_val {
+                Some(v) => Ok(v.clone()),
+                None => next(i, &key),
+            }
+        };
+        match key.as_str() {
+            "--model" | "-m" => c.model = PathBuf::from(val(&mut i)?),
+            "--mmproj" => c.mmproj = Some(PathBuf::from(val(&mut i)?)),
+            "--prompt" | "-p" => c.prompt = Some(val(&mut i)?),
+            "--system" => c.system = Some(val(&mut i)?),
+            "--default-system" => c.default_system = true,
+            "--image" | "-i" => c.images.push(PathBuf::from(val(&mut i)?)),
+            "--max-tokens" | "-n" => c.max_tokens = val(&mut i)?.parse().map_err(|_| "bad --max-tokens")?,
+            "--threads" | "-t" => c.threads = val(&mut i)?.parse().map_err(|_| "bad --threads")?,
+            "--ctx" => c.ctx = Some(val(&mut i)?.parse().map_err(|_| "bad --ctx")?),
+            "--temp" | "--temperature" => c.temperature = val(&mut i)?.parse().map_err(|_| "bad --temp")?,
+            "--top-k" => c.top_k = val(&mut i)?.parse().map_err(|_| "bad --top-k")?,
+            "--top-p" => c.top_p = val(&mut i)?.parse().map_err(|_| "bad --top-p")?,
+            "--min-p" => c.min_p = val(&mut i)?.parse().map_err(|_| "bad --min-p")?,
+            "--repeat-penalty" => c.repetition_penalty = val(&mut i)?.parse().map_err(|_| "bad --repeat-penalty")?,
+            "--seed" => c.seed = val(&mut i)?.parse().map_err(|_| "bad --seed")?,
+            "--greedy" => c.greedy = true,
+            "--think" => c.think = true,
+            "--no-think" => c.think = false,
+            "--raw" => c.raw = true,
+            "--no-bos" => c.no_bos = true,
+            "--ids" => {
+                let s = val(&mut i)?;
+                let ids = s
+                    .split(',')
+                    .filter(|x| !x.trim().is_empty())
+                    .map(|x| x.trim().parse::<u32>().map_err(|_| format!("bad token id '{x}'")))
+                    .collect::<Result<Vec<_>, _>>()?;
+                c.ids = Some(ids);
+            }
+            "--stop-ids" => {
+                let s = val(&mut i)?;
+                for x in s.split(',').filter(|x| !x.trim().is_empty()) {
+                    c.stop_ids.push(x.trim().parse::<u32>().map_err(|_| format!("bad stop id '{x}'"))?);
+                }
+            }
+            "--stats" => c.stats = true,
+            "--json" => c.json = true,
+            "--quiet" | "-q" => c.quiet = true,
+            "--dump-tokens" => c.dump_tokens = true,
+            "--runs" => c.runs = val(&mut i)?.parse().map_err(|_| "bad --runs")?,
+            "--warmup" => c.warmup = val(&mut i)?.parse().map_err(|_| "bad --warmup")?,
+            "--tokens" => c.bench_tokens = Some(val(&mut i)?.parse().map_err(|_| "bad --tokens")?),
+            "--ignore-eos" => c.ignore_eos = true,
+            "--help" | "-h" => {
+                usage();
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown option {other}")),
+        }
+        i += 1;
+    }
+    Ok(c)
+}
+
+fn jesc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o
+}
+
+struct PromptInfo {
+    prompt_ids: Vec<u32>,
+    image_features: Vec<f32>, // [total_image_tokens, D] if images
+    num_image_tokens: usize,
+    image_sizes: Vec<(usize, usize)>,
+}
+
+fn build_prompt(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) -> Result<PromptInfo, String> {
+    let mut image_batches = Vec::new();
+    let mut grid_sizes = Vec::new();
+    let mut feats = Vec::new();
+    let mut total_img_tokens = 0usize;
+    if !c.images.is_empty() {
+        let enc = encoder.ok_or("--image requires --mmproj <path>")?;
+        let t0 = std::time::Instant::now();
+        for p in &c.images {
+            let img = RgbImage::load_with_fallback(p).map_err(|e| format!("image {}: {e}", p.display()))?;
+            let proc = image::preprocess_image(&img).map_err(|e| format!("preprocess {}: {e}", p.display()))?;
+            let vi = VisionImage { grid_h: proc.grid_h, grid_w: proc.grid_w, patches: proc.pixel_values };
+            let f = enc.encode(&vi).map_err(|e| format!("vision encode: {e}"))?;
+            if !c.quiet && !c.json {
+                eprintln!(
+                    "[brr] image {}: {}x{} patches ({} tokens) encoded in {:.2}s",
+                    p.display(),
+                    proc.grid_h,
+                    proc.grid_w,
+                    proc.num_image_tokens,
+                    t0.elapsed().as_secs_f64()
+                );
+            }
+            total_img_tokens += proc.num_image_tokens;
+            grid_sizes.push((proc.grid_h, proc.grid_w));
+            feats.extend_from_slice(&f);
+            image_batches.push(vi);
+        }
+    }
+    let _ = &image_batches;
+    let ids;
+    if let Some(ids0) = &c.ids {
+        ids = ids0.clone();
+    } else if c.raw {
+        let p = c.prompt.clone().unwrap_or_default();
+        let mut t = String::new();
+        if !c.no_bos {
+            t.push_str("<|startoftext|>");
+        }
+        t.push_str(&p);
+        ids = tok.encode(&t);
+    } else {
+        let prompt = c.prompt.clone().ok_or("missing --prompt (or --raw/--ids)")?;
+        let mut img_spans = String::new();
+        for _ in 0..c.images.len() {
+            img_spans.push_str("<|vision_start|><|image|><|vision_end|>");
+        }
+        let user_content = format!("{img_spans}{prompt}");
+        let mut msgs: Vec<ChatMessage> = Vec::new();
+        if let Some(sys) = &c.system {
+            msgs.push(ChatMessage::system(sys.clone()));
+        } else if c.default_system {
+            msgs.push(ChatMessage::system(chat::DEFAULT_SYSTEM_PROMPT.to_string()));
+        }
+        msgs.push(ChatMessage::user(user_content));
+        let opts = ChatOptions { add_generation_prompt: true, enable_thinking: c.think, preserve_thinking: false };
+        let text = chat::render_chat(&msgs, &opts)?;
+        let mut raw_ids = tok.encode(&text);
+        // Expand image placeholders to one token per merged image feature.
+        if c.images.is_empty() {
+            ids = raw_ids;
+        } else {
+            let img_tok = tok.token_to_id("<|image|>").ok_or("tokenizer has no <|image|> token")?;
+            let per_image: Vec<usize> = grid_sizes.iter().map(|&(gh, gw)| gh * gw / 4).collect();
+            let mut out = Vec::with_capacity(raw_ids.len() + total_img_tokens);
+            let mut img_idx = 0usize;
+            for id in raw_ids.drain(..) {
+                if id == img_tok {
+                    if img_idx >= per_image.len() {
+                        return Err("more image placeholders than images".into());
+                    }
+                    for _ in 0..per_image[img_idx] {
+                        out.push(img_tok);
+                    }
+                    img_idx += 1;
+                } else {
+                    out.push(id);
+                }
+            }
+            if img_idx != per_image.len() {
+                return Err(format!("found {img_idx} image placeholders for {} images", per_image.len()));
+            }
+            ids = out;
+        }
+    }
+    if c.dump_tokens {
+        eprintln!("prompt ids ({}): {}", ids.len(), ids.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
+    }
+    Ok(PromptInfo { prompt_ids: ids, image_features: feats, num_image_tokens: total_img_tokens, image_sizes: grid_sizes })
+}
+
+fn build_embeddings(model: &Model, p: &PromptInfo, tok: &Tokenizer) -> Vec<f32> {
+    let d = model.config.n_embd;
+    let mut emb = model.embed_ids(&p.prompt_ids);
+    if p.num_image_tokens > 0 {
+        let img_tok = tok.token_to_id("<|image|>").unwrap_or(125030);
+        let mut fi = 0usize;
+        for (ti, &id) in p.prompt_ids.iter().enumerate() {
+            if id == img_tok {
+                let src = &p.image_features[fi * d..(fi + 1) * d];
+                emb[ti * d..(ti + 1) * d].copy_from_slice(src);
+                fi += 1;
+            }
+        }
+    }
+    emb
+}
+
+fn sampler_config(c: &Common) -> SamplerConfig {
+    SamplerConfig {
+        temperature: c.temperature,
+        top_k: c.top_k,
+        top_p: c.top_p,
+        min_p: c.min_p,
+        repetition_penalty: c.repetition_penalty,
+        presence_penalty: 0.0,
+        frequency_penalty: 0.0,
+        seed: c.seed,
+        greedy: c.greedy,
+    }
+}
+
+fn cmd_info(c: &Common, tok: &Tokenizer, model_path: &Path, mmproj: Option<&Path>) -> Result<(), String> {
+    let g = brr::gguf::Gguf::load(model_path)?;
+    let cfg = Config::from_gguf(&g)?;
+    let mut n_q4 = 0usize;
+    let mut b_q4 = 0usize;
+    let mut n_q6 = 0usize;
+    let mut b_q6 = 0usize;
+    let mut n_f32 = 0usize;
+    let mut b_f32 = 0usize;
+    let mut total_bytes = 0usize;
+    for t in g.tensors.values() {
+        total_bytes += t.nbytes;
+        match t.ggml_type {
+            12 => {
+                n_q4 += 1;
+                b_q4 += t.nbytes;
+            }
+            14 => {
+                n_q6 += 1;
+                b_q6 += t.nbytes;
+            }
+            _ => {
+                n_f32 += 1;
+                b_f32 += t.nbytes;
+            }
+        }
+    }
+    let mut obj = String::new();
+    obj.push('{');
+    obj.push_str(&format!("\"model\":\"{}\",", jesc(&model_path.display().to_string())));
+    obj.push_str(&format!("\"version\":\"{VERSION}\","));
+    obj.push_str(&format!("\"architecture\":\"lfm3-vl\",\"layers\":{},\"hidden_size\":{},\"ffn_size\":{},\"heads\":{},\"kv_heads\":{},\"head_dim\":{},\"vocab\":{},\"sliding_window\":{},\"shortconv_cache\":{},\"max_context\":{},",
+        cfg.n_layer, cfg.n_embd, cfg.n_ff, cfg.n_head, cfg.n_head_kv, cfg.head_dim, cfg.vocab, cfg.sliding_window, cfg.l_cache, g.meta_u64("lfm3.context_length").unwrap_or(128000)));
+    obj.push_str(&format!("\"threads\":{},\"tensor_bytes\":{},\"q4_k_tensors\":{},\"q4_k_bytes\":{},\"q6_k_tensors\":{},\"q6_k_bytes\":{},\"f32_tensors\":{},\"f32_bytes\":{},\"tokenizer_vocab\":{}",
+        c.threads, total_bytes, n_q4, b_q4, n_q6, b_q6, n_f32, b_f32, tok.vocab_size()));
+    if let Some(mp) = mmproj {
+        let gm = brr::gguf::Gguf::load(mp)?;
+        let mb: usize = gm.tensors.values().map(|t| t.nbytes).sum();
+        obj.push_str(&format!(",\"mmproj\":\"{}\",\"mmproj_bytes\":{},\"vision_layers\":{},\"vision_hidden\":{},\"vision_heads\":{},\"patch_size\":{},\"spatial_merge\":{}",
+            jesc(&mp.display().to_string()), mb,
+            gm.meta_u64("clip.vision.block_count").unwrap_or(0),
+            gm.meta_u64("clip.vision.embedding_length").unwrap_or(0),
+            gm.meta_u64("clip.vision.attention.head_count").unwrap_or(0),
+            gm.meta_u64("clip.vision.patch_size").unwrap_or(0),
+            gm.meta_u64("clip.vision.spatial_merge_size").unwrap_or(0)));
+    }
+    obj.push('}');
+    if c.json {
+        println!("{obj}");
+    } else {
+        println!("brr {VERSION} — LFM3-VL-2B inference engine");
+        println!("model        : {}", model_path.display());
+        println!("language     : {} layers, d={}, ffn={}, heads={}/{} kv, head_dim={}", cfg.n_layer, cfg.n_embd, cfg.n_ff, cfg.n_head, cfg.n_head_kv, cfg.head_dim);
+        println!("sliding win  : {}, shortconv width {}", cfg.sliding_window, cfg.l_cache);
+        println!("context max  : {}", g.meta_u64("lfm3.context_length").unwrap_or(128000));
+        println!("vocab        : {}", tok.vocab_size());
+        println!("weights      : {:.1} MB ({} Q4_K tensors/{:.1} MB, {} Q6_K/{:.1} MB, {} f32/{:.1} MB)", total_bytes as f64 / 1e6, n_q4, b_q4 as f64 / 1e6, n_q6, b_q6 as f64 / 1e6, n_f32, b_f32 as f64 / 1e6);
+        if let Some(mp) = mmproj {
+            let gm = brr::gguf::Gguf::load(mp)?;
+            let mb: usize = gm.tensors.values().map(|t| t.nbytes).sum();
+            println!("mmproj       : {} ({:.1} MB), {} vision layers, d={}, heads={}, patch={}, merge={}", mp.display(), mb as f64 / 1e6,
+                gm.meta_u64("clip.vision.block_count").unwrap_or(0), gm.meta_u64("clip.vision.embedding_length").unwrap_or(0),
+                gm.meta_u64("clip.vision.attention.head_count").unwrap_or(0), gm.meta_u64("clip.vision.patch_size").unwrap_or(0),
+                gm.meta_u64("clip.vision.spatial_merge_size").unwrap_or(0));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_run(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) -> Result<(), String> {
+    let pinfo = build_prompt(c, tok, encoder)?;
+    if pinfo.prompt_ids.is_empty() {
+        return Err("empty prompt".into());
+    }
+    let need_ctx = pinfo.prompt_ids.len() + c.max_tokens + 8;
+    let max_seq = c.ctx.unwrap_or(0).max(need_ctx);
+    let lm_path = c.model.clone();
+    let load0 = std::time::Instant::now();
+    let mut model = Model::load(&lm_path, max_seq, c.threads)?;
+    let load_s = load0.elapsed().as_secs_f64();
+    let emb = build_embeddings(&model, &pinfo, tok);
+
+    // Stops: model EOS, <|im_end|>, <|endoftext|>, plus explicit ids.
+    let mut stops = vec![model.config.eos_id];
+    for t in ["<|im_end|>", "<|endoftext|>"] {
+        if let Some(id) = tok.token_to_id(t) {
+            if !stops.contains(&id) {
+                stops.push(id);
+            }
+        }
+    }
+    stops.extend_from_slice(&c.stop_ids);
+
+    let mut sampler = Sampler::new(sampler_config(c));
+    let mut all_ids = pinfo.prompt_ids.clone();
+    let mut generated: Vec<u32> = Vec::new();
+    let mut printed_len = 0usize;
+    let mut shown = String::new();
+
+    let t_prefill = std::time::Instant::now();
+    let mut logits = model.forward_embeddings(&emb, pinfo.prompt_ids.len());
+    let prefill_s = t_prefill.elapsed().as_secs_f64();
+    let ttft0 = t_prefill;
+    let mut first_token_s = None;
+    let mut decode_s = 0f64;
+    let mut stop_reason = "length";
+    for step in 0..c.max_tokens {
+        let td = std::time::Instant::now();
+        let next = sampler.sample(&mut logits, &all_ids);
+        if stops.contains(&next) {
+            stop_reason = "stop";
+            break;
+        }
+        generated.push(next);
+        all_ids.push(next);
+        if first_token_s.is_none() {
+            first_token_s = Some(ttft0.elapsed().as_secs_f64());
+        }
+        if !c.json && !c.quiet {
+            let text_now = tok.decode(&generated, true);
+            if text_now.len() > printed_len && text_now.starts_with(&shown) {
+                print!("{}", &text_now[printed_len..]);
+                let _ = std::io::stdout().flush();
+                printed_len = text_now.len();
+                shown = text_now;
+            }
+        }
+        if step + 1 >= c.max_tokens {
+            break;
+        }
+        logits = model.decode_one(next);
+        decode_s += td.elapsed().as_secs_f64();
+    }
+    if !c.json && !c.quiet {
+        println!();
+    }
+    let text = tok.decode(&generated, true);
+    let (thinking, answer) = chat::split_thinking(&text);
+    let prefill_tps = if prefill_s > 0.0 { pinfo.prompt_ids.len() as f64 / prefill_s } else { 0.0 };
+    let decode_tps = if decode_s > 0.0 && generated.len() > 1 { (generated.len() - 1) as f64 / decode_s } else { 0.0 };
+    let ttft = first_token_s.unwrap_or(0.0);
+    if c.json {
+        println!(
+            "{{\"text\":\"{}\",\"answer\":\"{}\",\"thinking\":\"{}\",\"prompt_tokens\":{},\"generated_tokens\":{},\"finish_reason\":\"{}\",\"prompt_ids\":[{}],\"generated_ids\":[{}],\"load_seconds\":{:.6},\"prefill_seconds\":{:.6},\"prefill_tokens_per_second\":{:.3},\"decode_seconds\":{:.6},\"decode_tokens_per_second\":{:.3},\"ttft_seconds\":{:.6},\"total_seconds\":{:.6},\"image_tokens\":{},\"image_grids\":[{}],\"threads\":{}}}",
+            jesc(&text), jesc(&answer), jesc(&thinking), pinfo.prompt_ids.len(), generated.len(), stop_reason,
+            pinfo.prompt_ids.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","),
+            generated.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","),
+            load_s, prefill_s, prefill_tps, decode_s, decode_tps, ttft, load0.elapsed().as_secs_f64(),
+            pinfo.num_image_tokens, pinfo.image_sizes.iter().map(|(h, w)| format!("[{h},{w}]")).collect::<Vec<_>>().join(","), c.threads
+        );
+    } else if c.stats && !c.quiet {
+        eprintln!(
+            "[brr] prompt {} tok, generated {} tok ({}), load {:.2}s, prefill {:.2}s ({:.1} tok/s), decode {:.2}s ({:.1} tok/s), ttft {:.2}s",
+            pinfo.prompt_ids.len(), generated.len(), stop_reason, load_s, prefill_s, prefill_tps, decode_s, decode_tps, ttft
+        );
+    }
+    Ok(())
+}
+
+fn synthetic_chat_tokens(tok: &Tokenizer, target: usize, think: bool) -> Vec<u32> {
+    let mut ids: Vec<u32> = Vec::new();
+    ids.push(tok.token_to_id("<|startoftext|>").unwrap_or(124894));
+    ids.push(tok.token_to_id("<|im_start|>").unwrap_or(124899));
+    ids.extend(tok.encode("user\n"));
+    let base = ids.len();
+    let filler = tok.encode("The quick brown fox jumps over the lazy dog while engineers measure memory bandwidth and cache locality on laptop processors. ");
+    if !filler.is_empty() {
+        while ids.len() < target.saturating_sub(8) {
+            ids.extend_from_slice(&filler);
+        }
+    }
+    // trim filler overshoot to land near target
+    let tail = {
+        let mut t = Vec::new();
+        t.push(tok.token_to_id("<|im_end|>").unwrap_or(124900));
+        t.push(tok.token_to_id("<|im_start|>").unwrap_or(124899));
+        t.extend(tok.encode("assistant\n"));
+        if think {
+            t.push(tok.token_to_id(" thinking").unwrap_or(124901));
+        } else {
+            t.push(tok.token_to_id(" thinking").unwrap_or(124901));
+            t.push(tok.token_to_id("</think>").unwrap_or(124902));
+        }
+        t
+    };
+    let want_body = target.saturating_sub(base + tail.len()).max(1);
+    while ids.len() > base + want_body && ids.len() > base {
+        ids.pop();
+    }
+    ids.extend_from_slice(&tail);
+    let _ = think;
+    ids
+}
+
+fn cmd_bench(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) -> Result<(), String> {
+    let pinfo = if let Some(n) = c.bench_tokens {
+        let ids = synthetic_chat_tokens(tok, n, c.think);
+        PromptInfo { prompt_ids: ids, image_features: Vec::new(), num_image_tokens: 0, image_sizes: Vec::new() }
+    } else {
+        build_prompt(c, tok, encoder)?
+    };
+    let need_ctx = pinfo.prompt_ids.len() + c.max_tokens + 8;
+    let max_seq = c.ctx.unwrap_or(0).max(need_ctx);
+    let load0 = std::time::Instant::now();
+    let mut model = Model::load(&c.model, max_seq, c.threads)?;
+    let load_s = load0.elapsed().as_secs_f64();
+    let emb = build_embeddings(&model, &pinfo, tok);
+    let mut stops = vec![model.config.eos_id];
+    for t in ["<|im_end|>", "<|endoftext|>"] {
+        if let Some(id) = tok.token_to_id(t) {
+            if !stops.contains(&id) {
+                stops.push(id);
+            }
+        }
+    }
+    stops.extend_from_slice(&c.stop_ids);
+    let mut results: Vec<(f64, f64, usize, f64, f64)> = Vec::new(); // prefill_s, decode_s, gen, prefill_tps, decode_tps
+    let total_runs = c.warmup + c.runs;
+    for r in 0..total_runs {
+        model.reset();
+        let mut sampler = Sampler::new(sampler_config(c));
+        let mut all_ids = pinfo.prompt_ids.clone();
+        let mut gen = 0usize;
+        let tp = std::time::Instant::now();
+        let mut logits = model.forward_embeddings(&emb, pinfo.prompt_ids.len());
+        let prefill_s = tp.elapsed().as_secs_f64();
+        let mut decode_s = 0f64;
+        let mut reason = "length";
+        for step in 0..c.max_tokens {
+            let next = sampler.sample(&mut logits, &all_ids);
+            if !c.ignore_eos && stops.contains(&next) {
+                reason = "stop";
+                break;
+            }
+            gen += 1;
+            all_ids.push(next);
+            if step + 1 >= c.max_tokens {
+                break;
+            }
+            let td = std::time::Instant::now();
+            logits = model.decode_one(next);
+            decode_s += td.elapsed().as_secs_f64();
+        }
+        if std::env::var_os("BRR_PROFILE").is_some() {
+            let names = ["conv_in", "conv_out", "qkv_gate", "attn", "o_proj", "ffn_gate_up", "ffn_down", "lm_head"];
+            let mut line = String::from("[prof]");
+            for (idx, ms) in brr::model::profile_take() {
+                line.push_str(&format!(" {}={:.1}ms", names.get(idx).copied().unwrap_or("other"), ms));
+            }
+            eprintln!("{line}");
+        }
+        let prefill_tps = pinfo.prompt_ids.len() as f64 / prefill_s;
+        let decode_tps = if decode_s > 0.0 && gen > 1 { (gen - 1) as f64 / decode_s } else { 0.0 };
+        let _ = reason;
+        if r >= c.warmup {
+            results.push((prefill_s, decode_s, gen, prefill_tps, decode_tps));
+        }
+    }
+    let prompt_n = pinfo.prompt_ids.len();
+    let (mut sp, mut sd, mut sg) = (0f64, 0f64, 0usize);
+    for &(p, d, g, _, _) in &results {
+        sp += p;
+        sd += d;
+        sg += g;
+    }
+    let n = results.len().max(1) as f64;
+    let avg_prefill_s = sp / n;
+    let avg_decode_s = sd / n;
+    let avg_prefill_tps = prompt_n as f64 / avg_prefill_s;
+    let avg_decode_tps = if avg_decode_s > 0.0 { (sg as f64 / n - 1.0).max(0.0) / avg_decode_s } else { 0.0 };
+    if c.json {
+        let runs_json: Vec<String> = results
+            .iter()
+            .map(|&(p, d, g, pp, dd)| {
+                format!("{{\"prefill_seconds\":{p:.6},\"decode_seconds\":{d:.6},\"generated_tokens\":{g},\"prefill_tokens_per_second\":{pp:.3},\"decode_tokens_per_second\":{dd:.3}}}")
+            })
+            .collect();
+        println!(
+            "{{\"prompt_tokens\":{prompt_n},\"max_tokens\":{},\"threads\":{},\"load_seconds\":{load_s:.6},\"avg_prefill_seconds\":{avg_prefill_s:.6},\"avg_prefill_tokens_per_second\":{avg_prefill_tps:.3},\"avg_decode_seconds\":{avg_decode_s:.6},\"avg_decode_tokens_per_second\":{avg_decode_tps:.3},\"runs\":[{}]}}",
+            c.max_tokens, c.threads, runs_json.join(",")
+        );
+    } else {
+        println!("brr bench: prompt {} tokens, max_new {}, threads {}, load {:.2}s", prompt_n, c.max_tokens, c.threads, load_s);
+        for (i, &(p, d, g, pp, dd)) in results.iter().enumerate() {
+            println!("  run {}: prefill {:.3}s ({:.1} tok/s), decode {} tok in {:.3}s ({:.1} tok/s)", i + 1, p, pp, g.saturating_sub(1), d, dd);
+        }
+        println!("  avg  : prefill {:.1} tok/s, decode {:.1} tok/s", avg_prefill_tps, avg_decode_tps);
+    }
+    Ok(())
+}
+
 fn main() {
-    eprintln!("brr bootstrap");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+        usage();
+        return;
+    }
+    if args[0] == "--version" || args[0] == "-V" {
+        println!("brr {VERSION}");
+        return;
+    }
+    let cmd = args[0].as_str();
+    let rest = &args[1..];
+    let c = match parse_common(rest) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    };
+    if c.model.as_os_str().is_empty() {
+        eprintln!("error: --model <path> is required");
+        std::process::exit(2);
+    }
+    let run = || -> Result<(), String> {
+        let tok = Tokenizer::from_gguf(&c.model)?;
+        if cmd == "info" {
+            return cmd_info(&c, &tok, &c.model, c.mmproj.as_deref());
+        }
+        let encoder = match &c.mmproj {
+            Some(p) if !c.images.is_empty() => Some(VisionEncoder::load(p)?),
+            _ => None,
+        };
+        match cmd {
+            "run" => {
+                if !c.quiet && !c.json {
+                    eprintln!("[brr] {} — LFM3-VL-2B, {} threads", VERSION, c.threads);
+                }
+                cmd_run(&c, &tok, encoder.as_ref())
+            }
+            "bench" => cmd_bench(&c, &tok, encoder.as_ref()),
+            other => Err(format!("unknown command '{other}' (try --help)")),
+        }
+    };
+    if let Err(e) = run() {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
 }

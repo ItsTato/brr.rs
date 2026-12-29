@@ -2,10 +2,14 @@
 //! No third-party crates: GGUF parsing, tokenization, quantization kernels,
 //! transformer runtime, vision encoder and sampling are all implemented here.
 
+pub mod chat;
 pub mod gguf;
+pub mod image;
 pub mod kernels;
 pub mod model;
 pub mod pool;
 pub mod quant;
+pub mod sampler;
 
 pub mod tokenizer;
+pub mod vision;

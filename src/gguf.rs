@@ -142,7 +142,7 @@ fn scalar_size(t: u32) -> Option<usize> {
     })
 }
 
-pub fn read_value(cur: &mut Cursor, t: u32) -> Result<MetaValue, String> {
+fn read_value(cur: &mut Cursor, t: u32) -> Result<MetaValue, String> {
     Ok(match t {
         0 => MetaValue::U64(cur.u8()? as u64),
         1 => MetaValue::I64(cur.u8()? as i8 as i64),
@@ -240,7 +240,7 @@ impl Gguf {
         }
         let n_tensors = cur.u64()? as usize;
         let n_kv = cur.u64()? as usize;
-        let mut skip_large = |key: &str| -> bool {
+        let skip_large = |key: &str| -> bool {
             key == "tokenizer.ggml.tokens"
                 || key == "tokenizer.ggml.merges"
                 || key == "tokenizer.ggml.token_type"

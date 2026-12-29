@@ -1,0 +1,10 @@
+ROUND 0  avg cpu MHz (all logical cpus, incl. idle): 2736 -> 2024
+  ollama short: tokens=27 prefill=82.6 tok/s decode=16.28 tok/s
+  brr    short: prefill=69.6 tok/s decode=16.79 tok/s
+  ollama long : tokens=719 cached=0 prefill=79.4 tok/s
+  brr    long : tokens=512 prefill=48.4 tok/s decode=14.99 tok/s
+ROUND 1  avg cpu MHz (all logical cpus, incl. idle): 2037 -> 1700
+  ollama short: tokens=28 prefill=64.9 tok/s decode=16.09 tok/s
+  brr    short: prefill=67.0 tok/s decode=16.14 tok/s
+  ollama long : tokens=719 cached=0 prefill=70.9 tok/s
+  brr    long : tokens=512 prefill=48.6 tok/s decode=15.04 tok/s

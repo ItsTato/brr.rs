@@ -1,0 +1,174 @@
+# LFM3-VL-2B vision encoder + multimodal projector (`src/vision.rs`)
+
+Self-contained module (std only, no crate dependencies). Everything lives in
+`brr.rs/src/vision.rs`; this note is the only extra file.
+
+## Public API
+
+```rust
+pub struct VisionImage { pub grid_h: usize, pub grid_w: usize, pub patches: Vec<f32> }
+impl VisionImage { pub fn num_image_tokens(&self) -> usize; }
+
+pub struct VisionEncoder { /* weights + cached scratch workspace */ }
+impl VisionEncoder {
+    pub fn load(mmproj_gguf: &std::path::Path) -> Result<Self, String>;
+    pub fn encode(&self, image: &VisionImage) -> Result<Vec<f32>, String>;
+    pub fn encode_raster(&self, patches_raster: &[f32], grid_h: usize, grid_w: usize)
+        -> Result<Vec<f32>, String>;
+    pub fn num_threads(&self) -> usize;
+    pub fn set_threads(&mut self, n: usize);
+}
+```
+
+* `VisionImage::patches`: HF `pixel_values` order — `grid_h * grid_w` patches of
+  1536 f32, merge-block order `(bh, bw, mh, mw)`, each patch flattened
+  `(channel, temporal, patch_y, patch_x)`. For a still image both temporal
+  slices are the same pixels.
+* `encode` reorders merge-block -> raster, runs the tower, reorders back and
+  projects; returns `[grid_h/2 * grid_w/2, 2048]` row-major (one row per LM image
+  token, block order `(bh, bw)`).
+* `encode_raster` is the same computation taking patches already in raster order
+  (`p = row * grid_w + col`). Output is bitwise identical to `encode`.
+* `grid_h`, `grid_w` must be even and non-zero; `num_patches <= 65536`.
+* Default threads = `available_parallelism` clamped to 1..=8 (8 on Che).
+  `set_threads` changes it. Results are bitwise identical for any thread count
+  (1 vs 8 verified); the scratch workspace is behind a `Mutex` so `encode(&self)`
+  is `Sync` and concurrent calls are serialized safely.
+* `BRR_VISION_SCALAR=1` forces scalar fallbacks (used to test both paths).
+
+## GGUF loading (private reader inside `vision.rs`)
+
+Reads GGUF v2/v3 from `File` with seek (no 379 MB resident copy). Validates:
+architecture `clip`, type `mmproj`, `projector_type=lfm3vl`, embedding 1024,
+ffn 2560, 14 blocks, heads 16 / kv 8, patch 16, merge 2, projection 2048, norm
+eps from `clip.vision.attention.layer_norm_epsilon` (1e-5). Layer types are
+inferred from tensors (`conv2d_in_proj` vs `attn_q`) and must be 8 conv + 6 attn.
+Every required tensor is checked for exact GGUF dims (ne order), and converted
+from F32/F16/BF16 to f32 (rejecting non-finite values).
+
+Weight mapping (GGUF dims are reversed vs C-order; all tensors are used as
+stored once dtype is converted; no index permutation is needed):
+
+| GGUF tensor (dims ne) | use |
+|---|---|
+| `v.patch_embd.weight`, `.1` `[16,16,3,1024]` F16 | temporal slice 0 / 1 of patchifier |
+| `v.embedding_norm.weight [1024]` | embedding RMSNorm |
+| `v.blk.N.ln1/ln2.weight [1024]` | pre-op / pre-FFN RMSNorm |
+| `v.blk.N.ffn_gate/up.weight [1024,2560]`, `ffn_down [2560,1024]` | w1 gate, w3 up, w2 down |
+| `v.blk.N.conv2d_in_proj.weight [1024,3072]`, `conv2d_out_proj [1024,1024]` | conv block |
+| `v.blk.N.conv2d_spatial.weight [3,3,1,1024]` F32 | depthwise 3x3 `[oc][kh][kw]` |
+| `v.blk.N.attn_q/out [1024,1024]`, `attn_k/v [1024,512]`, `attn_q/k_norm [64]` | attention block |
+| `mm.input_norm.weight/bias [1024]` | projector LayerNorm (eps 1e-6) |
+| `mm.0.weight [4096,4096]`, `mm.0.bias [4096]` | projector linear_1 + bias |
+| `mm.2.weight [4096,2048]`, `mm.2.bias [2048]` | projector linear_2 + bias |
+
+Patch embedding layout (confirmed against llama.cpp `conversion/lfm3.py`):
+HF `patchifier.weight` is viewed `[out, 3, 2, 16, 16]` and slice `t` is exported
+as GGUF kernel `[kw,kh,c,out]`; HF flatten is `(c, t, ph, pw)`. The loader
+therefore builds `[out, 1536]` with `[c][t=0 256 values][t=1 256 values]` per
+channel. (Still images have identical slices; general 1536 input is handled
+exactly like HF.)
+
+## Pipeline (raster order inside the tower)
+
+1. Merge-block patches -> raster tokens; patch embedding `1536 -> 1024`
+   (f32 GEMM), embedding RMSNorm (eps 1e-5).
+2. Precompute axial RoPE tables per raster token: `inv_freq[k] = 1 / 1e6^(2k/32)`,
+   k=0..15; `cos/sin(row * inv_freq)`, `cos/sin(col * inv_freq)`.
+3. 14 layers `conv, conv, attn, conv, attn, ..., conv` (conv: 0,1,3,5,7,9,11,13;
+   attn: 2,4,6,8,10,12):
+   * Conv: RMSNorm -> `in_proj` 1024->3072 -> chunks `B | C | X` ->
+     `gated = B * X` -> depthwise 3x3 cross-correlation zero-padded by 1 per
+     channel over the raster grid -> `C * conv(gated)` -> `out_proj` -> residual.
+   * Attention: RMSNorm -> q 1024->1024, k/v 1024->512 -> per-head RMSNorm (64,
+     eps 1e-5) on q/k -> axial RoPE per head: pairs `(k, k+32)` by row for
+     k=0..15 and `(16+k, 48+k)` by col -> bidirectional GQA (q head h uses kv
+     head h/2, scale 1/8, softmax over all patches of the image) -> `out_proj`
+     -> residual.
+   * Both: RMSNorm -> `down(silu(gate) * up)` (1024->2560->1024) -> residual.
+     Gate and up GEMMs are fused (`[5120, 1024]`).
+4. Projector: LayerNorm (learned affine, eps 1e-6) per 1024-token -> reorder to
+   merge-block order and concatenate each 2x2 block in `(mh, mw)` order to 4096
+   -> linear 4096->4096 + bias -> exact GELU `0.5*x*(1+erf(x/sqrt2))` (erf via
+   Maclaurin series for |x|<2 and erfc continued fraction for |x|>=2, f64,
+   ~1e-15) -> linear 4096->2048 + bias.
+
+Running layers in raster order instead of HF's merge-block order is exactly
+permutation-equivariant; conv layers convert order explicitly and attention uses
+per-token (row, col) RoPE, so per-token results match HF (verified layer by layer).
+
+## Numerical validation (golden activations from the official HF model)
+
+On Che, `torch 2.16.0+cpu` + `transformers 5.27.1` were installed in
+`~/visionwork/venv`. `~/visionwork/hfref/` contains the reference HF Python
+files (`reference/*.py` + `config.json`); `~/visionwork/ref_forward.py` loads
+the mmproj GGUF weights into the real `Lfm3VlVisionModel` +
+`Lfm3VlMultiModalProjector` classes and dumps inputs/activations to
+`~/visionwork/golden/` (all scratch lives on Che, not in the repo).
+Cases: random pixels in [-1,1] for grids 2x2, 4x4, 4x6, 6x10, 8x8 (merges 1,
+4, 6, 15, 16 tokens; all axes even/odd combinations).
+
+Rust tests (`VISION_GOLDEN=~/visionwork/golden ./vision_test golden --nocapture`)
+compare, for every case: embedding-norm output, all 14 layer outputs, final
+hidden state, final projected embeddings, plus `encode` vs `encode_raster`
+(bitwise), 1-thread vs default-thread (bitwise), determinism.
+
+Measured max differences vs HF f32 (worst over the 5 grids):
+
+* embedding norm output: max_abs <= 2.3e-8, rel_l2 <= 7.8e-7
+* every layer output: max_abs <= 2.6e-4 (layer 13, whose activation max is ~20),
+  rel_l2 <= 4.5e-6 (assert thresholds: max_abs < 2e-3, rel_l2 < 5e-5)
+* final embeddings: max_abs <= 2.4e-6, rel_l2 <= 6.1e-6 (thresholds 2e-4, 3e-5)
+
+Other tests: erf/gelu accuracy (vs torch float32 gelu), exp256/silu vectorized
+accuracy, f16 conversion, GGUF metadata/tensor validation and error paths,
+invalid file handling. Scalar fallback (`BRR_VISION_SCALAR=1`) verified on g6x10:
+max_abs 5.1e-7, rel_l2 3.0e-6 vs HF.
+
+## Performance / memory (Laptop Che: i5-10310U, 4 cores / 8 threads, AVX2+FMA)
+
+Che is a shared machine (other agents' llama-server/rustc jobs caused load
+averages 5-20 during development), so wall times vary a lot. Numbers:
+
+* GEMM microbench (under load ~9): 1024x1024x3072 = 46 GFLOP/s single thread,
+  96 GFLOP/s at 8 threads; 256x4096x4096 = 38 / 92 GFLOP/s.
+* 512x512 image (grid 32x32 = 1024 patches -> 256 image tokens), best observed
+  when the machine was relatively quiet (load ~5.7):
+  * 4 threads: **2.09 s wall**, 8.13 s CPU total (embed 0.012 s, conv layers
+    ~0.105 s, attn layers ~0.130 s, projector ~0.10 s, layer sum 1.98 s).
+  * 8 threads: 2.13 s wall (4 physical cores saturate; SMT only doubles CPU
+    accounting). Under heavy external load wall rose to 3.5-10 s.
+  * Before the packed-panel GEMM + workspace reuse it was ~30 s under load /
+    ~9.6 s at load 8; CPU-time efficiency is now ~42 GFLOP per CPU-second.
+* Load: ~1.3-2.0 s (I/O + BF16/F16 conversion + panel packing).
+* Memory: RSS 819 MiB after load (peak RSS 850 MiB during load), 881 MiB during
+  512x512 encode (weights 756 MiB + pack temp + workspace).
+
+Optimizations in final code:
+* Weights converted to f32 at load and packed into 16-column panels
+  `[n/16][k][16]`; AVX2+FMA `kernel_6x16` (6 token rows x 16 outputs, 12 ymm
+  accumulators, scalar broadcast of x, no horizontal reductions) with
+  K-blocking (`KC=256`) and 96x32 tiles distributed over threads; scalar
+  fallback in the same tiled framework.
+* Attention: 8 queries share each K row in the score phase; 8 queries x 8 dims
+  share each V row in the output phase; vectorized softmax with a Cephes-style
+  `exp256_ps` (rel err < 2e-6); scalar fallback.
+* Vectorized SiLU*up for the FFN, AVX2 RMSNorm, AVX2 depthwise spatial conv.
+* Cached `Workspace` inside the encoder (behind a `Mutex`) avoids ~1 GB of
+  per-image allocations/page faults and per-layer buffer churn.
+
+## Unresolved risks / notes for integration
+
+* Processed image ordering is the caller's contract: `patches` must be HF
+  merge-block order. If `image.rs` produces raster order, use `encode_raster`.
+* All golden validation used HF reference code + GGUF weights converted by my
+  mapping; the mapping was cross-checked against llama.cpp's `conversion/lfm3.py`
+  and `lfm3vl.cpp` (patchifier split, spatial conv, RoPE sections {16,16,0,0},
+  projector interleave), but end-to-end LM caption quality still depends on the
+  lead's integration test against Ollama.
+* 4 threads matched or beat 8 threads on this 4-core laptop; default remains 8
+  (per spec) and can be lowered via `set_threads(4)`.
+* Non-x86_64 builds use the scalar path (compiled only on x86_64 here; scalar
+  path was exercised via `BRR_VISION_SCALAR=1` on x86_64).
+* `encode` holds the workspace mutex for the whole call, so concurrent encodes
+  from multiple threads serialize (safe, no aliasing).

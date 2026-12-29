@@ -1,0 +1,1 @@
+{"model":"lfm3-vl:2b","messages":[{"role":"user","content":"A bookstore sells notebooks for $4 each and pens for $2 each. Mia buys 3 notebooks and 5 pens. How much does she pay in total? Show your steps, then give the final answer."}],"stream":false,"think":false,"options":{"temperature":0,"top_k":50,"top_p":1.0,"repeat_penalty":1.1,"repeat_last_n":-1,"num_predict":128}}

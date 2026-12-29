@@ -1,0 +1,76 @@
+[11:20:33] Ollama version: 0.40.21, model: lfm3-vl:2b
+[11:20:34] downloading http://images.cocodataset.org/val2017/000000039769.jpg
+[11:20:50] warmup prompt_eval_count=14 eval_count=1
+[11:20:50] llama-server pid=741690 port=38087
+[11:20:50] capturing text prompts...
+[11:20:51] text factual_sky        greedy             run 1/2 pe=27   ev=2    done=stop     1.3s content='Blue'
+[11:20:52] text factual_sky        greedy             run 2/2 pe=27   ev=2    done=stop     0.4s content='Blue'
+[11:21:05] text factual_sky        greedy_think       run 1/2 pe=26   ev=92   done=stop    13.9s content='Blue'
+[11:21:21] text factual_sky        greedy_think       run 2/2 pe=26   ev=92   done=stop    15.5s content='Blue'
+[11:21:22] text factual_sky        greedy_pure        run 1/1 pe=27   ev=2    done=stop     0.5s content='Blue'
+[11:21:31] text factual_sky        greedy_pure_think  run 1/1 pe=26   ev=69   done=stop     9.0s content='Blue'
+[11:21:31] text factual_sky        sample             run 1/1 pe=27   ev=2    done=stop     0.4s content='Blue'
+[11:21:44] text factual_sky        sample_think       run 1/1 pe=26   ev=90   done=stop    12.8s content='Blue'
+[11:21:49] template-check factual_sky      think=False raw==chat:True raw==tagged:False counts_equal:True
+[11:21:58] template-check factual_sky      think=True  raw==chat:True raw==tagged:False counts_equal:True
+[11:22:02] text general_planets    greedy             run 1/2 pe=33   ev=17   done=stop     3.9s content='The largest planet is Jupiter, and the planet closest to the Sun'
+[11:22:04] text general_planets    greedy             run 2/2 pe=33   ev=17   done=stop     2.6s content='The largest planet is Jupiter, and the planet closest to the Sun'
+[11:22:27] text general_planets    greedy_think       run 1/2 pe=32   ev=128  done=length  23.2s content='Jupiter is the largest planet and Mercury is the planet closest '
+[11:22:49] text general_planets    greedy_think       run 2/2 pe=32   ev=128  done=length  21.5s content='Jupiter is the largest planet and Mercury is the planet closest '
+[11:22:53] text general_planets    greedy_pure        run 1/1 pe=33   ev=21   done=stop     3.8s content='The largest planet in our solar system is Jupiter, and the plane'
+[11:23:14] text general_planets    greedy_pure_think  run 1/1 pe=32   ev=128  done=length  21.0s content=''
+[11:23:17] text general_planets    sample             run 1/1 pe=33   ev=17   done=stop     2.9s content='The largest planet is Jupiter, and the planet closest to the Sun'
+[11:23:38] text general_planets    sample_think       run 1/1 pe=32   ev=128  done=length  21.7s content=''
+[11:23:53] text math_bookstore     greedy             run 1/2 pe=59   ev=97   done=stop    14.4s content='To find the total cost:\n1. Calculate the cost of notebooks: \\(3 '
+[11:24:03] text math_bookstore     greedy             run 2/2 pe=59   ev=97   done=stop    10.4s content='To find the total cost:\n1. Calculate the cost of notebooks: \\(3 '
+[11:24:23] text math_bookstore     greedy_think       run 1/2 pe=58   ev=192  done=length  19.5s content=''
+[11:24:37] text math_bookstore     greedy_think       run 2/2 pe=58   ev=192  done=length  13.8s content=''
+[11:24:45] text math_bookstore     greedy_pure        run 1/1 pe=59   ev=128  done=length   8.7s content='To find the total cost, we calculate the cost of notebooks and p'
+[11:24:58] text math_bookstore     greedy_pure_think  run 1/1 pe=58   ev=192  done=length  12.3s content=''
+[11:25:04] text math_bookstore     sample             run 1/1 pe=59   ev=97   done=stop     6.9s content='To find the total cost:\n1. Calculate the cost of notebooks: \\(3 '
+[11:25:17] text math_bookstore     sample_think       run 1/1 pe=58   ev=192  done=length  12.7s content=''
+[11:25:21] template-check math_bookstore   think=False raw==chat:True raw==tagged:False counts_equal:True
+[11:25:25] template-check math_bookstore   think=True  raw==chat:True raw==tagged:False counts_equal:True
+[11:25:26] text instruction_primes greedy             run 1/2 pe=29   ev=8    done=stop     1.0s content='11, 13, 17'
+[11:25:26] text instruction_primes greedy             run 2/2 pe=29   ev=8    done=stop     0.6s content='11, 13, 17'
+[11:25:42] text instruction_primes greedy_think       run 1/2 pe=28   ev=160  done=length  15.4s content=''
+[11:25:59] text instruction_primes greedy_think       run 2/2 pe=28   ev=160  done=length  17.9s content=''
+[11:25:59]   !! NON-DETERMINISTIC runs for instruction_primes greedy_think: {'content': True, 'thinking': False, 'eval_count': True}
+[11:26:15] text instruction_primes greedy_pure        run 1/1 pe=29   ev=8    done=stop    15.7s content='11, 13, 17'
+[11:26:28] text instruction_primes greedy_pure_think  run 1/1 pe=28   ev=160  done=length  12.5s content=''
+[11:26:29] text instruction_primes sample             run 1/1 pe=29   ev=8    done=stop     1.2s content='11, 13, 17'
+[11:26:45] text instruction_primes sample_think       run 1/1 pe=28   ev=160  done=length  15.8s content=''
+[11:26:51] text code_palindrome    greedy             run 1/2 pe=44   ev=24   done=stop     6.3s content='```python\ndef is_palindrome(s):\n    s = s.lower()\n    return s ='
+[11:26:54] text code_palindrome    greedy             run 2/2 pe=44   ev=24   done=stop     2.8s content='```python\ndef is_palindrome(s):\n    s = s.lower()\n    return s ='
+[11:27:19] text code_palindrome    greedy_think       run 1/2 pe=43   ev=256  done=length  25.1s content='```python\ndef is_palindrome(s'
+[11:27:42] text code_palindrome    greedy_think       run 2/2 pe=43   ev=256  done=length  22.8s content=''
+[11:27:42]   !! NON-DETERMINISTIC runs for code_palindrome greedy_think: {'content': False, 'thinking': False, 'eval_count': True}
+[11:27:44] text code_palindrome    greedy_pure        run 1/1 pe=44   ev=24   done=stop     1.8s content='```python\ndef is_palindrome(s):\n    s = s.lower()\n    return s ='
+[11:28:00] text code_palindrome    greedy_pure_think  run 1/1 pe=43   ev=256  done=length  16.6s content=''
+[11:28:02] text code_palindrome    sample             run 1/1 pe=44   ev=24   done=stop     1.9s content='```python\ndef is_palindrome(s):\n    s = s.lower()\n    return s ='
+[11:28:25] text code_palindrome    sample_think       run 1/1 pe=43   ev=256  done=length  22.4s content=''
+[11:28:37] text multilingual_zh    greedy             run 1/2 pe=24   ev=33   done=stop    12.7s content='天空看起来蓝是因为大气中空气分子使短波长光线更容易散射，蓝色光因此最为显著。'
+[11:28:40] text multilingual_zh    greedy             run 2/2 pe=24   ev=33   done=stop     2.6s content='天空看起来蓝是因为大气中空气分子使短波长光线更容易散射，蓝色光因此最为显著。'
+[11:28:52] text multilingual_zh    greedy_think       run 1/2 pe=23   ev=160  done=length  12.3s content=''
+[11:29:08] text multilingual_zh    greedy_think       run 2/2 pe=23   ev=160  done=length  16.0s content=''
+[11:29:11] text multilingual_zh    greedy_pure        run 1/1 pe=24   ev=33   done=stop     3.1s content='天空是蓝色的，因为阳光在地球大气层中被蓝色光波的短波长散射后， reach 我们的眼睛。'
+[11:29:23] text multilingual_zh    greedy_pure_think  run 1/1 pe=23   ev=160  done=length  12.0s content=''
+[11:29:29] text multilingual_zh    sample             run 1/1 pe=24   ev=34   done=stop     5.9s content='天空呈现蓝色是因为大气中空气分子使短波长光线更容易散射，蓝色光因此最为显著。'
+[11:29:47] text multilingual_zh    sample_think       run 1/1 pe=23   ev=148  done=stop    18.2s content='天空是蓝色的，因为阳光在地球大气层中被蓝光等波长的光散射到我们的眼睛中。'
+[11:30:12] template-check multilingual_zh  think=False raw==chat:True raw==tagged:False counts_equal:True
+[11:30:16] template-check multilingual_zh  think=True  raw==chat:True raw==tagged:False counts_equal:True
+[11:30:38] text long_summary       greedy             run 1/2 pe=514  ev=112  done=length  21.4s content='A honeybee colony functions as a superorganism, with individual '
+[11:30:53] text long_summary       greedy             run 2/2 pe=514  ev=112  done=length  15.5s content='A honeybee colony functions as a superorganism, with individual '
+[11:30:53]   !! NON-DETERMINISTIC runs for long_summary greedy: {'content': False, 'thinking': True, 'eval_count': True}
+[11:31:16] text long_summary       greedy_think       run 1/2 pe=513  ev=192  done=length  23.0s content=''
+[11:31:43] text long_summary       greedy_think       run 2/2 pe=513  ev=192  done=length  26.6s content=''
+[11:31:50] text long_summary       greedy_pure        run 1/1 pe=514  ev=90   done=stop     6.8s content='Honeybee colonies function as superorganisms, with individual be'
+[11:32:06] text long_summary       greedy_pure_think  run 1/1 pe=513  ev=192  done=length  16.5s content=''
+[11:32:14] text long_summary       sample             run 1/1 pe=514  ev=85   done=stop     8.0s content='A honeybee colony functions as a superorganism, with individual '
+[11:32:32] text long_summary       sample_think       run 1/1 pe=513  ev=192  done=length  17.8s content=''
+[11:32:32] capturing image cases...
+[11:32:34] image cat_describe        run 1/2 pe=322  ev=25   done=stop     2.0s content='Two cats are sleeping on a pink blanket with two remote controls'
+[11:32:36] image cat_describe        run 2/2 pe=322  ev=25   done=stop     2.0s content='Two cats are sleeping on a pink blanket with two remote controls'
+[11:32:44] image cat_count           run 1/1 pe=327  ev=2    done=stop     8.6s content='2'
+[11:33:07] image cat_describe_think  run 1/1 pe=321  ev=160  done=length  22.3s content=''
+[11:33:19] image chart_read          run 1/1 pe=325  ev=51   done=stop    12.7s content='The title of the chart is Sales 2024. The labels on the x-axis a'
