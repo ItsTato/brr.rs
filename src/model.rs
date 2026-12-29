@@ -1,0 +1,697 @@
+//! LFM3-VL-2B language backbone: 24 layers mixing gated short convolutions,
+//! sliding-window attention and global attention, with sandwich RMSNorm.
+//!
+//! The implementation is intentionally explicit: every step of the forward
+//! pass (embeddings, short convolution state, QK-normalized partial RoPE
+//! attention, SwiGLU FFN, tied LM head) lives in this file and is written
+//! against the checkpoint's GGUF tensors.
+
+use crate::gguf::{Gguf, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K};
+use crate::kernels::{dot_f32, Mat, MatData};
+use crate::pool::{split_range, Pool};
+use crate::quant::{read_f16, QK_K};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub static PROF_NS: [AtomicU64; 12] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+];
+#[inline]
+fn prof_add(idx: usize, t0: std::time::Instant) {
+    PROF_NS[idx].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+pub fn profile_take() -> Vec<(usize, f64)> {
+    let mut v = Vec::new();
+    for (i, a) in PROF_NS.iter().enumerate() {
+        let ns = a.swap(0, Ordering::Relaxed);
+        if ns > 0 { v.push((i, ns as f64 / 1e6)); }
+    }
+    v
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerKind {
+    Conv,
+    Sliding,
+    Full,
+}
+
+pub struct Config {
+    pub n_layer: usize,
+    pub n_embd: usize,
+    pub n_ff: usize,
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub head_dim: usize,
+    pub vocab: usize,
+    pub eps: f32,
+    pub rope_theta_full: f32,
+    pub rope_theta_swa: f32,
+    pub rope_partial_full: usize, // rotated pairs (32 of 64) for full attention
+    pub sliding_window: usize,
+    pub l_cache: usize,
+    pub layer_kinds: Vec<LayerKind>,
+    pub bos_id: u32,
+    pub eos_id: u32,
+}
+
+impl Config {
+    pub fn from_gguf(g: &Gguf) -> Result<Self, String> {
+        let n_layer = g.meta_u64("lfm3.block_count").ok_or("missing block_count")? as usize;
+        let n_embd = g.meta_u64("lfm3.embedding_length").ok_or("missing embedding_length")? as usize;
+        let n_ff = g.meta_u64("lfm3.feed_forward_length").ok_or("missing feed_forward_length")? as usize;
+        let n_head = g.meta_u64("lfm3.attention.head_count").ok_or("missing head_count")? as usize;
+        let head_dim = g
+            .meta("lfm3.attention.key_length")
+            .and_then(|v| v.as_u64())
+            .unwrap_or((n_embd / n_head) as u64) as usize;
+        let eps = g.meta_f64("lfm3.attention.layer_norm_rms_epsilon").unwrap_or(1e-5) as f32;
+        let rope_theta_full = g.meta_f64("lfm3.rope.freq_base").unwrap_or(1_000_000.0) as f32;
+        let rope_theta_swa = g.meta_f64("lfm3.rope.freq_base_swa").unwrap_or(10_000.0) as f32;
+        let sliding_window = g.meta_u64("lfm3.attention.sliding_window").unwrap_or(256) as usize;
+        let l_cache = g.meta_u64("lfm3.shortconv.l_cache").unwrap_or(7) as usize;
+        let kv_heads = g
+            .meta("lfm3.attention.head_count_kv")
+            .and_then(|v| v.as_array())
+            .ok_or("missing head_count_kv")?;
+        let swa = g
+            .meta("lfm3.attention.sliding_window_pattern")
+            .and_then(|v| v.as_array())
+            .ok_or("missing sliding_window_pattern")?;
+        if kv_heads.len() != n_layer || swa.len() != n_layer {
+            return Err("layer metadata length mismatch".into());
+        }
+        let mut layer_kinds = Vec::with_capacity(n_layer);
+        for i in 0..n_layer {
+            let kvh = kv_heads[i].as_u64().unwrap_or(0);
+            if kvh == 0 {
+                layer_kinds.push(LayerKind::Conv);
+            } else {
+                let is_swa = swa[i].as_bool().unwrap_or(false);
+                layer_kinds.push(if is_swa { LayerKind::Sliding } else { LayerKind::Full });
+            }
+        }
+        let kv_list: Vec<u64> = kv_heads.iter().map(|v| v.as_u64().unwrap_or(0)).collect();
+        let n_head_kv = *kv_list.iter().max().unwrap_or(&0) as usize;
+        if n_head_kv == 0 {
+            return Err("no attention layers".into());
+        }
+        let vocab = g.meta_u64("lfm3.vocab_size").unwrap_or(128000) as usize;
+        let bos_id = g.meta_u64("tokenizer.ggml.bos_token_id").unwrap_or(124894) as u32;
+        let eos_id = g.meta_u64("tokenizer.ggml.eos_token_id").unwrap_or(124900) as u32;
+        Ok(Self {
+            n_layer,
+            n_embd,
+            n_ff,
+            n_head,
+            n_head_kv,
+            head_dim,
+            vocab,
+            eps,
+            rope_theta_full,
+            rope_theta_swa,
+            rope_partial_full: 32,
+            sliding_window,
+            l_cache,
+            layer_kinds,
+            bos_id,
+            eos_id,
+        })
+    }
+}
+
+struct ConvWeights {
+    in_proj: Mat,  // [3*D, D]
+    out_proj: Mat, // [D, D]
+    /// transposed depthwise kernel: [K][D], k=0 oldest .. K-1 newest
+    conv_w: Vec<f32>,
+}
+
+struct AttnWeights {
+    q_proj: Mat, // [D, D]
+    k_proj: Mat, // [KV*H, D]
+    v_proj: Mat, // [KV*H, D]
+    o_proj: Mat, // [D, D]
+    gate_proj: Mat, // [n_head, D]
+    q_norm: Vec<f32>, // [head_dim]
+    k_norm: Vec<f32>, // [head_dim]
+}
+
+enum OpWeights {
+    Conv(ConvWeights),
+    Attn(AttnWeights),
+}
+
+struct Layer {
+    kind: LayerKind,
+    attn_norm: Vec<f32>,
+    post_attn_norm: Vec<f32>,
+    ffn_norm: Vec<f32>,
+    post_ffn_norm: Vec<f32>,
+    ffn_gate: Mat, // [n_ff, D]
+    ffn_up: Mat,   // [n_ff, D]
+    ffn_down: Mat, // [D, n_ff]
+    op: OpWeights,
+}
+
+/// KV cache for one attention layer. `k`/`v` are `[kv_head][cap][head_dim]`.
+struct KvCache {
+    k: Vec<f32>,
+    v: Vec<f32>,
+    cap: usize,
+    sliding: bool,
+}
+
+struct ConvState {
+    /// `[K-1][D]`, oldest first.
+    hist: Vec<f32>,
+}
+
+pub struct Model {
+    pub config: Config,
+    token_embd: Mat, // [vocab, D] (tied LM head)
+    output_norm: Vec<f32>,
+    layers: Vec<Layer>,
+    kv: Vec<Option<KvCache>>,
+    conv_states: Vec<Option<ConvState>>,
+    pub pos: usize,
+    pub max_seq: usize,
+    pub pool: Pool,
+    /// inv_freq tables: [full 64][sliding 64]
+    inv_freq_full: [f32; 64],
+    inv_freq_swa: [f32; 64],
+}
+
+fn load_f32_vec(g: &Gguf, name: &str) -> Result<Vec<f32>, String> {
+    let t = g.tensor_info(name)?;
+    if t.ggml_type != GGML_TYPE_F32 {
+        return Err(format!("{name}: expected F32, got type {}", t.ggml_type));
+    }
+    let b = g.tensor_bytes(name)?;
+    let mut v = Vec::with_capacity(b.len() / 4);
+    for c in b.chunks_exact(4) {
+        v.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+    }
+    Ok(v)
+}
+
+fn load_mat_expect(g: &Gguf, name: &str, rows: usize, cols: usize) -> Result<Mat, String> {
+    let t = g.tensor_info(name)?;
+    if t.dims.len() != 2 {
+        return Err(format!("{name}: expected 2D tensor, got {:?}", t.dims));
+    }
+    let (c, r) = (t.dims[0] as usize, t.dims[1] as usize);
+    if r != rows || c != cols {
+        return Err(format!("{name}: expected [{cols},{rows}], got [{c},{r}]"));
+    }
+    let b = g.tensor_bytes(name)?;
+    match t.ggml_type {
+        GGML_TYPE_F32 => {
+            let mut v = Vec::with_capacity(rows * cols);
+            for x in b.chunks_exact(4) {
+                v.push(f32::from_le_bytes([x[0], x[1], x[2], x[3]]));
+            }
+            Ok(Mat::from_f32(rows, cols, v))
+        }
+        GGML_TYPE_Q4_K => Ok(Mat::from_q4k_raw(rows, cols, b)),
+        GGML_TYPE_Q6_K => Ok(Mat::from_q6k_raw(rows, cols, b)),
+        ty => Err(format!("{name}: unsupported ggml type {ty}")),
+    }
+}
+
+/// Load the conv kernel `[D, K]` from GGUF and transpose it to `[K][D]`.
+fn load_conv_kernel(g: &Gguf, name: &str, d: usize, k: usize) -> Result<Vec<f32>, String> {
+    let t = g.tensor_info(name)?;
+    if t.dims != vec![k as u64, d as u64] {
+        return Err(format!("{name}: expected dims [{k},{d}], got {:?}", t.dims));
+    }
+    let b = g.tensor_bytes(name)?;
+    let mut out = vec![0f32; d * k];
+    if t.ggml_type == GGML_TYPE_F32 {
+        for ch in 0..d {
+            for kk in 0..k {
+                let o = (ch * k + kk) * 4;
+                out[kk * d + ch] = f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+            }
+        }
+    } else if t.ggml_type == 1 {
+        for ch in 0..d {
+            for kk in 0..k {
+                out[kk * d + ch] = read_f16(&b[(ch * k + kk) * 2..]);
+            }
+        }
+    } else {
+        return Err(format!("{name}: unsupported conv type {}", t.ggml_type));
+    }
+    Ok(out)
+}
+
+impl Model {
+    pub fn load(path: &Path, max_seq: usize, threads: usize) -> Result<Self, String> {
+        let t0 = std::time::Instant::now();
+        let g = Gguf::load(path)?;
+        let cfg = Config::from_gguf(&g)?;
+        let d = cfg.n_embd;
+        let hd = cfg.head_dim;
+        let kv_dim = cfg.n_head_kv * hd;
+
+        let token_embd = load_mat_expect(&g, "token_embd.weight", cfg.vocab, d)?;
+        let output_norm = load_f32_vec(&g, "output_norm.weight")?;
+
+        let mut layers = Vec::with_capacity(cfg.n_layer);
+        for i in 0..cfg.n_layer {
+            let kind = cfg.layer_kinds[i];
+            let attn_norm = load_f32_vec(&g, &format!("blk.{i}.attn_norm.weight"))?;
+            let post_attn_norm = load_f32_vec(&g, &format!("blk.{i}.post_attention_norm.weight"))?;
+            let ffn_norm = load_f32_vec(&g, &format!("blk.{i}.ffn_norm.weight"))?;
+            let post_ffn_norm = load_f32_vec(&g, &format!("blk.{i}.post_ffw_norm.weight"))?;
+            let ffn_gate = load_mat_expect(&g, &format!("blk.{i}.ffn_gate.weight"), cfg.n_ff, d)?;
+            let ffn_up = load_mat_expect(&g, &format!("blk.{i}.ffn_up.weight"), cfg.n_ff, d)?;
+            let ffn_down = load_mat_expect(&g, &format!("blk.{i}.ffn_down.weight"), d, cfg.n_ff)?;
+            let op = match kind {
+                LayerKind::Conv => {
+                    let in_proj = load_mat_expect(&g, &format!("blk.{i}.shortconv.in_proj.weight"), 3 * d, d)?;
+                    let out_proj = load_mat_expect(&g, &format!("blk.{i}.shortconv.out_proj.weight"), d, d)?;
+                    let conv_w = load_conv_kernel(&g, &format!("blk.{i}.shortconv.conv.weight"), d, cfg.l_cache)?;
+                    OpWeights::Conv(ConvWeights { in_proj, out_proj, conv_w })
+                }
+                LayerKind::Sliding | LayerKind::Full => {
+                    let q_proj = load_mat_expect(&g, &format!("blk.{i}.attn_q.weight"), d, d)?;
+                    let k_proj = load_mat_expect(&g, &format!("blk.{i}.attn_k.weight"), kv_dim, d)?;
+                    let v_proj = load_mat_expect(&g, &format!("blk.{i}.attn_v.weight"), kv_dim, d)?;
+                    let o_proj = load_mat_expect(&g, &format!("blk.{i}.attn_output.weight"), d, d)?;
+                    let gate_proj = load_mat_expect(&g, &format!("blk.{i}.attn_gate.weight"), cfg.n_head, d)?;
+                    let q_norm = load_f32_vec(&g, &format!("blk.{i}.attn_q_norm.weight"))?;
+                    let k_norm = load_f32_vec(&g, &format!("blk.{i}.attn_k_norm.weight"))?;
+                    OpWeights::Attn(AttnWeights { q_proj, k_proj, v_proj, o_proj, gate_proj, q_norm, k_norm })
+                }
+            };
+            layers.push(Layer { kind, attn_norm, post_attn_norm, ffn_norm, post_ffn_norm, ffn_gate, ffn_up, ffn_down, op });
+        }
+        drop(g);
+
+        let mut kv = Vec::with_capacity(cfg.n_layer);
+        let mut conv_states = Vec::with_capacity(cfg.n_layer);
+        for i in 0..cfg.n_layer {
+            match cfg.layer_kinds[i] {
+                LayerKind::Conv => {
+                    kv.push(None);
+                    conv_states.push(Some(ConvState { hist: vec![0f32; (cfg.l_cache - 1) * d] }));
+                }
+                k => {
+                    let sliding = k == LayerKind::Sliding;
+                    let cap = if sliding { cfg.sliding_window } else { max_seq };
+                    kv.push(Some(KvCache { k: vec![0f32; cfg.n_head_kv * cap * hd], v: vec![0f32; cfg.n_head_kv * cap * hd], cap, sliding }));
+                    conv_states.push(None);
+                }
+            }
+        }
+
+        let mut inv_freq_full = [0f32; 64];
+        for i in 0..32 {
+            inv_freq_full[i] = 1.0 / cfg.rope_theta_full.powf((2 * i) as f32 / hd as f32);
+        }
+        let mut inv_freq_swa = [0f32; 64];
+        for i in 0..64 {
+            inv_freq_swa[i] = 1.0 / cfg.rope_theta_swa.powf((2 * i) as f32 / hd as f32);
+        }
+
+        let pool = Pool::new(threads.max(1));
+        let load_s = t0.elapsed().as_secs_f32();
+        eprintln!(
+            "[brr] loaded {} layers, embd {}, vocab {}, max_seq {}, threads {} in {:.2}s",
+            cfg.n_layer, d, cfg.vocab, max_seq, threads, load_s
+        );
+        Ok(Self {
+            config: cfg,
+            token_embd,
+            output_norm,
+            layers,
+            kv,
+            conv_states,
+            pos: 0,
+            max_seq,
+            pool,
+            inv_freq_full,
+            inv_freq_swa,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.pos = 0;
+        let d = self.config.n_embd;
+        let k = self.config.l_cache - 1;
+        for cs in self.conv_states.iter_mut().flatten() {
+            cs.hist.fill(0.0);
+            let _ = (d, k);
+        }
+    }
+
+    /// Look up a token row from the tied embedding matrix into `out` (len D).
+    pub fn embed_token(&self, id: u32, out: &mut [f32]) {
+        assert_eq!(out.len(), self.config.n_embd);
+        self.token_embd.dequant_row(id as usize, out);
+    }
+
+    /// Build embeddings for token ids: `[ids.len(), D]`.
+    pub fn embed_ids(&self, ids: &[u32]) -> Vec<f32> {
+        let d = self.config.n_embd;
+        let mut out = vec![0f32; ids.len() * d];
+        for (i, &id) in ids.iter().enumerate() {
+            self.token_embd.dequant_row(id as usize, &mut out[i * d..(i + 1) * d]);
+        }
+        out
+    }
+
+    /// Run the transformer over `t` input embeddings (`[t, D]`), appending to
+    /// the caches at `self.pos`, and return logits for the last position.
+    pub fn forward_embeddings(&mut self, input: &[f32], t: usize) -> Vec<f32> {
+        let d = self.config.n_embd;
+        assert_eq!(input.len(), t * d);
+        if t == 0 {
+            panic!("empty forward");
+        }
+        let start = self.pos;
+        if start + t > self.max_seq {
+            panic!("context overflow: {} + {} > {}", start, t, self.max_seq);
+        }
+        let mut cur = input.to_vec(); // [t, D]
+        for li in 0..self.config.n_layer {
+            // ---- operator pre-norm ----
+            let mut h = vec![0f32; t * d];
+            rmsnorm_rows(&cur, t, d, &self.layers[li].attn_norm, self.config.eps, &mut h);
+
+            let mut op_out = vec![0f32; t * d];
+            // Destructure to satisfy the borrow checker: we mutate caches while reading weights.
+            let layer = &self.layers[li];
+            match &layer.op {
+                OpWeights::Conv(cw) => {
+                    let mut bcx = vec![0f32; t * 3 * d];
+                    let tp = std::time::Instant::now();
+                    cw.in_proj.matmul(&h, t, &mut bcx, &self.pool);
+                    prof_add(0, tp);
+                    let mut y = vec![0f32; t * d];
+                    let state = self.conv_states[li].as_mut().unwrap();
+                    let ksize = self.config.l_cache;
+                    let km1 = ksize - 1;
+                    let mut gated = vec![0f32; d];
+                    let mut conv_out = vec![0f32; d];
+                    for ti in 0..t {
+                        let row = &bcx[ti * 3 * d..(ti + 1) * 3 * d];
+                        let b = &row[0..d];
+                        let c = &row[d..2 * d];
+                        let x = &row[2 * d..3 * d];
+                        for j in 0..d {
+                            gated[j] = b[j] * x[j];
+                        }
+                        // causal depthwise conv width K over [hist..., gated]
+                        // window: hist[0..km1] then gated
+                        conv_depthwise(
+                            &state.hist,
+                            &gated,
+                            &cw.conv_w,
+                            d,
+                            ksize,
+                            &mut conv_out,
+                        );
+                        let ydst = &mut y[ti * d..(ti + 1) * d];
+                        for j in 0..d {
+                            ydst[j] = c[j] * conv_out[j];
+                        }
+                        // shift history: drop oldest row, append gated
+                        state.hist.copy_within(d..km1 * d, 0);
+                        state.hist[(km1 - 1) * d..].copy_from_slice(&gated);
+                    }
+                    let tp = std::time::Instant::now();
+                    cw.out_proj.matmul(&y, t, &mut op_out, &self.pool);
+                    prof_add(1, tp);
+                }
+                OpWeights::Attn(aw) => {
+                    let nq = self.config.n_head * self.config.head_dim;
+                    let nkv = self.config.n_head_kv * self.config.head_dim;
+                    let hd = self.config.head_dim;
+                    assert_eq!(nq, d);
+                    let mut q = vec![0f32; t * nq];
+                    let mut k = vec![0f32; t * nkv];
+                    let mut v = vec![0f32; t * nkv];
+                    let mut gate = vec![0f32; t * self.config.n_head];
+                    let tp = std::time::Instant::now();
+                    aw.q_proj.matmul(&h, t, &mut q, &self.pool);
+                    aw.k_proj.matmul(&h, t, &mut k, &self.pool);
+                    aw.v_proj.matmul(&h, t, &mut v, &self.pool);
+                    aw.gate_proj.matmul(&h, t, &mut gate, &self.pool);
+                    prof_add(2, tp);
+
+                    let tp_attn = std::time::Instant::now();
+                    let sliding = layer.kind == LayerKind::Sliding;
+                    let inv = if sliding { &self.inv_freq_swa } else { &self.inv_freq_full };
+                    let nrot = if sliding { 64 } else { 32 };
+                    let cache = self.kv[li].as_mut().unwrap();
+                    let cap = cache.cap;
+                    let win = self.config.sliding_window;
+                    let mut attn_out = vec![0f32; t * d];
+                    let mut cos = [0f32; 64];
+                    let mut sin = [0f32; 64];
+                    for ti in 0..t {
+                        let p = start + ti;
+                        // trig for this position
+                        for i in 0..nrot {
+                            let a = p as f32 * inv[i];
+                            cos[i] = a.cos();
+                            sin[i] = a.sin();
+                        }
+                        // Q: per-head RMSNorm + RoPE in place
+                        for hh in 0..self.config.n_head {
+                            let qh = &mut q[ti * nq + hh * hd..ti * nq + (hh + 1) * hd];
+                            rmsnorm_vec_inplace(qh, &aw.q_norm, self.config.eps);
+                            apply_rope(qh, &cos, &sin, nrot, hd);
+                        }
+                        // K: norm + RoPE + store, V: store
+                        let slot = if sliding { p % cap } else { p };
+                        for hh in 0..self.config.n_head_kv {
+                            let kh = &mut k[ti * nkv + hh * hd..ti * nkv + (hh + 1) * hd];
+                            rmsnorm_vec_inplace(kh, &aw.k_norm, self.config.eps);
+                            apply_rope(kh, &cos, &sin, nrot, hd);
+                            let kdst = (hh * cap + slot) * hd;
+                            cache.k[kdst..kdst + hd].copy_from_slice(kh);
+                            let vsrc = &v[ti * nkv + hh * hd..ti * nkv + (hh + 1) * hd];
+                            cache.v[kdst..kdst + hd].copy_from_slice(vsrc);
+                        }
+                        // Attention for each query head
+                        let j0 = if sliding { (p + 1).saturating_sub(win) } else { 0 };
+                        let npos = p + 1 - j0;
+                        let scale = 1.0f32 / (hd as f32).sqrt();
+                        let mut scores = vec![0f32; npos];
+                        let nrep = self.config.n_head / self.config.n_head_kv;
+                        for hh in 0..self.config.n_head {
+                            let kvh = hh / nrep;
+                            let qh = &q[ti * nq + hh * hd..ti * nq + (hh + 1) * hd];
+                            let kbase = kvh * cap * hd;
+                            let vbase = kbase;
+                            for (idx, j) in (j0..=p).enumerate() {
+                                let kslot = if sliding { j % cap } else { j };
+                                let kj = &cache.k[kbase + kslot * hd..kbase + (kslot + 1) * hd];
+                                scores[idx] = dot_f32(qh, kj) * scale;
+                            }
+                            softmax_inplace(&mut scores[..npos]);
+                            let outh = &mut attn_out[ti * d + hh * hd..ti * d + (hh + 1) * hd];
+                            for (idx, j) in (j0..=p).enumerate() {
+                                let w = scores[idx];
+                                let vslot = if sliding { j % cap } else { j };
+                                let vj = &cache.v[vbase + vslot * hd..vbase + (vslot + 1) * hd];
+                                for x in 0..hd {
+                                    outh[x] += w * vj[x];
+                                }
+                            }
+                            // sigmoid gate per head
+                            let g = sigmoid(gate[ti * self.config.n_head + hh]);
+                            for x in outh.iter_mut() {
+                                *x *= g;
+                            }
+                        }
+                    }
+                    prof_add(3, tp_attn);
+                    let tp = std::time::Instant::now();
+                    aw.o_proj.matmul(&attn_out, t, &mut op_out, &self.pool);
+                    prof_add(4, tp);
+                }
+            }
+
+            // sandwich post-attention norm + residual
+            let mut tmp = vec![0f32; t * d];
+            rmsnorm_rows(&op_out, t, d, &layer.post_attn_norm, self.config.eps, &mut tmp);
+            add_inplace(&mut cur, &tmp);
+
+            // ---- FFN ----
+            let mut h2 = vec![0f32; t * d];
+            rmsnorm_rows(&cur, t, d, &layer.ffn_norm, self.config.eps, &mut h2);
+            let nf = self.config.n_ff;
+            let mut gate_f = vec![0f32; t * nf];
+            let mut up_f = vec![0f32; t * nf];
+            let tp = std::time::Instant::now();
+            layer.ffn_gate.matmul(&h2, t, &mut gate_f, &self.pool);
+            layer.ffn_up.matmul(&h2, t, &mut up_f, &self.pool);
+            prof_add(5, tp);
+            for i in 0..t * nf {
+                let g = gate_f[i];
+                gate_f[i] = (g / (1.0 + (-g).exp())) * up_f[i]; // silu(g) * up
+            }
+            let mut down = vec![0f32; t * d];
+            let tp = std::time::Instant::now();
+            layer.ffn_down.matmul(&gate_f, t, &mut down, &self.pool);
+            prof_add(6, tp);
+            let mut tmp2 = vec![0f32; t * d];
+            rmsnorm_rows(&down, t, d, &layer.post_ffn_norm, self.config.eps, &mut tmp2);
+            add_inplace(&mut cur, &tmp2);
+        }
+        self.pos += t;
+
+        // final norm + LM head on last position
+        let last = &cur[(t - 1) * d..t * d];
+        let mut hlast = vec![0f32; d];
+        rmsnorm_vec(last, &self.output_norm, self.config.eps, &mut hlast);
+        let mut logits = vec![0f32; self.config.vocab];
+        let tp = std::time::Instant::now();
+        self.token_embd.matvec(&hlast, &mut logits, &self.pool);
+        prof_add(7, tp);
+        logits
+    }
+
+    /// Token-id prefill; returns logits of the final prompt token.
+    pub fn prefill(&mut self, ids: &[u32]) -> Vec<f32> {
+        let emb = self.embed_ids(ids);
+        self.forward_embeddings(&emb, ids.len())
+    }
+
+    /// Decode a single token id; returns logits of that position.
+    pub fn decode_one(&mut self, id: u32) -> Vec<f32> {
+        let d = self.config.n_embd;
+        let mut emb = vec![0f32; d];
+        self.embed_token(id, &mut emb);
+        self.forward_embeddings(&emb, 1)
+    }
+}
+
+/// out[d] = sum_{k=0..K-1} w_t[k][d] * window[k][d], where window is
+/// [hist[0..K-1], current].
+fn conv_depthwise(hist: &[f32], cur: &[f32], w_t: &[f32], d: usize, ksize: usize, out: &mut [f32]) {
+    debug_assert_eq!(hist.len(), (ksize - 1) * d);
+    debug_assert_eq!(w_t.len(), ksize * d);
+    // k = 0..ksize-1 read history rows, k = ksize-1 reads current
+    for j in 0..d {
+        out[j] = 0.0;
+    }
+    let km1 = ksize - 1;
+    for k in 0..km1 {
+        let x = &hist[k * d..(k + 1) * d];
+        let w = &w_t[k * d..(k + 1) * d];
+        for j in 0..d {
+            out[j] += x[j] * w[j];
+        }
+    }
+    let w = &w_t[km1 * d..ksize * d];
+    for j in 0..d {
+        out[j] += cur[j] * w[j];
+    }
+}
+
+#[inline]
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+fn softmax_inplace(v: &mut [f32]) {
+    if v.is_empty() {
+        return;
+    }
+    let mut m = f32::NEG_INFINITY;
+    for &x in v.iter() {
+        if x > m {
+            m = x;
+        }
+    }
+    let mut s = 0f32;
+    for x in v.iter_mut() {
+        let e = (*x - m).exp();
+        *x = e;
+        s += e;
+    }
+    let inv = 1.0 / s;
+    for x in v.iter_mut() {
+        *x *= inv;
+    }
+}
+
+fn add_inplace(a: &mut [f32], b: &[f32]) {
+    for (x, y) in a.iter_mut().zip(b) {
+        *x += *y;
+    }
+}
+
+fn apply_rope(v: &mut [f32], cos: &[f32; 64], sin: &[f32; 64], nrot: usize, head_dim: usize) {
+    let half = head_dim / 2;
+    for i in 0..nrot {
+        let a = v[i];
+        let b = v[i + half];
+        v[i] = a * cos[i] - b * sin[i];
+        v[i + half] = b * cos[i] + a * sin[i];
+    }
+}
+
+pub fn rmsnorm_vec(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+    let n = x.len();
+    let mut ss = 0f32;
+    for &v in x {
+        ss += v * v;
+    }
+    let inv = 1.0 / (ss / n as f32 + eps).sqrt();
+    for i in 0..n {
+        out[i] = x[i] * inv * w[i];
+    }
+}
+
+pub fn rmsnorm_vec_inplace(x: &mut [f32], w: &[f32], eps: f32) {
+    let n = x.len();
+    let mut ss = 0f32;
+    for &v in x.iter() {
+        ss += v * v;
+    }
+    let inv = 1.0 / (ss / n as f32 + eps).sqrt();
+    for i in 0..n {
+        x[i] = x[i] * inv * w[i];
+    }
+}
+
+pub fn rmsnorm_rows(x: &[f32], t: usize, d: usize, w: &[f32], eps: f32, out: &mut [f32]) {
+    for ti in 0..t {
+        rmsnorm_vec(&x[ti * d..(ti + 1) * d], w, eps, &mut out[ti * d..(ti + 1) * d]);
+    }
+}
+
+// Helper used by `Mat::dequant_row`; kept here to avoid exposing internals.
+impl Mat {
+    pub fn dequant_row(&self, r: usize, out: &mut [f32]) {
+        assert!(r < self.rows);
+        assert_eq!(out.len(), self.cols);
+        let cols = self.cols;
+        match &self.data {
+            MatData::F32(w) => out.copy_from_slice(&w[r * cols..(r + 1) * cols]),
+            MatData::Q4K(w) => {
+                let stride = cols / QK_K * crate::quant::Q4_K_BLOCK_BYTES;
+                let row = &w[r * stride..(r + 1) * stride];
+                for (b, blk) in row.chunks_exact(crate::quant::Q4_K_BLOCK_BYTES).enumerate() {
+                    crate::quant::dequant_q4k_block_opt(blk, &mut out[b * QK_K..(b + 1) * QK_K]);
+                }
+            }
+            MatData::Q6K(w) => {
+                let stride = cols / QK_K * crate::quant::Q6_K_BLOCK_BYTES;
+                let row = &w[r * stride..(r + 1) * stride];
+                for (b, blk) in row.chunks_exact(crate::quant::Q6_K_BLOCK_BYTES).enumerate() {
+                    crate::quant::dequant_q6k_block(blk, &mut out[b * QK_K..(b + 1) * QK_K]);
+                }
+            }
+        }
+    }
+}
