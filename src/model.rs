@@ -1334,12 +1334,17 @@ impl Model {
                                 }
                             });
                         };
-                        // Small-t paths (decode t=1, speculative verify
-                        // t=6..10): splitting by query starves the blocked
-                        // kernels (each slice <8 queries) and leaves decode
-                        // attention single-threaded. Split by head instead:
-                        // heads are independent given the read-only KV cache.
-                        let head_par_blocked = use_blocked && t >= 8 && t < 32 && self.pool.threads() > 1;
+                        // Split by head instead of by query: for small t
+                        // (speculative verify t=6..10) splitting by query
+                        // starves the blocked kernels (each slice <8
+                        // queries); for large t (prefill) head-splitting
+                        // streams each KV slab from exactly one thread,
+                        // while query-splitting has every thread re-stream
+                        // every slab through shared L3 (measured attn
+                        // pass -15..25% at ctx 512/2048). Heads are
+                        // independent given the read-only KV cache, and
+                        // per-element accumulation order is unchanged.
+                        let head_par_blocked = use_blocked && t >= 8 && self.pool.threads() > 1;
                         let head_par_scalar = t < 4 && t > 1 && self.pool.threads() > 1;
                         if t == 1 {
                             // Decode: one token per step. Group query heads by KV
@@ -1378,7 +1383,7 @@ impl Model {
                                             std::slice::from_raw_parts_mut((out_addr as *mut f32).add(h0 * hd), ng * hd)
                                         };
                                         attention_decode_gqa(
-                                            q, gate, cache, kvh, h0, h1, p, j0, scale, hd, out, &mut scores,
+                                            q, gate, cache, kvh, h0, h1, p, j0, sliding, scale, hd, out, &mut scores,
                                         );
                                     }
                                 });
@@ -2159,6 +2164,7 @@ fn attention_decode_gqa(
     h1: usize,
     p: usize,
     j0: usize,
+    sliding: bool,
     scale: f32,
     hd: usize,
     out: &mut [f32],
@@ -2174,13 +2180,38 @@ fn attention_decode_gqa(
     }
     let kslab = &cache.k[kbase..kbase + cap * hd];
     let vslab = &cache.v[kbase..kbase + cap * hd];
-    for (idx, j) in (j0..=p).enumerate() {
-        let kslot = j % cap;
-        let kj = &kslab[kslot * hd..(kslot + 1) * hd];
-        for gi in 0..ng {
-            let hh = h0 + gi;
-            let qh = &q[hh * hd..(hh + 1) * hd];
-            scores[gi * npos + idx] = dot_f32(qh, kj) * scale;
+    // Fused 4-head AVX2 scores: one K load per 4 query heads, bit-identical
+    // to the per-head `dot_f32` loop below (same 32-wide accumulation tree).
+    #[cfg(target_arch = "x86_64")]
+    let fused_scores = ng == 4 && hd % 32 == 0 && crate::kernels::has_avx2();
+    #[cfg(not(target_arch = "x86_64"))]
+    let fused_scores = false;
+    #[cfg(target_arch = "x86_64")]
+    if fused_scores {
+        unsafe {
+            crate::kernels::avx2::attn_scores_gqa(
+                q.as_ptr().add(h0 * hd),
+                kslab.as_ptr(),
+                cap,
+                sliding,
+                hd,
+                j0,
+                p,
+                scale,
+                scores.as_mut_ptr(),
+                npos,
+            );
+        }
+    }
+    if !fused_scores {
+        for (idx, j) in (j0..=p).enumerate() {
+            let kslot = j % cap;
+            let kj = &kslab[kslot * hd..(kslot + 1) * hd];
+            for gi in 0..ng {
+                let hh = h0 + gi;
+                let qh = &q[hh * hd..(hh + 1) * hd];
+                scores[gi * npos + idx] = dot_f32(qh, kj) * scale;
+            }
         }
     }
     for gi in 0..ng {
@@ -2378,7 +2409,7 @@ mod tests {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
         };
-        let hd = 16usize;
+        for &hd in &[16usize, 128] {
         let nrep = 4usize;
         let nkv = 2usize;
         let nheads = nrep * nkv;
@@ -2419,13 +2450,14 @@ mod tests {
                 let h0 = kvh * nrep;
                 let h1 = h0 + nrep;
                 attention_decode_gqa(
-                    &q, &gate, &cache, kvh, h0, h1, p, j0, scale, hd,
+                    &q, &gate, &cache, kvh, h0, h1, p, j0, sliding, scale, hd,
                     &mut got[h0 * hd..h1 * hd], &mut scores,
                 );
             }
             for i in 0..want.len() {
-                assert_eq!(got[i].to_bits(), want[i].to_bits(), "mismatch at {i} (cap={cap} sliding={sliding})");
+                assert_eq!(got[i].to_bits(), want[i].to_bits(), "hd={hd} mismatch at {i} (cap={cap} sliding={sliding})");
             }
+        }
         }
     }
 }

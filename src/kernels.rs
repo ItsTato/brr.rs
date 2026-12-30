@@ -3996,6 +3996,55 @@ pub unsafe fn f32_kernel_1x16(x: *const f32, wp: *const f32, kc: usize, y: *mut 
             c += 8;
         }
     }
+
+    /// Decode attention scores for a full GQA group of 4 query heads sharing
+    /// one KV head: every K row is loaded once and applied to all 4 queries
+    /// (vs. 4 separate `dot_f32` calls re-loading K from L1). The 32-wide
+    /// step and `(s0+s1)+(s2+s3)` tree match `dot_f32` exactly, so scores
+    /// are bit-identical. `q` points at the group's first head (heads are
+    /// consecutive, stride `hd`); writes `scores[g*npos + (j-j0)]` for
+    /// `j0 <= j <= p`. Requires `hd % 32 == 0`.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn attn_scores_gqa(
+        q: *const f32,
+        k_slab: *const f32,
+        cap: usize,
+        sliding: bool,
+        hd: usize,
+        j0: usize,
+        p: usize,
+        scale: f32,
+        scores: *mut f32,
+        npos: usize,
+    ) {
+        debug_assert_eq!(hd % 32, 0);
+        for idx in 0..npos {
+            let j = j0 + idx;
+            debug_assert!(j <= p);
+            let slot = if sliding { j % cap } else { j };
+            let kp = k_slab.add(slot * hd);
+            let mut a = [_mm256_setzero_ps(); 16];
+            let mut c = 0usize;
+            while c + 32 <= hd {
+                let k0 = _mm256_loadu_ps(kp.add(c));
+                let k1 = _mm256_loadu_ps(kp.add(c + 8));
+                let k2 = _mm256_loadu_ps(kp.add(c + 16));
+                let k3 = _mm256_loadu_ps(kp.add(c + 24));
+                for g in 0..4 {
+                    let qp = q.add(g * hd + c);
+                    a[g * 4] = _mm256_fmadd_ps(_mm256_loadu_ps(qp), k0, a[g * 4]);
+                    a[g * 4 + 1] = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(8)), k1, a[g * 4 + 1]);
+                    a[g * 4 + 2] = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(16)), k2, a[g * 4 + 2]);
+                    a[g * 4 + 3] = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(24)), k3, a[g * 4 + 3]);
+                }
+                c += 32;
+            }
+            for g in 0..4 {
+                *scores.add(g * npos + idx) =
+                    hsum256(_mm256_add_ps(_mm256_add_ps(a[g * 4], a[g * 4 + 1]), _mm256_add_ps(a[g * 4 + 2], a[g * 4 + 3]))) * scale;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4005,6 +4054,49 @@ mod tests {
     fn lcg(state: &mut u64) -> u64 {
         *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         *state >> 33
+    }
+
+    #[test]
+    fn attn_scores_gqa_matches_dot_f32() {
+        if !has_avx2() {
+            return;
+        }
+        let mut s = 0x5eed1234u64;
+        let mut rnd = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        };
+        for &(hd, cap, sliding, j0, p) in &[
+            (128usize, 512usize, false, 0usize, 300usize),
+            (128, 512, false, 200, 511),
+            (128, 256, true, 900, 1100),
+            (64, 128, false, 0, 5),
+            (32, 64, true, 63, 100),
+        ] {
+            let npos = p + 1 - j0;
+            let mut q = vec![0f32; 4 * hd];
+            for v in q.iter_mut() {
+                *v = rnd();
+            }
+            let mut k = vec![0f32; cap * hd];
+            for v in k.iter_mut() {
+                *v = rnd();
+            }
+            let scale = 0.37f32;
+            let mut scores = vec![-1f32; 4 * npos];
+            unsafe {
+                avx2::attn_scores_gqa(q.as_ptr(), k.as_ptr(), cap, sliding, hd, j0, p, scale, scores.as_mut_ptr(), npos);
+            }
+            for (idx, j) in (j0..=p).enumerate() {
+                let slot = if sliding { j % cap } else { j };
+                let kj = &k[slot * hd..(slot + 1) * hd];
+                for g in 0..4 {
+                    let want = dot_f32(&q[g * hd..(g + 1) * hd], kj) * scale;
+                    let got = scores[g * npos + idx];
+                    assert_eq!(got.to_bits(), want.to_bits(), "hd={hd} cap={cap} sliding={sliding} j={j} g={g}");
+                }
+            }
+        }
     }
 
     #[test]
