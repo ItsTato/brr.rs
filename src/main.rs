@@ -478,7 +478,9 @@ impl<'a> SpecGen<'a> {
     fn step(&mut self, anchor: u32, history: &[u32]) -> Result<Vec<u32>, String> {
         let p = self.model.pos;
         if let Some(d) = &self.draft {
-            debug_assert_eq!(p, d.ctx_len());
+            if !self.dspark_off {
+                debug_assert_eq!(p, d.ctx_len());
+            }
         }
         debug_assert_eq!(history.last(), Some(&anchor));
         let room = self.model.max_seq.saturating_sub(p + 1);
@@ -525,11 +527,17 @@ impl<'a> SpecGen<'a> {
         }
 
         let Some(draft_tokens) = draft_tokens else {
-            // Plain fallback: one-row verify keeps model/draft positions in
-            // sync (and captures taps when a drafter exists for later use).
+            self.rounds += 1;
+            if self.draft.is_none() || self.dspark_off {
+                // No drafter will be consulted again (none present, or
+                // early-disabled): plain decode without tap capture/inject.
+                let logits = self.model.decode_one(anchor);
+                return Ok(vec![brr::sampler::argmax(&logits)]);
+            }
+            // DSpark still active: one-row verify keeps model/draft
+            // positions in sync (captures taps for injection).
             let vo = self.model.forward_verify(&[anchor], &self.tap_layers);
             let ids = vec![vo.argmax_all[0]];
-            self.rounds += 1;
             let snap = vo.conv_snap.as_ref().expect("verify captures conv snapshot");
             self.model.rollback_to(p + 1, snap, 1);
             if let Some(d) = self.draft.as_deref_mut() {
@@ -551,7 +559,9 @@ impl<'a> SpecGen<'a> {
         }
         let mut verify_in = vec![anchor];
         verify_in.extend_from_slice(&draft_tokens);
-        let vo = self.model.forward_verify(&verify_in, &self.tap_layers);
+        let want_taps = self.draft.is_some() && !self.dspark_off;
+        let tap_arg: &[usize] = if want_taps { &self.tap_layers } else { &[] };
+        let vo = self.model.forward_verify(&verify_in, tap_arg);
         let (accepted, ids) = greedy_verify(&draft_tokens, &vo.argmax_all);
         self.accepted += accepted as u64;
         if from_lookup {
@@ -561,16 +571,19 @@ impl<'a> SpecGen<'a> {
         }
         let snap = vo.conv_snap.as_ref().expect("verify captures conv snapshot");
         self.model.rollback_to(p + ids.len(), snap, ids.len());
-        if let Some(d) = self.draft.as_deref_mut() {
-            let tw = d.tap_width();
-            d.inject(&vo.taps[..ids.len() * tw], p, ids.len())?;
+        if want_taps {
+            if let Some(d) = self.draft.as_deref_mut() {
+                let tw = d.tap_width();
+                d.inject(&vo.taps[..ids.len() * tw], p, ids.len())?;
+            }
         }
         // Early-disable failing sources so a bad prompt degrades to plain
         // decode speed instead of paying draft+verify overhead every round.
         if !from_lookup
-            && self.ds_rounds >= 3
-            && self.ds_drafted >= 12
-            && (self.ds_accepted as f64) < 0.35 * (self.ds_drafted as f64)
+            && ((self.ds_rounds >= 2 && self.ds_drafted >= 10 && self.ds_accepted == 0)
+                || (self.ds_rounds >= 2
+                    && self.ds_drafted >= 12
+                    && (self.ds_accepted as f64) < 0.35 * (self.ds_drafted as f64)))
         {
             self.dspark_off = true;
         }
