@@ -221,8 +221,19 @@ struct W8 {
     nwt: usize,  // 8-row tiles
     a: Vec<u8>,          // nwt*nb*8 groups*256 B
     scale_i16: Vec<i16>, // nwt*nb*8*2 halves*16
-    wmin_dup: Vec<f32>,
-    wd_dup: Vec<f32>,    // nwt*nb*2*8: per-row superblock d, duplicated per lane pair
+    wmin: Vec<f32>,      // nwt*nb*8 groups*8 rows (dmin*min, lane-packed)
+    wd: Vec<f32>,        // nwt*nb*8 rows (superblock d, lane-packed)
+}
+
+/// Map an internal half/row (`h` in 0..2, `w` in 0..4) to the tile row
+/// (0..8) whose final dot product lands in that lane after the
+/// `maddubs`/`hadd`/`blend` epilogue. This keeps the 8 output rows of a
+/// tile contiguous in `y` while letting the epilogue pack both 4-row
+/// halves into one full 8-lane accumulator.
+#[inline]
+fn w8_row_map(h: usize, wi: usize) -> usize {
+    const MAP: [[usize; 4]; 2] = [[0, 1, 4, 5], [2, 3, 6, 7]];
+    MAP[h][wi]
 }
 
 #[inline]
@@ -243,13 +254,6 @@ fn scale_min_ints(block: &[u8]) -> ([i32; 8], [i32; 8]) {
     (sc, mn)
 }
 
-#[inline]
-fn nibble(block: &[u8], g: usize, k: usize) -> u8 {
-    // brr packed layout: group g, 16 bytes at 16+g*16; low nibble = k<16 part.
-    let b = block[16 + g * 16 + (k & 15)];
-    if k < 16 { b & 0x0f } else { b >> 4 }
-}
-
 fn build_w8(packed: &[u8], rows: usize, cols: usize, nthreads: usize) -> W8 {
     let nb = cols / 256;
     let nwt = rows / 8;
@@ -261,13 +265,13 @@ fn build_w8(packed: &[u8], rows: usize, cols: usize, nthreads: usize) -> W8 {
         nwt,
         a: vec![0u8; nwt * nb * 8 * 256],
         scale_i16: vec![0i16; nwt * nb * 8 * 2 * 16],
-        wmin_dup: vec![0f32; nwt * nb * 8 * 2 * 8],
-        wd_dup: vec![0f32; nwt * nb * 2 * 8],
+        wmin: vec![0f32; nwt * nb * 8 * 8],
+        wd: vec![0f32; nwt * nb * 8],
     };
     let ap = w.a.as_mut_ptr() as usize;
     let sp = w.scale_i16.as_mut_ptr() as usize;
-    let wmp = w.wmin_dup.as_mut_ptr() as usize;
-    let wdp = w.wd_dup.as_mut_ptr() as usize;
+    let wmp = w.wmin.as_mut_ptr() as usize;
+    let wdp = w.wd.as_mut_ptr() as usize;
     let pp = packed.as_ptr() as usize;
     let nt = nthreads.min(nwt.max(1));
     std::thread::scope(|scope| {
@@ -281,35 +285,42 @@ fn build_w8(packed: &[u8], rows: usize, cols: usize, nthreads: usize) -> W8 {
                 let pk = pp as *const u8;
                 for wt in w0..w1 {
                     for b in 0..nb {
-                        for g in 0..8 {
-                            let abase = ((wt * nb + b) * 8 + g) * 256;
-                            for h in 0..2 {
-                                let sbase = (((wt * nb + b) * 8 + g) * 2 + h) * 16;
-                                for wi in 0..4 {
-                                    let r = wt * 8 + h * 4 + wi;
-                                    let block = std::slice::from_raw_parts(
-                                        pk.add(r * stride + b * 144),
-                                        144,
-                                    );
-                                    let (sci, _mni) = scale_min_ints(block);
-                                    let mnf = crate::quant::q4k_scale_min(block).1;
-                                    if g == 0 {
-                                        let dv = crate::quant::read_f16(&block[0..2]);
-                                        let dbase = ((wt * nb + b) * 2 + h) * 8 + wi * 2;
-                                        *wd.add(dbase) = dv;
-                                        *wd.add(dbase + 1) = dv;
-                                    }
+                        let block_idx = (wt * nb + b) * 8;
+                        for h in 0..2 {
+                            for wi in 0..4 {
+                                let out_row = w8_row_map(h, wi);
+                                let r = wt * 8 + out_row;
+                                let block = std::slice::from_raw_parts(
+                                    pk.add(r * stride + b * 144),
+                                    144,
+                                );
+                                let (sci, _mni) = scale_min_ints(block);
+                                let mnf = crate::quant::q4k_scale_min(block).1;
+                                let dv = crate::quant::read_f16(&block[0..2]);
+                                wd.add((wt * nb + b) * 8 + out_row).write(dv);
+                                for g in 0..8 {
+                                    let abase = (block_idx + g) * 256;
+                                    let sbase = ((block_idx + g) * 2 + h) * 16;
                                     for kp in 0..4 {
-                                        *si.add(sbase + wi * 4 + kp) = sci[g] as i16;
+                                        si.add(sbase + wi * 4 + kp).write(sci[g] as i16);
                                     }
-                                    *wm.add(sbase / 2 + wi * 2) = mnf[g];
-                                    *wm.add(sbase / 2 + wi * 2 + 1) = mnf[g];
-                                    for c in 0..4 {
-                                        for kk in 0..8 {
-                                            *a.add(abase + c * 64 + h * 32 + wi * 8 + kk) =
-                                                nibble(block, g, c * 8 + kk);
-                                        }
-                                    }
+                                    wm.add(((wt * nb + b) * 8 + g) * 8 + out_row).write(mnf[g]);
+                                    // Unpack the 16-byte Q4 group (low nibbles =
+                                    // values 0..15, high nibbles = 16..31) into
+                                    // four 8-byte chunks with 64-bit stores.
+                                    let qp = block.as_ptr().add(16 + g * 16);
+                                    let r0 = u64::from_le(std::ptr::read_unaligned(qp as *const u64));
+                                    let r1 = u64::from_le(std::ptr::read_unaligned(qp.add(8) as *const u64));
+                                    const M: u64 = 0x0f0f0f0f0f0f0f0f;
+                                    let lo0 = r0 & M;
+                                    let lo1 = r1 & M;
+                                    let hi0 = (r0 >> 4) & M;
+                                    let hi1 = (r1 >> 4) & M;
+                                    let dst = a.add(abase + h * 32 + wi * 8);
+                                    std::ptr::write_unaligned(dst as *mut u64, lo0.to_le());
+                                    std::ptr::write_unaligned(dst.add(64) as *mut u64, lo1.to_le());
+                                    std::ptr::write_unaligned(dst.add(128) as *mut u64, hi0.to_le());
+                                    std::ptr::write_unaligned(dst.add(192) as *mut u64, hi1.to_le());
                                 }
                             }
                         }
@@ -429,7 +440,7 @@ fn quantize_groups_par(x: &[f32], t: usize, tpad: usize, cols: usize, group: usi
 
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn tile_8x4<const NT: usize, const SEQ: bool>(
+unsafe fn tile_8x4(
     w: &W8,
     act: &ActB,
     xq: &XQuant,
@@ -437,116 +448,71 @@ unsafe fn tile_8x4<const NT: usize, const SEQ: bool>(
     wt: usize,
     token0: usize,
 ) {
-    // token0 must be 4-aligned w.r.t. ActB tile when NT==4; for NT==2 it may
-    // be ttile*4 or ttile*4+2.
+    // token0 is 4-aligned w.r.t. the ActB token tile.
     let rows = w.rows;
     let nb = w.nb;
     let ng = act.ng;
     let tt = token0 / 4;
-    let tok_off = token0 % 4;
-    let mut acc = [_mm256_setzero_ps(); 16];
+    // One 8-lane accumulator per token: lanes are tile rows 0..8 in order,
+    // packed from both 4-row halves by the hadd/blend epilogue below.
+    let mut acc = [_mm256_setzero_ps(); 4];
     let a_wt = w.a.as_ptr().add(wt * nb * 8 * 256);
     let si_wt = w.scale_i16.as_ptr().add(wt * nb * 8 * 2 * 16);
-    let wm_wt = w.wmin_dup.as_ptr().add(wt * nb * 8 * 2 * 8);
-    let wd_wt = w.wd_dup.as_ptr().add(wt * nb * 2 * 8);
+    let wm_wt = w.wmin.as_ptr().add(wt * nb * 8 * 8);
+    let wd_wt = w.wd.as_ptr().add(wt * nb * 8);
     let b_base_all = act.b.as_ptr();
 
     for b in 0..nb {
-        let dvd = [
-            _mm256_loadu_ps(wd_wt.add(b * 16)),
-            _mm256_loadu_ps(wd_wt.add(b * 16 + 8)),
-        ];
+        // Per-row block scale d for all 8 tile rows in output order.
+        let wsv = _mm256_loadu_ps(wd_wt.add(b * 8));
         for g in 0..8 {
             let grp = b * 8 + g; // 32-group index
-            let a_grp = a_wt.add((b * 8 + g) * 256);
-                    if SEQ {
-                // One weight half at a time (fewer live epi16 accumulators).
-                for h in 0..2 {
-                    let mut e = [_mm256_setzero_si256(); 16];
-                    for c in 0..4 {
-                        let av = _mm256_loadu_si256(a_grp.add(c * 64 + h * 32) as *const __m256i);
-                        for i in 0..NT {
-                            let bv = _mm256_loadu_si256(
-                                b_base_all.add((((tt + (tok_off + i) / 4) * ng + grp) * 512 + ((tok_off + i) % 4) * 32 + c * 128)) as *const __m256i
-                            );
-                            let p = _mm256_maddubs_epi16(av, bv);
-                            if c == 0 {
-                                e[i] = p;
-                            } else {
-                                e[i] = _mm256_add_epi16(e[i], p);
-                            }
-                        }
-                    }
-                    let si = _mm256_loadu_si256(
-                        si_wt.add(((b * 8 + g) * 2 + h) * 16) as *const __m256i
+            let a_grp = a_wt.add(grp * 256);
+            let mut e = [_mm256_setzero_si256(); 8];
+            for c in 0..4 {
+                let alo = _mm256_loadu_si256(a_grp.add(c * 64) as *const __m256i);
+                let ahi = _mm256_loadu_si256(a_grp.add(c * 64 + 32) as *const __m256i);
+                for i in 0..4 {
+                    let bv = _mm256_loadu_si256(
+                        b_base_all.add(((tt * ng + grp) * 512) + i * 32 + c * 128) as *const __m256i
                     );
-                    let wsv = _mm256_loadu_ps(wd_wt.add(b * 16 + h * 8));
-                    let wmv = _mm256_loadu_ps(wm_wt.add(((b * 8 + g) * 2 + h) * 8));
-                    for i in 0..NT {
-                        let m = _mm256_madd_epi16(e[i], si);
-                        let s = _mm256_add_epi32(m, _mm256_shuffle_epi32::<0xB1>(m));
-                        let xs = *xq.s32.get_unchecked((token0 + i) * ng + grp);
-                        let xsum = *xq.sum32.get_unchecked((token0 + i) * ng + grp);
-                        let a = acc.get_unchecked_mut(i * 2 + h);
-                        *a = _mm256_fmadd_ps(
-                            _mm256_cvtepi32_ps(s),
-                            _mm256_mul_ps(wsv, _mm256_set1_ps(xs)),
-                            *a,
-                        );
-                        *a = _mm256_fnmadd_ps(wmv, _mm256_set1_ps(xsum), *a);
+                    let p0 = _mm256_maddubs_epi16(alo, bv);
+                    let p1 = _mm256_maddubs_epi16(ahi, bv);
+                    if c == 0 {
+                        e[i * 2] = p0;
+                        e[i * 2 + 1] = p1;
+                    } else {
+                        e[i * 2] = _mm256_add_epi16(e[i * 2], p0);
+                        e[i * 2 + 1] = _mm256_add_epi16(e[i * 2 + 1], p1);
                     }
                 }
-            } else {
-                let mut e = [_mm256_setzero_si256(); 16];
-                for c in 0..4 {
-                    let alo = _mm256_loadu_si256(a_grp.add(c * 64) as *const __m256i);
-                    let ahi = _mm256_loadu_si256(a_grp.add(c * 64 + 32) as *const __m256i);
-                    for i in 0..NT {
-                        let bv = _mm256_loadu_si256(b_base_all.add((((tt + (tok_off + i) / 4) * ng + grp) * 512 + ((tok_off + i) % 4) * 32 + c * 128)) as *const __m256i);
-                        let p0 = _mm256_maddubs_epi16(alo, bv);
-                        let p1 = _mm256_maddubs_epi16(ahi, bv);
-                        if c == 0 {
-                            e[i * 2] = p0;
-                            e[i * 2 + 1] = p1;
-                        } else {
-                            e[i * 2] = _mm256_add_epi16(e[i * 2], p0);
-                            e[i * 2 + 1] = _mm256_add_epi16(e[i * 2 + 1], p1);
-                        }
-                    }
-                }
-                for h in 0..2 {
-                    let si = _mm256_loadu_si256(
-                        si_wt.add(((b * 8 + g) * 2 + h) * 16) as *const __m256i
-                    );
-                    let wsv = dvd[h];
-                    let wmv = _mm256_loadu_ps(wm_wt.add(((b * 8 + g) * 2 + h) * 8));
-                    for i in 0..NT {
-                        let m = _mm256_madd_epi16(e[i * 2 + h], si);
-                        let s = _mm256_add_epi32(m, _mm256_shuffle_epi32::<0xB1>(m));
-                        let xs = *xq.s32.get_unchecked((token0 + i) * ng + grp);
-                        let xsum = *xq.sum32.get_unchecked((token0 + i) * ng + grp);
-                        let a = acc.get_unchecked_mut(i * 2 + h);
-                        *a = _mm256_fmadd_ps(
-                            _mm256_cvtepi32_ps(s),
-                            _mm256_mul_ps(wsv, _mm256_set1_ps(xs)),
-                            *a,
-                        );
-                        *a = _mm256_fnmadd_ps(wmv, _mm256_set1_ps(xsum), *a);
-                    }
-                }
+            }
+            let si0 = _mm256_loadu_si256(si_wt.add((grp * 2) * 16) as *const __m256i);
+            let si1 = _mm256_loadu_si256(si_wt.add((grp * 2 + 1) * 16) as *const __m256i);
+            let wmv = _mm256_loadu_ps(wm_wt.add(grp * 8));
+            for i in 0..4 {
+                let m0 = _mm256_madd_epi16(e[i * 2], si0);
+                let m1 = _mm256_madd_epi16(e[i * 2 + 1], si1);
+                // hadd reduces each row's two i32 partials:
+                // h0 = [r0,r1,r0,r1,r2,r3,r2,r3],
+                // h1 = [r4,r5,r4,r5,r6,r7,r6,r7].
+                let h0 = _mm256_hadd_epi32(m0, m0);
+                let h1 = _mm256_hadd_epi32(m1, m1);
+                // Take lanes 2,3,6,7 from h1 -> [r0..r7] in tile order.
+                let s = _mm256_blend_epi32::<0xCC>(h0, h1);
+                let xs = *xq.s32.get_unchecked((token0 + i) * ng + grp);
+                let xsum = *xq.sum32.get_unchecked((token0 + i) * ng + grp);
+                acc[i] = _mm256_fmadd_ps(
+                    _mm256_cvtepi32_ps(s),
+                    _mm256_mul_ps(wsv, _mm256_set1_ps(xs)),
+                    acc[i],
+                );
+                acc[i] = _mm256_fnmadd_ps(wmv, _mm256_set1_ps(xsum), acc[i]);
             }
         }
     }
-    // acc lanes are duplicated per weight: [w,w,w,w] pairs -> take even lanes.
-    let mut tmp = [0f32; 8];
-    for i in 0..NT {
-        let tok = token0 + i;
-        for h in 0..2 {
-            _mm256_storeu_ps(tmp.as_mut_ptr(), acc[i * 2 + h]);
-            for wi in 0..4 {
-                *y.add(tok * rows + wt * 8 + h * 4 + wi) = tmp[wi * 2];
-            }
-        }
+    for i in 0..4 {
+        _mm256_storeu_ps(y.add((token0 + i) * rows + wt * 8), acc[i]);
     }
 }
 
@@ -573,7 +539,7 @@ pub unsafe fn matmul_q4k_gemm8x8(pool: &Pool, w: &W8, act: &ActB, xq: &XQuant, t
             let pend = (pstart + 8).min(w1);
             for tt in 0..act.ntt {
                 for wt in pstart..pend {
-                    tile_8x4::<4, false>(w, act, xq, yp, wt, tt * 4);
+                    tile_8x4(w, act, xq, yp, wt, tt * 4);
                 }
             }
             pstart = pend;
@@ -619,7 +585,7 @@ pub unsafe fn matmul_q4k_gemm8x8_multi(pool: &Pool, ws: &[&W8], yaddrs: &[usize]
             let y = *yp.add(mi) as *mut f32;
             for tt in 0..act.ntt {
                 for wt in ps..pe {
-                    tile_8x4::<4, false>(w, act, xq, y, wt, tt * 4);
+                    tile_8x4(w, act, xq, y, wt, tt * 4);
                 }
             }
         }
@@ -887,6 +853,16 @@ pub struct Mat {
 }
 
 
+/// Minimum batch size for the 8x8 Q4_K GEMM path. Can be tuned with
+/// `BRR_GEMM8X8_MIN_T` (default 256); the W8 repack is built lazily and
+/// amortizes over t tokens.
+fn gemm8x8_min_t() -> usize {
+    std::env::var("BRR_GEMM8X8_MIN_T")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256)
+}
+
 /// Large-t fp32-panel GEMM gate: enabled for t >= BRR_F32GEMM_MIN_T
 /// (default 256) on Q4/Q6 mats with AVX2, unless BRR_NO_F32GEMM is set.
 fn f32_gemm_enabled(t: usize, quantized: bool) -> bool {
@@ -1130,7 +1106,15 @@ impl Mat {
         let rows = self.rows;
         let cols = self.cols;
         let rb = 96usize;
-        let nc = 32usize;
+        // Wide column tiles: one task reuses each x k-chunk across 16 output
+        // panels (256 cols) instead of reloading x once per 16-col panel, while
+        // the 6x16 kernel keeps its exact per-output FMA order.
+        let nc: usize = std::env::var("BRR_F32_NC")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(256)
+            .max(16);
+        const KC: usize = 256;
         let row_tiles = t.div_ceil(rb).max(1);
         let col_tiles = rows.div_ceil(nc).max(1);
         let total = row_tiles * col_tiles;
@@ -1151,28 +1135,58 @@ impl Mat {
                 let rm = rb.min(t - r0);
                 let c0 = cp * nc;
                 let cn = nc.min(rows - c0);
-                for pp in 0..2 {
-                    let pc = c0 + pp * 16;
-                    if pc >= c0 + cn {
-                        break;
-                    }
-                    let pcn = 16usize.min(c0 + cn - pc);
-                    let wp = unsafe { (paddr as *const f32).add((pc / 16) * cols * 16) };
-                    if pcn == 16 {
-                        unsafe {
-                            avx2::gemm_tile_f32_panel(xaddr as *const f32, cols, wp, rows, yaddr as *mut f32, r0, rm, pc);
+                let nfull = cn / 16;
+                let pcn = cn % 16;
+                unsafe {
+                    let xp = xaddr as *const f32;
+                    let yp = yaddr as *mut f32;
+                    let mut kb = 0usize;
+                    while kb < cols {
+                        let kc = KC.min(cols - kb);
+                        let add = kb > 0;
+                        for pp in 0..nfull {
+                            let pc = c0 + pp * 16;
+                            let wp = (paddr as *const f32)
+                                .add((pc / 16) * cols * 16 + kb * 16);
+                            let mut rr = 0usize;
+                            while rr + 6 <= rm {
+                                avx2::f32_kernel_6x16(
+                                    xp.add((r0 + rr) * cols + kb),
+                                    cols,
+                                    wp,
+                                    kc,
+                                    yp.add((r0 + rr) * rows + pc),
+                                    rows,
+                                    add,
+                                );
+                                rr += 6;
+                            }
+                            while rr < rm {
+                                avx2::f32_kernel_1x16(
+                                    xp.add((r0 + rr) * cols + kb),
+                                    wp,
+                                    kc,
+                                    yp.add((r0 + rr) * rows + pc),
+                                    add,
+                                );
+                                rr += 1;
+                            }
                         }
-                    } else {
-                        // Partial last panel: scalar dots over panel columns.
+                        kb += KC;
+                    }
+                    if pcn > 0 {
+                        // Partial last 16-col panel: scalar dots over panel columns.
+                        let pc = c0 + nfull * 16;
+                        let wp = (paddr as *const f32).add((pc / 16) * cols * 16);
                         for tt in r0..r0 + rm {
                             for j in 0..pcn {
                                 let mut acc = 0f32;
                                 for kk in 0..cols {
-                                    let xv = unsafe { *((xaddr as *const f32).add(tt * cols + kk)) };
-                                    let wv = unsafe { *wp.add(kk * 16 + j) };
+                                    let xv = *xp.add(tt * cols + kk);
+                                    let wv = *wp.add(kk * 16 + j);
                                     acc += xv * wv;
                                 }
-                                unsafe { *((yaddr as *mut f32).add(tt * rows + pc + j)) = acc; }
+                                *yp.add(tt * rows + pc + j) = acc;
                             }
                         }
                     }
@@ -1313,9 +1327,9 @@ impl Mat {
             self.matvec(x, y, pool);
             return;
         }
-        // 8x8-repacked int8 GEMM (Q4_K, t>=16): epi16 accumulation across
+        // 8x8-repacked int8 GEMM (Q4_K): epi16 accumulation across
         // sub-blocks, activation vectors reused across 8 weight rows.
-        if t >= 256
+        if t >= gemm8x8_min_t()
             && t % 4 == 0
             && self.rows % 8 == 0
             && self.cols % 256 == 0
@@ -1382,7 +1396,7 @@ impl Mat {
         // Fused multi-matrix 8x8 Q4_K GEMM: share one XQuant + ActB build and
         // one pool region across all eligible matrices (e.g. FFN gate+up,
         // QKV+attention gate). Outputs identical to per-matrix matmul.
-        if t >= 256
+        if t >= gemm8x8_min_t()
             && t % 4 == 0
             && has_avx2()
             && std::env::var_os("BRR_NO_GEMM8X8").is_none()
@@ -3416,6 +3430,44 @@ mod tests {
             }
         }
         let _ = packed;
+    }
+
+    #[test]
+    fn f32_prebuilt_panel_matches_dequant_dot() {
+        if !has_avx2() {
+            return;
+        }
+        let mut st = 0xbeefcafeu64;
+        let mut rnd = move || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((st >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        };
+        // rows=40 exercises both full 16-col panels and the partial tail;
+        // t=300 exercises both 96-token row tiles and their 12-row tail.
+        let (rows, cols, t) = (40usize, 512usize, 300usize);
+        let mut data = Vec::new();
+        for _ in 0..rows {
+            let fr: Vec<f32> = (0..cols).map(|_| rnd() * 0.1).collect();
+            data.extend_from_slice(&crate::quant::quantize_q4k_row(&fr));
+        }
+        let mat = Mat::from_q4k_quantized(rows, cols, data);
+        let x: Vec<f32> = (0..t * cols).map(|_| rnd()).collect();
+        let pool = Pool::new(4);
+        let mut y = vec![0f32; t * rows];
+        assert!(mat.panel().is_some());
+        mat.matmul_f32_prebuilt(&x, t, &mut y, &pool);
+        let mut wr = vec![0f32; cols];
+        for r in 0..rows {
+            mat.dequant_row(r, &mut wr);
+            for tt in 0..t {
+                let want = dot_f32(&wr, &x[tt * cols..(tt + 1) * cols]);
+                let got = y[tt * rows + r];
+                assert!(
+                    (got - want).abs() <= 1e-3 + 1e-4 * want.abs(),
+                    "prebuilt panel r={r} tt={tt} got {got} want {want}"
+                );
+            }
+        }
     }
 
     #[test]
