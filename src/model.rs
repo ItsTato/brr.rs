@@ -191,6 +191,42 @@ pub struct ForwardExOut {
     pub conv_snap: Option<ConvSnap>,
 }
 
+/// Reusable forward-pass scratch buffers (taken out of `Model` for the
+/// duration of a forward and put back afterwards). Avoids ~20 large
+/// zero-initialized allocations (plus mmap/munmap churn and page faults)
+/// per layer per forward; every buffer is fully overwritten by its kernel
+/// before it is read.
+#[derive(Default)]
+struct ForwardWs {
+    cur: Vec<f32>,
+    h: Vec<f32>,
+    op_out: Vec<f32>,
+    bcx: Vec<f32>,
+    y: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    gate: Vec<f32>,
+    attn_out: Vec<f32>,
+    tmp: Vec<f32>,
+    h2: Vec<f32>,
+    gate_f: Vec<f32>,
+    up_f: Vec<f32>,
+    down: Vec<f32>,
+    tmp2: Vec<f32>,
+    taps: Vec<f32>,
+    hall: Vec<f32>,
+    logits_all: Vec<f32>,
+    gated: Vec<f32>,
+    conv_out: Vec<f32>,
+}
+
+fn ensure_len(v: &mut Vec<f32>, n: usize) {
+    if v.len() < n {
+        v.resize(n, 0.0);
+    }
+}
+
 pub struct Model {
     pub config: Config,
     token_embd: Mat, // [vocab, D] (tied LM head)
@@ -201,6 +237,7 @@ pub struct Model {
     pub pos: usize,
     pub max_seq: usize,
     pub pool: Pool,
+    ws: ForwardWs,
     /// inv_freq tables: [full 64][sliding 64]
     inv_freq_full: [f32; 64],
     inv_freq_swa: [f32; 64],
@@ -458,6 +495,7 @@ impl Model {
             pos: 0,
             max_seq: 0,
             pool,
+            ws: ForwardWs::default(),
             inv_freq_full,
             inv_freq_swa,
         })
@@ -631,7 +669,35 @@ impl Model {
         if start + t > self.max_seq {
             panic!("context overflow: {} + {} > {}", start, t, self.max_seq);
         }
-        let mut cur = input.to_vec(); // [t, D]
+        // Take scratch buffers out of self so they can be borrowed freely
+        // alongside &self.layers / &mut self.kv during the forward.
+        let ws = std::mem::take(&mut self.ws);
+        let ForwardWs {
+            cur: mut cur_v,
+            h: mut h_v,
+            op_out: mut op_out_v,
+            bcx: mut bcx_v,
+            y: mut y_v,
+            q: mut q_v,
+            k: mut k_v,
+            v: mut v_v,
+            gate: mut gate_v,
+            attn_out: mut attn_out_v,
+            tmp: mut tmp_v,
+            h2: mut h2_v,
+            gate_f: mut gate_f_v,
+            up_f: mut up_f_v,
+            down: mut down_v,
+            tmp2: mut tmp2_v,
+            taps: mut taps_v,
+            hall: mut hall_v,
+            logits_all: mut logits_all_v,
+            gated: mut gated_v,
+            conv_out: mut conv_out_v,
+        } = ws;
+        ensure_len(&mut cur_v, t * d);
+        cur_v[..t * d].copy_from_slice(input);
+        let cur: &mut [f32] = &mut cur_v[..t * d];
         // Tap capture setup: tap_map[li] = slot k in tap_layers, if any.
         let n_tap = tap_layers.len();
         let mut tap_map: Vec<Option<usize>> = vec![None; self.config.n_layer];
@@ -639,7 +705,8 @@ impl Model {
             assert!(tl < self.config.n_layer, "tap layer {tl} out of range");
             tap_map[tl] = Some(k);
         }
-        let mut taps: Vec<f32> = if n_tap > 0 { vec![0f32; t * n_tap * d] } else { Vec::new() };
+        ensure_len(&mut taps_v, t * n_tap * d);
+        let taps: &mut [f32] = &mut taps_v[..t * n_tap * d];
         // Conv snapshot setup (speculative verify rollback).
         let n_conv = self.config.layer_kinds.iter().filter(|&&k| k == LayerKind::Conv).count();
         let conv_snap = if capture_conv {
@@ -664,24 +731,30 @@ impl Model {
                 }
             }
             // ---- operator pre-norm ----
-            let mut h = vec![0f32; t * d];
-            rmsnorm_rows_par(&cur, t, d, &self.layers[li].attn_norm, self.config.eps, &mut h, &self.pool);
+            ensure_len(&mut h_v, t * d);
+            let h: &mut [f32] = &mut h_v[..t * d];
+            rmsnorm_rows_par(&cur, t, d, &self.layers[li].attn_norm, self.config.eps, &mut *h, &self.pool);
 
-            let mut op_out = vec![0f32; t * d];
+            ensure_len(&mut op_out_v, t * d);
+            let op_out: &mut [f32] = &mut op_out_v[..t * d];
             // Destructure to satisfy the borrow checker: we mutate caches while reading weights.
             let layer = &self.layers[li];
             match &layer.op {
                 OpWeights::Conv(cw) => {
-                    let mut bcx = vec![0f32; t * 3 * d];
+                    ensure_len(&mut bcx_v, t * 3 * d);
+                    let bcx: &mut [f32] = &mut bcx_v[..t * 3 * d];
                     let tp = std::time::Instant::now();
-                    cw.in_proj.matmul(&h, t, &mut bcx, &self.pool);
+                    cw.in_proj.matmul(&h, t, &mut *bcx, &self.pool);
                     prof_add(0, tp);
-                    let mut y = vec![0f32; t * d];
+                    ensure_len(&mut y_v, t * d);
+                    let y: &mut [f32] = &mut y_v[..t * d];
                     let state = self.conv_states[li].as_mut().unwrap();
                     let ksize = self.config.l_cache;
                     let km1 = ksize - 1;
-                    let mut gated = vec![0f32; d];
-                    let mut conv_out = vec![0f32; d];
+                    ensure_len(&mut gated_v, d);
+                    let gated: &mut [f32] = &mut gated_v[..d];
+                    ensure_len(&mut conv_out_v, d);
+                    let conv_out: &mut [f32] = &mut conv_out_v[..d];
                     for ti in 0..t {
                         let row = &bcx[ti * 3 * d..(ti + 1) * 3 * d];
                         let b = &row[0..d];
@@ -702,7 +775,7 @@ impl Model {
                             &cw.conv_w,
                             d,
                             ksize,
-                            &mut conv_out,
+                            &mut *conv_out,
                         );
                         let ydst = &mut y[ti * d..(ti + 1) * d];
                         for j in 0..d {
@@ -713,7 +786,7 @@ impl Model {
                         state.hist[(km1 - 1) * d..].copy_from_slice(&gated);
                     }
                     let tp = std::time::Instant::now();
-                    cw.out_proj.matmul(&y, t, &mut op_out, &self.pool);
+                    cw.out_proj.matmul(&y, t, &mut *op_out, &self.pool);
                     prof_add(1, tp);
                     conv_idx += 1;
                 }
@@ -722,10 +795,14 @@ impl Model {
                     let nkv = self.config.n_head_kv * self.config.head_dim;
                     let hd = self.config.head_dim;
                     assert_eq!(nq, d);
-                    let mut q = vec![0f32; t * nq];
-                    let mut k = vec![0f32; t * nkv];
-                    let mut v = vec![0f32; t * nkv];
-                    let mut gate = vec![0f32; t * self.config.n_head];
+                    ensure_len(&mut q_v, t * nq);
+                    let q: &mut [f32] = &mut q_v[..t * nq];
+                    ensure_len(&mut k_v, t * nkv);
+                    let k: &mut [f32] = &mut k_v[..t * nkv];
+                    ensure_len(&mut v_v, t * nkv);
+                    let v: &mut [f32] = &mut v_v[..t * nkv];
+                    ensure_len(&mut gate_v, t * self.config.n_head);
+                    let gate: &mut [f32] = &mut gate_v[..t * self.config.n_head];
                     let tp = std::time::Instant::now();
                     Mat::matmul_many(
                         &[&aw.q_proj, &aw.k_proj, &aw.v_proj, &aw.gate_proj],
@@ -741,7 +818,8 @@ impl Model {
                     let inv = if sliding { &self.inv_freq_swa } else { &self.inv_freq_full };
                     let nrot = if sliding { 64 } else { 32 };
                     let win = self.config.sliding_window;
-                    let mut attn_out = vec![0f32; t * d];
+                    ensure_len(&mut attn_out_v, t * d);
+                    let attn_out: &mut [f32] = &mut attn_out_v[..t * d];
                     let mut cos = [0f32; 64];
                     let mut sin = [0f32; 64];
                     // Pass 1: Q/K RMSNorm + RoPE, append K/V to the cache.
@@ -914,22 +992,26 @@ impl Model {
                     }
                     prof_add(3, tp_attn);
                     let tp = std::time::Instant::now();
-                    aw.o_proj.matmul(&attn_out, t, &mut op_out, &self.pool);
+                    aw.o_proj.matmul(&attn_out, t, &mut *op_out, &self.pool);
                     prof_add(4, tp);
                 }
             }
 
             // sandwich post-attention norm + residual
-            let mut tmp = vec![0f32; t * d];
-            rmsnorm_rows_par(&op_out, t, d, &layer.post_attn_norm, self.config.eps, &mut tmp, &self.pool);
-            add_inplace(&mut cur, &tmp);
+            ensure_len(&mut tmp_v, t * d);
+            let tmp: &mut [f32] = &mut tmp_v[..t * d];
+            rmsnorm_rows_par(&op_out, t, d, &layer.post_attn_norm, self.config.eps, &mut *tmp, &self.pool);
+            add_inplace(&mut *cur, &tmp);
 
             // ---- FFN ----
-            let mut h2 = vec![0f32; t * d];
-            rmsnorm_rows_par(&cur, t, d, &layer.ffn_norm, self.config.eps, &mut h2, &self.pool);
+            ensure_len(&mut h2_v, t * d);
+            let h2: &mut [f32] = &mut h2_v[..t * d];
+            rmsnorm_rows_par(&cur, t, d, &layer.ffn_norm, self.config.eps, &mut *h2, &self.pool);
             let nf = self.config.n_ff;
-            let mut gate_f = vec![0f32; t * nf];
-            let mut up_f = vec![0f32; t * nf];
+            ensure_len(&mut gate_f_v, t * nf);
+            let gate_f: &mut [f32] = &mut gate_f_v[..t * nf];
+            ensure_len(&mut up_f_v, t * nf);
+            let up_f: &mut [f32] = &mut up_f_v[..t * nf];
             let tp = std::time::Instant::now();
             Mat::matmul_many(
                 &[&layer.ffn_gate, &layer.ffn_up],
@@ -939,25 +1021,29 @@ impl Model {
                 &self.pool,
             );
             prof_add(5, tp);
-            crate::kernels::silu_mul_par(&mut gate_f, &up_f, &self.pool);
-            let mut down = vec![0f32; t * d];
+            crate::kernels::silu_mul_par(&mut *gate_f, &up_f, &self.pool);
+            ensure_len(&mut down_v, t * d);
+            let down: &mut [f32] = &mut down_v[..t * d];
             let tp = std::time::Instant::now();
-            layer.ffn_down.matmul(&gate_f, t, &mut down, &self.pool);
+            layer.ffn_down.matmul(&gate_f, t, &mut *down, &self.pool);
             prof_add(6, tp);
-            let mut tmp2 = vec![0f32; t * d];
-            rmsnorm_rows_par(&down, t, d, &layer.post_ffn_norm, self.config.eps, &mut tmp2, &self.pool);
-            add_inplace(&mut cur, &tmp2);
+            ensure_len(&mut tmp2_v, t * d);
+            let tmp2: &mut [f32] = &mut tmp2_v[..t * d];
+            rmsnorm_rows_par(&down, t, d, &layer.post_ffn_norm, self.config.eps, &mut *tmp2, &self.pool);
+            add_inplace(&mut *cur, &tmp2);
         }
         self.pos += t;
 
         // final norm + LM head (last position, or all rows for verify)
         let tp = std::time::Instant::now();
         let (logits, argmax_all) = if all_logits {
-            let mut hall = vec![0f32; t * d];
-            rmsnorm_rows_par(&cur, t, d, &self.output_norm, self.config.eps, &mut hall, &self.pool);
+            ensure_len(&mut hall_v, t * d);
+            let hall: &mut [f32] = &mut hall_v[..t * d];
+            rmsnorm_rows_par(&cur, t, d, &self.output_norm, self.config.eps, &mut *hall, &self.pool);
             let vocab = self.config.vocab;
-            let mut logits_all = vec![0f32; t * vocab];
-            self.token_embd.matmul(&hall, t, &mut logits_all, &self.pool);
+            ensure_len(&mut logits_all_v, t * vocab);
+            let logits_all: &mut [f32] = &mut logits_all_v[..t * vocab];
+            self.token_embd.matmul(&hall, t, &mut *logits_all, &self.pool);
             prof_add(7, tp);
             let argmax_all: Vec<u32> = {
                 let nt = self.pool.threads().min(vocab.max(1));
@@ -1017,7 +1103,32 @@ impl Model {
             prof_add(7, tp);
             (logits, Vec::new())
         };
-        ForwardExOut { logits, argmax_all, taps, conv_snap }
+        let mut taps_out = std::mem::take(&mut taps_v);
+        taps_out.truncate(t * n_tap * d);
+        self.ws = ForwardWs {
+            cur: cur_v,
+            h: h_v,
+            op_out: op_out_v,
+            bcx: bcx_v,
+            y: y_v,
+            q: q_v,
+            k: k_v,
+            v: v_v,
+            gate: gate_v,
+            attn_out: attn_out_v,
+            tmp: tmp_v,
+            h2: h2_v,
+            gate_f: gate_f_v,
+            up_f: up_f_v,
+            down: down_v,
+            tmp2: tmp2_v,
+            taps: Vec::new(),
+            hall: hall_v,
+            logits_all: logits_all_v,
+            gated: gated_v,
+            conv_out: conv_out_v,
+        };
+        ForwardExOut { logits, argmax_all, taps: taps_out, conv_snap }
     }
 
     /// Token-id prefill; returns logits of the final prompt token.
