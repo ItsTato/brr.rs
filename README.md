@@ -69,10 +69,12 @@ Machine: Intel i5-10310U (4 cores / 8 threads, Comet Lake, AVX2/FMA/F16C, no AVX
 
 | Workload | Ollama (2 rounds) | brr (2 rounds) |
 |---|---|---|
-| Short prompt (~27 tok) prefill | 82.6 / 64.9 tok/s | **69.6 / 67.0 tok/s** |
-| Short prompt decode | 16.28 / 16.09 tok/s | **16.79 / 16.14 tok/s** |
-| Long prompt (719 vs 512 tok) prefill | **79.4 / 70.9 tok/s** | 48.4 / 48.6 tok/s |
-| Long prompt decode | n/a (1 token measured) | 14.99 / 15.04 tok/s |
+| Short prompt (~27 tok) prefill | 81.2 / 63.1 tok/s | 52.7 / 51.1 tok/s |
+| Short prompt decode | 16.39 / 15.95 tok/s | **16.79 / 16.68 tok/s** |
+| Long prompt (718 vs 512 tok) prefill | **70.2 / 70.2 tok/s** | 49.7 / 49.3 tok/s |
+| Long prompt decode | n/a (1 token measured) | **16.24 / 16.27 tok/s** |
+
+Re-measured 2026-12-30 (same `fair_bench.py`, governor `performance`): brr still trails Ollama on prefill (~30% at long prompt: effective ~172 vs ~244 GFLOP/s — llama.cpp's repacked Q4 GEMM path is ahead of our Q4/Q6 int8 kernels there), while matching/slightly beating it on decode.
 
 Our standalone best-case runs (higher CPU clock) reached **~63 tok/s prefill on 512 tokens** and **~15–16.5 tok/s decode**; the 300-image-token cat image ran at **~67 tok/s** LLM prefill (vision encode + load + prefill + answer ≈ 8.0 s total with cold caches, answer correct: two tabby cats sleeping on a pink blanket plus two remote controls).
 
@@ -81,7 +83,7 @@ Our standalone best-case runs (higher CPU clock) reached **~63 tok/s prefill on 
 - **Threads**: 4 physical cores is optimal for LM and vision compute; 8 logical threads is +2-12% slower prefill, +9-18% slower decode, and ~8% slower vision encode, while selective SMT (5/6) and pinning are neutral/slower. All 8 logical threads are now used for the one-time head requantization (~20% faster phase) and parallel vision tensor loading; GGUF read/Q4_K repack are capped at physical cores. Vision encoder defaults to physical threads. Image runs overlap model loading with vision encoding (~0.2 s wall saved on the 30x40 cat image).
 - **Vision load**: parallel per-layer tensor reads/conversion/packing (379 MB -> packed panels) cut load **1.18 s -> ~0.52 s** with identical outputs.
 - **Q6_K tails**: Q6_K matmul tails `<8` tokens now use exact per-token dots instead of padded 8-token tiles (t=10 Q6_K 2048x7680 ~2.14 ms vs 2.72 ms before; ~20% less spec-verify tail work).
-- **iGPU**: runtime OpenCL/Vulkan investigation found the Intel UHD GT2 usable (OpenCL f32 GEMM ~55-79 GFLOP/s; Vulkan f16 ~107 GFLOP/s) but it shares DRAM bandwidth/TDP with the CPU: under GPU stress CPU clocks drop 3.2 -> 1.7 GHz and a 1.62 s CPU vision encode becomes 2.5-4.8 s. Mixed CPU+GPU vision GEMM therefore does **not** improve default 4-thread latency; an optional runtime-loaded OpenCL offload is present (`BRR_GPU=1`, auto-enabled only for <=2 CPU threads where GPU share is useful; falls back silently without OpenCL).
+- **iGPU**: runtime OpenCL/Vulkan investigation found the Intel UHD GT2 usable (OpenCL f32 GEMM ~55-79 GFLOP/s; Vulkan f16 ~107 GFLOP/s) but it shares DRAM bandwidth/TDP with the CPU: under GPU stress CPU clocks drop 3.2 -> 1.7 GHz and a 1.62 s CPU vision encode becomes 2.5-4.8 s. Mixed CPU+GPU vision GEMM therefore does **not** improve default 4-thread latency; an optional runtime-loaded OpenCL offload is present (`BRR_GPU=1`, auto-enabled only for <=2 CPU threads where GPU share is useful; falls back silently without OpenCL). Definitive check with production kernels (Ollama's bundled `llama-server` + `libggml-vulkan.so`, `-dev Vulkan0`, same GGUF, interleaved vs its CPU backend): Vulkan prefill 31-32 tok/s and decode 8.5 tok/s vs CPU 70.5 tok/s and 15.2 tok/s — the iGPU as main inference force is ~2x **slower** in both regimes (f16 ALU ceiling ~121 GFLOP/s and ~11 GB/s read bandwidth vs CPU int8 ~250-280 GFLOP/s and 17-19 GB/s).
 
 - **Exact-size GEMM tails**: Q4_K/Q6_K kernels for every tail width 2-7 (one unpack pass instead of 4+2+1 re-unpacks); BIG Q4_K t=6 ~168 -> ~263 GFLOP/s.
 - **Fused epilogues**: shared-XQuant multi-matmul for QKV+gate and FFN gate+up (one barrier set), parallel RMSNorm/SwiGLU/argmax, head-parallel attention for decode/verify small t (ctx512 decode 15.5 -> 16.3 tok/s interleaved), forward/draft workspace reuse (mmap/munmap syscalls 1476 -> 624 on a 128-token bench).
