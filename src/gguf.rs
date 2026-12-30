@@ -77,11 +77,52 @@ pub struct TensorInfo {
     pub nbytes: usize,
 }
 
+enum Storage {
+    Vec_(Vec<u8>),
+    #[cfg(unix)]
+    Mmap { ptr: *mut u8, len: usize },
+}
+
+impl Storage {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Storage::Vec_(v) => v,
+            #[cfg(unix)]
+            Storage::Mmap { ptr, len } => unsafe { std::slice::from_raw_parts(*ptr, *len) },
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Storage {
+    fn drop(&mut self) {
+        if let Storage::Mmap { ptr, len } = self {
+            extern "C" {
+                fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
+            }
+            unsafe {
+                munmap(*ptr as *mut std::ffi::c_void, *len);
+            }
+        }
+    }
+}
+
 pub struct Gguf {
-    pub data: Vec<u8>,
+    storage: Storage,
     pub metadata: HashMap<String, MetaValue>,
     pub tensors: HashMap<String, TensorInfo>,
     pub data_start: usize,
+}
+
+// The mapping (when present) is read-only and all accessors take `&self`,
+// so sharing a Gguf across scoped loader threads is sound.
+unsafe impl Send for Gguf {}
+unsafe impl Sync for Gguf {}
+
+impl Gguf {
+    pub fn data(&self) -> &[u8] {
+        self.storage.bytes()
+    }
 }
 
 struct Cursor<'a> {
@@ -227,123 +268,114 @@ impl Gguf {
     pub fn load(path: &Path) -> Result<Self, String> {
         let f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         let file_len = f.metadata().map_err(|e| e.to_string())?.len() as usize;
-        let mut head: Vec<u8> = Vec::new();
-        // Large files (the 1.1 GB model) are read in parallel segments with
-        // pread; the single-threaded read_to_end is ~2.5 GB/s from page
-        // cache, parallel segments saturate memory bandwidth.
-        #[cfg(unix)]
-        let parallel_read_ok = file_len >= (32 << 20);
-        #[cfg(not(unix))]
-        let parallel_read_ok = false;
-        if parallel_read_ok {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::FileExt;
-                // SAFETY: the buffer is fully overwritten by the parallel
-                // readers below before any byte is read; on the error path
-                // it is dropped unread (u8 has no drop glue).
-                head.reserve_exact(file_len);
-                unsafe {
-                    head.set_len(file_len);
-                }
-                let nth = crate::pool::physical_cores().min(8).max(1);
-                let chunk = file_len.div_ceil(nth.max(1));
-                let read_res: Result<(), String> = std::thread::scope(|scope| {
-                    let fr = &f;
-                    let mut handles = Vec::new();
-                    for (i, seg) in head.chunks_mut(chunk).enumerate() {
-                        let base = (i * chunk) as u64;
-                        handles.push(scope.spawn(move || -> Result<(), String> {
-                            let mut filled = 0usize;
-                            let mut off = base;
-                            while filled < seg.len() {
-                                match fr.read_at(&mut seg[filled..], off) {
-                                    Ok(0) => return Err(format!("short read on {}", path.display())),
-                                    Ok(n) => {
-                                        filled += n;
-                                        off += n as u64;
-                                    }
-                                    Err(e) => return Err(format!("read {}: {e}", path.display())),
-                                }
-                            }
-                            Ok(())
-                        }));
-                    }
-                    for h in handles {
-                        h.join().map_err(|_| "read thread panicked".to_string())??;
-                    }
-                    Ok(())
-                });
-                read_res?;
-            }
-            #[cfg(not(unix))]
-            {
-                unreachable!()
-            }
-        } else {
-            let mut f = &f;
-            f.read_to_end(&mut head).map_err(|e| format!("read {}: {e}", path.display()))?;
-        }
-        if head.len() < 24 || &head[0..4] != b"GGUF" {
+        if file_len < 24 {
             return Err("not a GGUF file".into());
         }
-        let mut cur = Cursor::new(&head);
-        cur.take(4)?;
-        let version = cur.u32()?;
-        if version != 3 {
-            return Err(format!("unsupported GGUF version {version}"));
+        // Storage: mmap on Unix (zero-copy; pages fault in on demand during
+        // the parallel repack/copy passes, overlapped with compute), falling
+        // back to a full read into a Vec when mmap is unavailable/fails.
+        #[allow(unused_mut)]
+        let mut storage: Option<Storage> = None;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn mmap(
+                    addr: *mut std::ffi::c_void,
+                    length: usize,
+                    prot: i32,
+                    flags: i32,
+                    fd: i32,
+                    offset: i64,
+                ) -> *mut std::ffi::c_void;
+                fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
+            }
+            const PROT_READ: i32 = 1;
+            const MAP_PRIVATE: i32 = 2;
+            let ptr = unsafe { mmap(std::ptr::null_mut(), file_len, PROT_READ, MAP_PRIVATE, f.as_raw_fd(), 0) };
+            if ptr != (-1isize) as *mut std::ffi::c_void && !ptr.is_null() {
+                let _ = munmap; // (used in Drop for Storage)
+                storage = Some(Storage::Mmap { ptr: ptr as *mut u8, len: file_len });
+            }
         }
-        let n_tensors = cur.u64()? as usize;
-        let n_kv = cur.u64()? as usize;
-        let skip_large = |key: &str| -> bool {
-            key == "tokenizer.ggml.tokens"
-                || key == "tokenizer.ggml.merges"
-                || key == "tokenizer.ggml.token_type"
-                || key == "tokenizer.ggml.scores"
-                || key == "tokenizer.chat_template"
-                || key == "tokenizer.ggml.added_tokens"
+        let storage = match storage {
+            Some(st) => st,
+            None => {
+                let mut v = Vec::with_capacity(file_len);
+                {
+                    let mut fr = &f;
+                    fr.read_to_end(&mut v).map_err(|e| format!("read {}: {e}", path.display()))?;
+                }
+                if v.len() != file_len {
+                    return Err("file size changed while reading".into());
+                }
+                Storage::Vec_(v)
+            }
         };
-        let mut metadata: HashMap<String, MetaValue> = HashMap::new();
-        for _ in 0..n_kv {
-            let key = cur.string()?;
-            let vt = cur.u32()?;
-            if skip_large(&key) {
-                skip_value(&mut cur, vt)?;
-            } else {
-                let val = read_value(&mut cur, vt)?;
-                metadata.insert(key, val);
+        let parsed = (|| -> Result<(HashMap<String, MetaValue>, HashMap<String, TensorInfo>, usize), String> {
+            let head = storage.bytes();
+            if head.len() < 24 || &head[0..4] != b"GGUF" {
+                return Err("not a GGUF file".into());
             }
-        }
-        let mut raw_infos = Vec::with_capacity(n_tensors);
-        for _ in 0..n_tensors {
-            let name = cur.string()?;
-            let nd = cur.u32()? as usize;
-            let mut dims = Vec::with_capacity(nd);
-            for _ in 0..nd {
-                dims.push(cur.u64()?);
+            let mut cur = Cursor::new(head);
+            cur.take(4)?;
+            let version = cur.u32()?;
+            if version != 3 {
+                return Err(format!("unsupported GGUF version {version}"));
             }
-            let ggml_type = cur.u32()?;
-            let rel_off = cur.u64()? as usize;
-            let nbytes = type_nbytes(ggml_type, &dims)?;
-            raw_infos.push((name, dims, ggml_type, rel_off, nbytes));
-        }
-        let alignment = metadata
-            .get("general.alignment")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(32) as usize;
-        let data_start = align_up(cur.pos, alignment);
-        if head.len() != file_len {
-            return Err("file size changed while reading".into());
-        }
-        let mut tensors = HashMap::with_capacity(n_tensors);
-        for (name, dims, ggml_type, rel_off, nbytes) in raw_infos {
-            let offset = data_start.checked_add(rel_off).ok_or("offset overflow")?;
-            if offset.checked_add(nbytes).map_or(true, |e| e > head.len()) {
-                return Err(format!("tensor {name} out of bounds ({offset}+{nbytes} > {})", head.len()));
+            let n_tensors = cur.u64()? as usize;
+            let n_kv = cur.u64()? as usize;
+            let skip_large = |key: &str| -> bool {
+                key == "tokenizer.ggml.tokens"
+                    || key == "tokenizer.ggml.merges"
+                    || key == "tokenizer.ggml.token_type"
+                    || key == "tokenizer.ggml.scores"
+                    || key == "tokenizer.chat_template"
+                    || key == "tokenizer.ggml.added_tokens"
+            };
+            let mut metadata: HashMap<String, MetaValue> = HashMap::new();
+            for _ in 0..n_kv {
+                let key = cur.string()?;
+                let vt = cur.u32()?;
+                if skip_large(&key) {
+                    skip_value(&mut cur, vt)?;
+                } else {
+                    let val = read_value(&mut cur, vt)?;
+                    metadata.insert(key, val);
+                }
             }
-            tensors.insert(name, TensorInfo { dims, ggml_type, offset, nbytes });
+            let mut raw_infos = Vec::with_capacity(n_tensors);
+            for _ in 0..n_tensors {
+                let name = cur.string()?;
+                let nd = cur.u32()? as usize;
+                let mut dims = Vec::with_capacity(nd);
+                for _ in 0..nd {
+                    dims.push(cur.u64()?);
+                }
+                let ggml_type = cur.u32()?;
+                let rel_off = cur.u64()? as usize;
+                let nbytes = type_nbytes(ggml_type, &dims)?;
+                raw_infos.push((name, dims, ggml_type, rel_off, nbytes));
+            }
+            let alignment = metadata
+                .get("general.alignment")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(32) as usize;
+            let data_start = align_up(cur.pos, alignment);
+            let mut tensors = HashMap::with_capacity(n_tensors);
+            for (name, dims, ggml_type, rel_off, nbytes) in raw_infos {
+                let offset = data_start.checked_add(rel_off).ok_or("offset overflow")?;
+                if offset.checked_add(nbytes).map_or(true, |e| e > head.len()) {
+                    return Err(format!("tensor {name} out of bounds ({offset}+{nbytes} > {})", head.len()));
+                }
+                tensors.insert(name, TensorInfo { dims, ggml_type, offset, nbytes });
+            }
+            Ok((metadata, tensors, data_start))
+        })();
+        match parsed {
+            Ok((metadata, tensors, data_start)) => Ok(Self { storage, metadata, tensors, data_start }),
+            Err(e) => Err(e),
         }
-        Ok(Self { data: head, metadata, tensors, data_start })
     }
 
     pub fn tensor_info(&self, name: &str) -> Result<&TensorInfo, String> {
@@ -352,7 +384,7 @@ impl Gguf {
 
     pub fn tensor_bytes(&self, name: &str) -> Result<&[u8], String> {
         let t = self.tensor_info(name)?;
-        Ok(&self.data[t.offset..t.offset + t.nbytes])
+        Ok(&self.data()[t.offset..t.offset + t.nbytes])
     }
 
     pub fn meta(&self, key: &str) -> Option<&MetaValue> {
