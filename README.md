@@ -59,9 +59,9 @@ brr info --model model.gguf --mmproj mmproj.gguf [--json]
 ```
 
 Useful flags: `--system`, `--default-system`, `--think/--no-think` (default `--no-think`), `--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`, `--seed`, `--ctx`, `--stop-ids`, `--stats`, `--json`, `--quiet`, `--dump-tokens`.
-Environment: `BRR_HEAD_FP=1` keeps the tied LM head in Q6_K instead of requantizing it to Q4_K; `BRR_PROFILE=1` prints per-op timings for `bench`; `BRR_VISION_SCALAR=1` forces the scalar vision path.
+Environment: `BRR_HEAD_FP=1` keeps the tied LM head in Q6_K instead of requantizing it to Q4_K; `BRR_PROFILE=1` prints per-op timings for `bench`; `BRR_VISION_SCALAR=1` forces the scalar vision path; `BRR_DRAFT_N`/`BRR_DRAFT_PMIN` tune speculative rounds (defaults 5/0); `BRR_NO_BLOCKED_ATTN=1` forces the scalar attention loop.
 
-Recommended defaults: `--threads 4` (one per physical core; SMT hurts both decode and prefill here), greedy or the model-card sampler (`temp 0.1, top-k 50, top-p 1.0, min-p 0, repeat-penalty 1.1`).
+Recommended defaults: threads default to the physical core count (SMT hurts LM decode/prefill here; the vision encoder still uses all logical threads, whose f32 GEMMs do benefit from SMT); greedy or the model-card sampler (`temp 0.1, top-k 50, top-p 1.0, min-p 0, repeat-penalty 1.1`).
 
 ## Performance on Laptop Che (measured)
 
@@ -76,9 +76,13 @@ Machine: Intel i5-10310U (4 cores / 8 threads, Comet Lake, AVX2/FMA/F16C, no AVX
 
 Our standalone best-case runs (higher CPU clock) reached **~63 tok/s prefill on 512 tokens** and **~15–16.5 tok/s decode**; the 300-image-token cat image ran at **~67 tok/s** LLM prefill (vision encode + load + prefill + answer ≈ 8.0 s total with cold caches, answer correct: two tabby cats sleeping on a pink blanket plus two remote controls).
 
+### Optimization pass (2026-12-30)
+
+A series of measured, committed optimizations (see `git log` on `edge`): fused 8-token Q6_K kernel (Q6_K GEMM 140→178 GFLOP/s at t=64 in `kbench`); vectorized polynomial-exp softmax in LM attention; 8-query blocked attention sharing K/V row loads (attn profile 5.64s→2.68s at 2048-token prefill, prefill 43.5→46.1 tok/s in the same thermal window); spin-then-sleep thread pool (empty fork-join 8.8µs→0.85µs at 4 threads, decode +~2%); default threads = physical cores (256-token prefill 49→61–70 tok/s vs 8 logical threads); heap+linked-list BPE with identical output (pathological single-word prompts 1.8s→~1ms); parallel GGUF read/repack/head-requantize (model load 1.65s→0.78s, short-run wall clock ~3.2s→1.75s); DSpark speculative decoding behind `--draft` (greedy-only, exact vs the batched target forward; acceptance is prompt-dependent: chat counting accepted 55/55 drafts at 6.0 tok/round, ~1.4× decode, while the synthetic filler bench accepted 33/155 at 2.1 tok/round, ~0.5× decode — tune with `BRR_DRAFT_N`/`BRR_DRAFT_PMIN`, a `[brr] spec:` stats line is printed per run); exact-size 4t/2t Q4_K tail kernels (spec decode +8% interleaved A/B). Decode remains DRAM-bandwidth-bound (the 1.091 GB checkpoint at 5.05 bits/weight against a measured 17–19 GB/s streaming ceiling caps it at ~15.6–17.4 tok/s), so these are the real, smaller wins: faster long-context prefill, faster startup, and removal of pathological cases. Note the sustained-load thermal state of this laptop moves absolute tok/s by ±30% between cold and heat-soaked runs; deltas above are interleaved same-window A/B measurements.
+
 ## Validation
 
-- `cargo test --release --lib` on Laptop Che: **109 passed, 0 failed, 2 ignored** (the two `vision::bench_*` benches). Includes tokenizer reference vectors, chat-template byte parity, sampler parity tests, image codec/resize tests, vision golden activations, quant/kernel checks.
+- `cargo test --release --lib` on Laptop Che: **119 passed, 0 failed, 2 ignored** (the two `vision::bench_*` benches). Includes tokenizer reference vectors, chat-template byte parity, sampler parity tests, image codec/resize tests, vision golden activations, quant/kernel checks, blocked-attention and fused-kernel differential tests, and DSpark unit tests.
 - Greedy text outputs match the Ollama oracle exactly on the tested prompts (e.g. `What is the capital of France?` → `The capital of France is Paris.` with the same token ids), and with `--think` the model produces a reasoning trace and a parsed answer.
 - Vision: `validation/images/shapes.png` → `4`; `chart_sales.png` and `validation/images/cat_couch.png` (PNG copy of the COCO cats JPEG) produce correct descriptions. See `validation/README.md` and `notes/vision_notes.md`.
 - Developer checks: `src/bin/selftest.rs` (K4 header vector decode vs scalar, Q4/Q6 dot vs exact f32), `src/bin/kbench.rs` (kernel throughput), `src/bin/probe.rs` (token-id prompts + profile breakdown).
@@ -89,7 +93,8 @@ Our standalone best-case runs (higher CPU clock) reached **~63 tok/s prefill on 
 src/gguf.rs      GGUF v3 parser
 src/quant.rs     f16/f32, Q4_K repack + f32→Q4_K quantizer, Q6_K dequant
 src/kernels.rs   Mat storage, int8 activation quantization, AVX2 kernels, cache-blocked GEMM, fast SiLU, THP hints
-src/pool.rs      persistent fork-join thread pool
+src/pool.rs      persistent fork-join thread pool (spin-then-sleep)
+src/draft.rs     DSpark drafter for speculative decoding (--draft)
 src/model.rs     LFM3 backbone, KV/SWA cache, short-conv state, forward pass, profiling hooks
 src/vision.rs    vision encoder + projector (self-contained mmproj loader)
 src/image.rs     PNG/PPM/BMP decoders, smart resize, bicubic resize, patchify, positions
