@@ -399,10 +399,14 @@ fn lookup_requested(c: &Common) -> bool {
 }
 
 fn lookup_max_n() -> usize {
+    // Default 5 (was 9): measured +15-20% decode tok/s on repetitive
+    // prompts (verify-batch rows grow with draft length while
+    // acceptance is front-loaded), identical greedy ids on the
+    // repeat-sentence validation prompt at N=3/4/5/9. Env overrides.
     std::env::var("BRR_LOOKUP_N")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(9)
+        .unwrap_or(5)
         .clamp(1, 16)
 }
 
@@ -453,6 +457,13 @@ struct SpecGen<'a> {
     ds_accepted: u64,
     dspark_off: bool,
     lookup_off: bool,
+    /// Adaptive DSpark draft length: starts at `draft_n()`, shrinks to
+    /// `accepted+1` after a partial rejection, regrows by 1 on full
+    /// acceptance (capped at `draft_n()`). Acceptance is bimodal in
+    /// practice (~100% on counting/copy vs first-token-only on prose);
+    /// a fixed n=5 wastes a t=6 verify + t=5 draft pass to yield ~2
+    /// tokens on prose, where n=2 yields the same 2 tokens cheaper.
+    ds_n: usize,
 }
 
 impl<'a> SpecGen<'a> {
@@ -477,6 +488,7 @@ impl<'a> SpecGen<'a> {
             ds_accepted: 0,
             dspark_off: false,
             lookup_off: false,
+            ds_n: draft_n(),
         }
     }
 
@@ -497,7 +509,7 @@ impl<'a> SpecGen<'a> {
             return Ok(Vec::new());
         }
         let want = match &self.draft {
-            Some(d) => draft_n().min(d.config.block_size),
+            Some(d) => self.ds_n.min(d.config.block_size),
             None => lookup_max_n(),
         }
         .min(room);
@@ -586,13 +598,26 @@ impl<'a> SpecGen<'a> {
                 d.inject(&vo.taps[..ids.len() * tw], p, ids.len())?;
             }
         }
+        // Adapt DSpark draft length to the last round (lookup rounds
+        // do not drive it): full acceptance regrows toward the cap,
+        // partial acceptance sets n = accepted+1 (the first rejected
+        // position), zero acceptance collapses to n=1.
+        if !from_lookup {
+            let cap = draft_n();
+            if accepted >= dlen {
+                self.ds_n = (self.ds_n + 1).min(cap);
+            } else {
+                self.ds_n = (accepted + 1).clamp(1, cap);
+            }
+        }
         // Early-disable failing sources so a bad prompt degrades to plain
         // decode speed instead of paying draft+verify overhead every round.
         if !from_lookup
             && ((self.ds_rounds >= 2 && self.ds_drafted >= 10 && self.ds_accepted == 0)
                 || (self.ds_rounds >= 2
                     && self.ds_drafted >= 12
-                    && (self.ds_accepted as f64) < 0.35 * (self.ds_drafted as f64)))
+                    && (self.ds_accepted as f64) < 0.35 * (self.ds_drafted as f64))
+                || (self.ds_rounds >= 8 && (self.ds_accepted as f64) < 0.5 * (self.ds_rounds as f64)))
         {
             self.dspark_off = true;
         }
@@ -1467,11 +1492,13 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
             None => Model::load_weights(&lm_path, c.threads)?,
         };
         model.init_cache(max_seq);
-        {
-            let tp = std::time::Instant::now();
-            model.build_all_panels();
-            eprintln!("[brr] serve: fp32 panels built in {:.2}s", tp.elapsed().as_secs_f64());
-        }
+        // No eager fp32-panel build: serve matmuls run at t=B<=seqs
+        // (decode) and t=prefill_chunk (default 128), far below the
+        // resident-panel thresholds (Q6 t>=512, Q4 t>=2048), so eager
+        // panels (~4 B/weight, measured 3.9 GB RSS, 0.6 s) were never
+        // read. Mat::matmul still builds a panel lazily (identical
+        // dequantized contents) on the first call at/above threshold,
+        // e.g. with a very large BRR_PREFILL_CHUNK. Numerics unchanged.
         let mut stops = vec![model.config.eos_id];
         for t in ["<|im_end|>", "<|endoftext|>"] {
             if let Some(id) = tok.token_to_id(t) {
