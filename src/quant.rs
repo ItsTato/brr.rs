@@ -283,13 +283,32 @@ pub fn verify_repack_block(native: &[u8]) -> bool {
     max_rel < 0.01
 }
 
+/// Quantize one 256-value block into a compact 144-byte Q4_K block.
+/// Dispatches to the AVX2 implementation when available (byte-identical
+/// to the scalar reference, including exact round-half-away semantics);
+/// falls back to [`quantize_q4k_block_scalar`] otherwise.
+pub fn quantize_q4k_block(src: &[f32], out: &mut [u8]) {
+    assert_eq!(src.len(), QK_K);
+    assert_eq!(out.len(), Q4_K_BLOCK_BYTES);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("sse4.1") {
+            let s256: &[f32; 256] = src.try_into().unwrap();
+            let o144: &mut [u8; 144] = out.try_into().unwrap();
+            unsafe { quant_avx2::quantize_q4k_block_avx2_inner(s256, o144) };
+            return;
+        }
+    }
+    quantize_q4k_block_scalar(src, out)
+}
+
 /// Quantize one f32 row (length divisible by 256) into compact Q4_K blocks
 /// (144 bytes each) with the interleaved nibble layout used by the kernels.
 /// Per-32-value groups get an affine 4-bit scale/offset; the 8 groups of a
 /// 256-value super-block are then compressed into the native Q4_K 6-bit header.
 /// Quantize one 256-value f32 block into a compact 144-byte Q4_K block
 /// (identical math to [`quantize_q4k_row`], without allocation).
-pub fn quantize_q4k_block(src: &[f32], out: &mut [u8]) {
+pub fn quantize_q4k_block_scalar(src: &[f32], out: &mut [u8]) {
     assert_eq!(src.len(), QK_K);
     assert_eq!(out.len(), Q4_K_BLOCK_BYTES);
     let x = src;
@@ -388,6 +407,205 @@ pub fn quantize_q4k_matrix(data: &[f32], rows: usize, cols: usize) -> Vec<u8> {
     out
 }
 
+#[cfg(target_arch = "x86_64")]
+mod quant_avx2 {
+    use super::*;
+    use std::arch::x86_64::*;
+
+    /// 8 f32 t-values -> 8 u8 quants packed in low 64 bits, exactly
+    /// matching `t.round().clamp(0,15) as u8` for every f32 t:
+    ///   c = min(max(t, 0), 15)        (MAXPS(t,0): NaN -> 0, 2nd operand;
+    ///                                  t<0 -> 0, t>15/inf -> 15: all final-
+    ///                                  clamp-equivalent, see below)
+    ///   y = c + 0.5f                  (f32!)
+    ///   q = trunc(y)                  (cvttps; y in [0,15.5], trunc=floor)
+    /// with ONE corrective blend: c == 0x3EFFFFFF (0.5-2^-25, the largest
+    /// f32 below 0.5) gives y rounded (nearest-even; spacing doubles
+    /// across 1.0) to 1.0 and trunc=1, but round(c)=0. Those lanes are
+    /// zeroed by an eq-compare/andnot before conversion.
+    ///
+    /// Why that is the ONLY wrong pattern in c in [0,15] (also proven
+    /// exhaustively over all 2^32 f32 bit patterns in
+    /// `run_exhaustive all` (clamped domain [0,15] is the subtle part)):
+    /// y=fl32(c+0.5) can cross an integer boundary
+    /// wrongly only if fl32 rounding moves y across integer k while the
+    /// exact sum c+0.5 is on the other side. Within one binade,
+    /// spacing(c) == spacing(y) and c+0.5 is representable, so no error.
+    /// Crossing a binade at y=2^m (m>=1: t just below/above m-0.5):
+    /// spacing below m-0.5 equals spacing of y below m (both the binade
+    /// below m), so sums below m are exact; sums just above m are
+    /// halfway cases that round-to-even DOWN to m, and trunc=m is the
+    /// correct round-up (c>m-0.5). The single mismatch is y=1.0: c in
+    /// [0.25,0.5) has spacing 2^-25 but y in [0.5,1) has spacing 2^-24;
+    /// c=0.5-2^-25 has exact sum 1-2^-25, the midpoint between
+    /// 1-2^-24 and 1.0, and nearest-even picks 1.0 (even mantissa).
+    /// (c values two+ ulp below 0.5 are <= midpoint to a sub-1.0 grid
+    /// point, trunc still 0.) Outside [0,15] the clamp makes the final
+    /// result identical: t<0 -> c=0 -> q=0 = clamp(round(t)); t>15 ->
+    /// c=15 -> q=15 = clamp(round(t)) (incl. t=15.5 -> round=16 -> 15);
+    /// NaN -> c=0 -> q=0 = (NaN.round().clamp(..) as u8).
+    #[inline]
+    #[target_feature(enable = "avx2,sse4.1")]
+    pub unsafe fn t8_to_q8(t: __m256) -> __m128i {
+        let c = _mm256_min_ps(_mm256_max_ps(t, _mm256_setzero_ps()), _mm256_set1_ps(15.0));
+        let y = _mm256_add_ps(c, _mm256_set1_ps(0.5));
+        let bad = _mm256_cmp_ps::<{_CMP_EQ_OQ}>(c, _mm256_set1_ps(f32::from_bits(0x3EFFFFFF)));
+        let y = _mm256_andnot_ps(bad, y);
+        let i = _mm256_cvttps_epi32(y);
+        let lo = _mm256_castsi256_si128(i);
+        let hi = _mm256_extractf128_si256::<1>(i);
+        let p16 = _mm_packus_epi32(lo, hi);
+        _mm_packus_epi16(p16, _mm_setzero_si128())
+    }
+
+    /// Horizontal max of 8 lanes. Precondition: no lane is NaN (the
+    /// lane-wise accumulation below guarantees this).
+    #[inline]
+    #[target_feature(enable = "avx2,sse4.1")]
+    pub unsafe fn hmax_ps(v: __m256) -> f32 {
+        let m = _mm_max_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+        let m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+        let m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 0x55));
+        _mm_cvtss_f32(m)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,sse4.1")]
+    pub unsafe fn hmin_ps(v: __m256) -> f32 {
+        let m = _mm_min_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+        let m = _mm_min_ps(m, _mm_movehl_ps(m, m));
+        let m = _mm_min_ss(m, _mm_shuffle_ps(m, m, 0x55));
+        _mm_cvtss_f32(m)
+    }
+
+    /// Pack 16 nibbles: out[i] = a[i] | (b[i] << 4), a[i],b[i] in [0,15].
+    #[inline]
+    #[target_feature(enable = "avx2,sse4.1")]
+    pub unsafe fn pack_nibbles16(a: *const u8, b: *const u8, out: *mut u8) {
+        let av = _mm_loadu_si128(a as *const __m128i);
+        let bv = _mm_loadu_si128(b as *const __m128i);
+        let zero = _mm_setzero_si128();
+        let alo = _mm_or_si128(_mm_unpacklo_epi8(av, zero), _mm_slli_epi16(_mm_unpacklo_epi8(bv, zero), 4));
+        let ahi = _mm_or_si128(_mm_unpackhi_epi8(av, zero), _mm_slli_epi16(_mm_unpackhi_epi8(bv, zero), 4));
+        _mm_storeu_si128(out as *mut __m128i, _mm_packus_epi16(alo, ahi));
+    }
+
+    #[target_feature(enable = "avx2,sse4.1")]
+    pub unsafe fn quantize_q4k_block_avx2_inner(src: &[f32; 256], out: &mut [u8; 144]) {
+        // --- header: scalar source identical to quantize_q4k_block except
+        //     min/max reduction, which is vectorized NaN-aware (below). ---
+        let x = src;
+        let mut sc_f = [0f32; 8];
+        let mut mn_f = [0f32; 8];
+        for g in 0..8 {
+            // Scalar: mx=-inf; for v { if v>mx {mx=v} } (and dually mi).
+            // That is max over non-NaN v, or -inf if there are none
+            // (comparisons with NaN are false, NaNs are ignored).
+            // Vector form: acc = max_ps(v, acc) -- MAXPS returns its second
+            // operand (acc) when v is NaN, so NaN lanes are ignored and acc
+            // lanes are never NaN; a lane all-NaN stays -inf. Horizontal
+            // max over lanes (none NaN) = scalar mx. Dually for mi.
+            // (-0/+0 lane winners can differ from scalar's first-wins, but
+            // mx/mn are only used in (mx+mn) where +-0 are indistinguishable
+            // after .max(0.0); all-zero groups are zeroed below anyway.)
+            let p = x.as_ptr().add(g * 32);
+            let v0 = _mm256_loadu_ps(p);
+            let v1 = _mm256_loadu_ps(p.add(8));
+            let v2 = _mm256_loadu_ps(p.add(16));
+            let v3 = _mm256_loadu_ps(p.add(24));
+            let mut mxv = _mm256_max_ps(v0, _mm256_set1_ps(f32::NEG_INFINITY));
+            let mut miv = _mm256_min_ps(v0, _mm256_set1_ps(f32::INFINITY));
+            mxv = _mm256_max_ps(v1, mxv);
+            miv = _mm256_min_ps(v1, miv);
+            mxv = _mm256_max_ps(v2, mxv);
+            miv = _mm256_min_ps(v2, miv);
+            mxv = _mm256_max_ps(v3, mxv);
+            miv = _mm256_min_ps(v3, miv);
+            let mx = hmax_ps(mxv);
+            let mi = hmin_ps(miv);
+            let mn = (-mi).max(0.0);
+            let sc = (mx + mn).max(0.0) / 15.0;
+            if sc <= 1e-12 || !sc.is_finite() {
+                sc_f[g] = 0.0;
+                mn_f[g] = 0.0;
+            } else {
+                sc_f[g] = sc;
+                mn_f[g] = mn;
+            }
+        }
+        let max_sc = sc_f.iter().cloned().fold(0f32, f32::max);
+        let d_h = if max_sc > 0.0 { f32_to_f16(max_sc / 63.0) } else { 0 };
+        let d_act = f16_to_f32(d_h);
+        let mut sc6 = [0u8; 8];
+        for g in 0..8 {
+            sc6[g] = if d_act > 0.0 { ((sc_f[g] / d_act).round() as i32).clamp(0, 63) as u8 } else { 0 };
+        }
+        let max_mn = mn_f.iter().cloned().fold(0f32, f32::max);
+        let dm_h = if max_mn > 0.0 { f32_to_f16(max_mn / 63.0) } else { 0 };
+        let dm_act = f16_to_f32(dm_h);
+        let mut m6 = [0u8; 8];
+        for g in 0..8 {
+            m6[g] = if dm_act > 0.0 { ((mn_f[g] / dm_act).round() as i32).clamp(0, 63) as u8 } else { 0 };
+        }
+        // --- quants: AVX2; t=(x+mn)*inv with plain add/mul (no FMA),
+        //     exactly the scalar f32 ops; rounding via t8_to_q8. ---
+        let mut qv = [0u8; QK_K];
+        for g in 0..8 {
+            let sc = d_act * sc6[g] as f32;
+            let mn = dm_act * m6[g] as f32;
+            if !(sc > 0.0) {
+                // sc<=0: scalar writes 0.
+                // sc=NaN (only via d_act=inf, sc6=0): scalar takes the else
+                // branch, inv=NaN, t=NaN for every x, round/clamp/as u8 = 0.
+                // So skipping (qv already 0) is byte-identical in both cases.
+                continue;
+            }
+            let inv = 1.0 / sc;
+            let mnv = _mm256_set1_ps(mn);
+            let invv = _mm256_set1_ps(inv);
+            let base = g * 32;
+            for c in 0..4 {
+                let v = _mm256_loadu_ps(x.as_ptr().add(base + c * 8));
+                let t = _mm256_mul_ps(_mm256_add_ps(v, mnv), invv);
+                let q = t8_to_q8(t);
+                _mm_storel_epi64(qv.as_mut_ptr().add(base + c * 8) as *mut __m128i, q);
+            }
+        }
+        // --- header pack: identical scalar source; nibble pack: AVX ---
+        let b = out;
+        b[0..2].copy_from_slice(&d_h.to_le_bytes());
+        b[2..4].copy_from_slice(&dm_h.to_le_bytes());
+        for j in 0..4 {
+            b[4 + j] = (sc6[j] & 0x3f) | ((sc6[j + 4] >> 4) << 6);
+            b[8 + j] = (m6[j] & 0x3f) | ((m6[j + 4] >> 4) << 6);
+            b[12 + j] = (sc6[j + 4] & 0x0f) | ((m6[j + 4] & 0x0f) << 4);
+        }
+        let qs = &mut b[16..144];
+        for p in 0..4 {
+            let g0 = 2 * p;
+            let g1 = 2 * p + 1;
+            // out[i] = qv[g0+i] | qv[g0+16+i]<<4 etc. qv values are <=15
+            // (packus-saturated from clamp), so unpacklo/hi zero-extend,
+            // <<4 in epi16, or, and packus_epi16 (values <=255) is exact.
+            pack_nibbles16(qv.as_ptr().add(g0 * 32), qv.as_ptr().add(g0 * 32 + 16), qs.as_mut_ptr().add(32 * p));
+            pack_nibbles16(qv.as_ptr().add(g1 * 32), qv.as_ptr().add(g1 * 32 + 16), qs.as_mut_ptr().add(32 * p + 16));
+        }
+    }
+}
+
+pub fn quantize_q4k_block_avx2(src: &[f32; 256], out: &mut [u8; 144]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("sse4.1") {
+            unsafe { quant_avx2::quantize_q4k_block_avx2_inner(src, out) };
+            return;
+        }
+    }
+    quantize_q4k_block_scalar(&src[..], &mut out[..])
+}
+
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,6 +622,9 @@ mod tests {
         for bi in 0..3 {
             let mut blk = [0u8; Q4_K_BLOCK_BYTES];
             quantize_q4k_block(&x[bi * QK_K..(bi + 1) * QK_K], &mut blk);
+            let mut blk_s = [0u8; Q4_K_BLOCK_BYTES];
+            quantize_q4k_block_scalar(&x[bi * QK_K..(bi + 1) * QK_K], &mut blk_s);
+            assert_eq!(blk, blk_s, "dispatch vs scalar block {bi}");
             assert_eq!(&row[bi * Q4_K_BLOCK_BYTES..(bi + 1) * Q4_K_BLOCK_BYTES], &blk[..]);
             // Round-trip error stays within the 4-bit affine bound.
             let mut dq = [0f32; QK_K];
