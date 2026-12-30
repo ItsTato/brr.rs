@@ -189,9 +189,15 @@ impl Mat {
     }
     /// `raw` is native GGUF Q4_K bytes; repacked to the interleaved layout.
     pub fn from_q4k_raw(rows: usize, cols: usize, raw: &[u8]) -> Self {
+        Self::from_q4k_raw_nt(rows, cols, raw, 0)
+    }
+    /// Like [`Mat::from_q4k_raw`] with an explicit repack thread count
+    /// (`0` = physical-core default, `1` = single-threaded; used when the
+    /// caller already parallelizes across tensors).
+    pub fn from_q4k_raw_nt(rows: usize, cols: usize, raw: &[u8], nthreads: usize) -> Self {
         assert_eq!(cols % QK_K, 0);
         assert_eq!(raw.len(), rows * cols / QK_K * Q4_K_BLOCK_BYTES);
-        let packed = repack_q4k(raw);
+        let packed = repack_q4k_nt(raw, nthreads);
         hugepage_hint(packed.as_ptr(), packed.len());
         Self { rows, cols, data: MatData::Q4K(packed) }
     }

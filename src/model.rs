@@ -220,6 +220,10 @@ fn load_f32_vec(g: &Gguf, name: &str) -> Result<Vec<f32>, String> {
 }
 
 fn load_mat_expect(g: &Gguf, name: &str, rows: usize, cols: usize) -> Result<Mat, String> {
+    load_mat_expect_nt(g, name, rows, cols, 0)
+}
+
+fn load_mat_expect_nt(g: &Gguf, name: &str, rows: usize, cols: usize, rep_nt: usize) -> Result<Mat, String> {
     let t = g.tensor_info(name)?;
     if t.dims.len() != 2 {
         return Err(format!("{name}: expected 2D tensor, got {:?}", t.dims));
@@ -237,7 +241,7 @@ fn load_mat_expect(g: &Gguf, name: &str, rows: usize, cols: usize) -> Result<Mat
             }
             Ok(Mat::from_f32(rows, cols, v))
         }
-        GGML_TYPE_Q4_K => Ok(Mat::from_q4k_raw(rows, cols, b)),
+        GGML_TYPE_Q4_K => Ok(Mat::from_q4k_raw_nt(rows, cols, b, rep_nt)),
         GGML_TYPE_Q6_K => Ok(Mat::from_q6k_raw(rows, cols, b)),
         ty => Err(format!("{name}: unsupported ggml type {ty}")),
     }
@@ -271,104 +275,162 @@ fn load_conv_kernel(g: &Gguf, name: &str, d: usize, k: usize) -> Result<Vec<f32>
 }
 
 impl Model {
-    pub fn load(path: &Path, max_seq: usize, threads: usize) -> Result<Self, String> {
+    /// Load all weights (GGUF read, repacking, head requantization) without
+    /// allocating KV/conv caches. Call [`Model::init_cache`] once the prompt
+    /// length (hence required capacity) is known; this split lets callers
+    /// overlap weight loading with tokenizer parsing / image preparation.
+    pub fn load_weights(path: &Path, threads: usize) -> Result<Self, String> {
         let t0 = std::time::Instant::now();
         let g = Gguf::load(path)?;
         let cfg = Config::from_gguf(&g)?;
         let d = cfg.n_embd;
         let hd = cfg.head_dim;
-        let kv_dim = cfg.n_head_kv * hd;
+        let _ = hd;
 
-        let mut token_embd = load_mat_expect(&g, "token_embd.weight", cfg.vocab, d)?;
-        // Optional: requantize the tied Q6_K embedding / LM head to 4-bit.
-        // Saves ~51 MB of memory traffic per decoded token (~5%).
+        // Tied embedding / LM head. When requantizing Q6_K -> Q4_K, work
+        // block-by-block directly on the raw tensor bytes (no 215 MB Q6_K
+        // Mat copy, no per-row Vec allocations): each 256-value block is
+        // dequantized, requantized into its output slice, and the block
+        // range is split across logical threads (this latency-bound scalar
+        // phase measured ~20% faster with 8 logical threads than 4).
         let head_q4 = std::env::var("BRR_HEAD_FP").is_err();
-        if head_q4 {
-            let t0h = std::time::Instant::now();
-            let row_bytes = d / 256 * crate::quant::Q4_K_BLOCK_BYTES;
-            // Scalar dequant+requant of 128k rows took ~0.6s; split rows
-            // across threads (each thread owns a contiguous row range and
-            // concatenates its packed output in row order).
-            let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(threads);
-            let nch = logical.min(8).max(1).min(cfg.vocab.max(1));
-            let chunk_rows = cfg.vocab.div_ceil(nch);
-            let parts: Vec<Vec<u8>> = std::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for ci in 0..nch {
-                    let r0 = ci * chunk_rows;
-                    let r1 = ((ci + 1) * chunk_rows).min(cfg.vocab);
-                    if r0 >= r1 {
-                        continue;
-                    }
-                    let emb = &token_embd;
-                    handles.push(scope.spawn(move || {
-                        let mut frow = vec![0f32; d];
-                        let mut out = Vec::with_capacity((r1 - r0) * row_bytes);
-                        for r in r0..r1 {
-                            emb.dequant_row(r, &mut frow);
-                            out.extend_from_slice(&crate::quant::quantize_q4k_row(&frow));
+        let token_embd = if head_q4 {
+            let info = g.tensor_info("token_embd.weight")?;
+            let direct = info.ggml_type == GGML_TYPE_Q6_K
+                && info.dims == vec![d as u64, cfg.vocab as u64];
+            if direct {
+                let t0h = std::time::Instant::now();
+                let raw = g.tensor_bytes("token_embd.weight")?;
+                let blocks_per_row = d / QK_K;
+                let total_blocks = cfg.vocab * blocks_per_row;
+                assert_eq!(raw.len(), total_blocks * crate::quant::Q6_K_BLOCK_BYTES);
+                let mut packed = vec![0u8; total_blocks * crate::quant::Q4_K_PACKED_BYTES];
+                let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(threads);
+                let nch = logical.min(8).max(1).min(total_blocks.max(1));
+                let paddr = packed.as_mut_ptr() as usize;
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for ci in 0..nch {
+                        let b0 = total_blocks * ci / nch;
+                        let b1 = total_blocks * (ci + 1) / nch;
+                        if b0 >= b1 {
+                            continue;
                         }
-                        out
-                    }));
+                        handles.push(scope.spawn(move || {
+                            let mut buf = [0f32; QK_K];
+                            for b in b0..b1 {
+                                crate::quant::dequant_q6k_block(
+                                    &raw[b * crate::quant::Q6_K_BLOCK_BYTES..(b + 1) * crate::quant::Q6_K_BLOCK_BYTES],
+                                    &mut buf,
+                                );
+                                let out = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        (paddr as *mut u8).add(b * crate::quant::Q4_K_PACKED_BYTES),
+                                        crate::quant::Q4_K_PACKED_BYTES,
+                                    )
+                                };
+                                crate::quant::quantize_q4k_block(&buf, out);
+                            }
+                        }));
+                    }
+                    for h in handles {
+                        h.join().unwrap();
+                    }
+                });
+                eprintln!("[brr] tied LM head requantized Q6_K -> Q4_K in {:.2}s", t0h.elapsed().as_secs_f32());
+                Mat::from_q4k_quantized(cfg.vocab, d, packed)
+            } else {
+                let emb = load_mat_expect(&g, "token_embd.weight", cfg.vocab, d)?;
+                let t0h = std::time::Instant::now();
+                let row_bytes = d / 256 * crate::quant::Q4_K_BLOCK_BYTES;
+                let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(threads);
+                let nch = logical.min(8).max(1).min(cfg.vocab.max(1));
+                let chunk_rows = cfg.vocab.div_ceil(nch);
+                let parts: Vec<Vec<u8>> = std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for ci in 0..nch {
+                        let r0 = ci * chunk_rows;
+                        let r1 = ((ci + 1) * chunk_rows).min(cfg.vocab);
+                        if r0 >= r1 {
+                            continue;
+                        }
+                        let emb = &emb;
+                        handles.push(scope.spawn(move || {
+                            let mut frow = vec![0f32; d];
+                            let mut out = Vec::with_capacity((r1 - r0) * row_bytes);
+                            for r in r0..r1 {
+                                emb.dequant_row(r, &mut frow);
+                                out.extend_from_slice(&crate::quant::quantize_q4k_row(&frow));
+                            }
+                            out
+                        }));
+                    }
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+                let mut packed = Vec::with_capacity(cfg.vocab * row_bytes);
+                for part in &parts {
+                    packed.extend_from_slice(part);
                 }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            let mut packed = Vec::with_capacity(cfg.vocab * row_bytes);
-            for p in &parts {
-                packed.extend_from_slice(p);
+                eprintln!("[brr] tied LM head requantized Q6_K -> Q4_K in {:.2}s", t0h.elapsed().as_secs_f32());
+                Mat::from_q4k_quantized(cfg.vocab, d, packed)
             }
-            token_embd = Mat::from_q4k_quantized(cfg.vocab, d, packed);
-            eprintln!("[brr] tied LM head requantized Q6_K -> Q4_K in {:.2}s", t0h.elapsed().as_secs_f32());
-        }
+        } else {
+            load_mat_expect(&g, "token_embd.weight", cfg.vocab, d)?
+        };
         let output_norm = load_f32_vec(&g, "output_norm.weight")?;
 
+        // Layers are independent tensors in the already-read GGUF buffer:
+        // load them concurrently (single-threaded repack per tensor, since
+        // layer-level parallelism already provides the concurrency).
+        let nworkers = crate::pool::physical_cores().min(8).max(1).min(cfg.n_layer.max(1));
+        let slots: Vec<std::sync::Mutex<Option<Result<Layer, String>>>> =
+            (0..cfg.n_layer).map(|_| std::sync::Mutex::new(None)).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..nworkers {
+                let slots = &slots;
+                let next = &next;
+                let first_err = &first_err;
+                let g = &g;
+                let cfg = &cfg;
+                scope.spawn(move || loop {
+                    if first_err.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= cfg.n_layer {
+                        break;
+                    }
+                    let res = Self::load_layer_at(g, cfg, i);
+                    if let Err(e) = &res {
+                        let mut er = first_err.lock().unwrap();
+                        if er.is_none() {
+                            *er = Some(e.clone());
+                        }
+                    }
+                    *slots[i].lock().unwrap() = Some(res);
+                });
+            }
+        });
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(e);
+        }
         let mut layers = Vec::with_capacity(cfg.n_layer);
-        for i in 0..cfg.n_layer {
-            let kind = cfg.layer_kinds[i];
-            let attn_norm = load_f32_vec(&g, &format!("blk.{i}.attn_norm.weight"))?;
-            let post_attn_norm = load_f32_vec(&g, &format!("blk.{i}.post_attention_norm.weight"))?;
-            let ffn_norm = load_f32_vec(&g, &format!("blk.{i}.ffn_norm.weight"))?;
-            let post_ffn_norm = load_f32_vec(&g, &format!("blk.{i}.post_ffw_norm.weight"))?;
-            let ffn_gate = load_mat_expect(&g, &format!("blk.{i}.ffn_gate.weight"), cfg.n_ff, d)?;
-            let ffn_up = load_mat_expect(&g, &format!("blk.{i}.ffn_up.weight"), cfg.n_ff, d)?;
-            let ffn_down = load_mat_expect(&g, &format!("blk.{i}.ffn_down.weight"), d, cfg.n_ff)?;
-            let op = match kind {
-                LayerKind::Conv => {
-                    let in_proj = load_mat_expect(&g, &format!("blk.{i}.shortconv.in_proj.weight"), 3 * d, d)?;
-                    let out_proj = load_mat_expect(&g, &format!("blk.{i}.shortconv.out_proj.weight"), d, d)?;
-                    let conv_w = load_conv_kernel(&g, &format!("blk.{i}.shortconv.conv.weight"), d, cfg.l_cache)?;
-                    OpWeights::Conv(ConvWeights { in_proj, out_proj, conv_w })
-                }
-                LayerKind::Sliding | LayerKind::Full => {
-                    let q_proj = load_mat_expect(&g, &format!("blk.{i}.attn_q.weight"), d, d)?;
-                    let k_proj = load_mat_expect(&g, &format!("blk.{i}.attn_k.weight"), kv_dim, d)?;
-                    let v_proj = load_mat_expect(&g, &format!("blk.{i}.attn_v.weight"), kv_dim, d)?;
-                    let o_proj = load_mat_expect(&g, &format!("blk.{i}.attn_output.weight"), d, d)?;
-                    let gate_proj = load_mat_expect(&g, &format!("blk.{i}.attn_gate.weight"), cfg.n_head, d)?;
-                    let q_norm = load_f32_vec(&g, &format!("blk.{i}.attn_q_norm.weight"))?;
-                    let k_norm = load_f32_vec(&g, &format!("blk.{i}.attn_k_norm.weight"))?;
-                    OpWeights::Attn(AttnWeights { q_proj, k_proj, v_proj, o_proj, gate_proj, q_norm, k_norm })
-                }
-            };
-            layers.push(Layer { kind, attn_norm, post_attn_norm, ffn_norm, post_ffn_norm, ffn_gate, ffn_up, ffn_down, op });
+        for (i, slot) in slots.into_iter().enumerate() {
+            let v = slot
+                .into_inner()
+                .unwrap()
+                .ok_or_else(|| format!("model load layer {i} did not run"))?;
+            layers.push(v?);
         }
         drop(g);
 
-        let mut kv = Vec::with_capacity(cfg.n_layer);
-        let mut conv_states = Vec::with_capacity(cfg.n_layer);
-        for i in 0..cfg.n_layer {
-            match cfg.layer_kinds[i] {
-                LayerKind::Conv => {
-                    kv.push(None);
-                    conv_states.push(Some(ConvState { hist: vec![0f32; (cfg.l_cache - 1) * d] }));
-                }
-                k => {
-                    let sliding = k == LayerKind::Sliding;
-                    let cap = if sliding { cfg.sliding_window } else { max_seq };
-                    kv.push(Some(KvCache { k: vec![0f32; cfg.n_head_kv * cap * hd], v: vec![0f32; cfg.n_head_kv * cap * hd], cap }));
-                    conv_states.push(None);
-                }
-            }
+        let mut kv: Vec<Option<KvCache>> = Vec::with_capacity(cfg.n_layer);
+        let mut conv_states: Vec<Option<ConvState>> = Vec::with_capacity(cfg.n_layer);
+        for _ in 0..cfg.n_layer {
+            kv.push(None);
+            conv_states.push(None);
         }
 
         let mut inv_freq_full = [0f32; 64];
@@ -383,8 +445,8 @@ impl Model {
         let pool = Pool::new(threads.max(1));
         let load_s = t0.elapsed().as_secs_f32();
         eprintln!(
-            "[brr] loaded {} layers, embd {}, vocab {}, max_seq {}, threads {} in {:.2}s",
-            cfg.n_layer, d, cfg.vocab, max_seq, threads, load_s
+            "[brr] loaded {} layers, embd {}, vocab {}, threads {} in {:.2}s",
+            cfg.n_layer, d, cfg.vocab, threads, load_s
         );
         Ok(Self {
             config: cfg,
@@ -394,11 +456,80 @@ impl Model {
             kv,
             conv_states,
             pos: 0,
-            max_seq,
+            max_seq: 0,
             pool,
             inv_freq_full,
             inv_freq_swa,
         })
+    }
+
+    fn load_layer_at(g: &Gguf, cfg: &Config, i: usize) -> Result<Layer, String> {
+        let d = cfg.n_embd;
+        let hd = cfg.head_dim;
+        let kv_dim = cfg.n_head_kv * hd;
+        let kind = cfg.layer_kinds[i];
+        let attn_norm = load_f32_vec(g, &format!("blk.{i}.attn_norm.weight"))?;
+        let post_attn_norm = load_f32_vec(g, &format!("blk.{i}.post_attention_norm.weight"))?;
+        let ffn_norm = load_f32_vec(g, &format!("blk.{i}.ffn_norm.weight"))?;
+        let post_ffn_norm = load_f32_vec(g, &format!("blk.{i}.post_ffw_norm.weight"))?;
+        let ffn_gate = load_mat_expect_nt(g, &format!("blk.{i}.ffn_gate.weight"), cfg.n_ff, d, 1)?;
+        let ffn_up = load_mat_expect_nt(g, &format!("blk.{i}.ffn_up.weight"), cfg.n_ff, d, 1)?;
+        let ffn_down = load_mat_expect_nt(g, &format!("blk.{i}.ffn_down.weight"), d, cfg.n_ff, 1)?;
+        let op = match kind {
+            LayerKind::Conv => {
+                let in_proj = load_mat_expect_nt(g, &format!("blk.{i}.shortconv.in_proj.weight"), 3 * d, d, 1)?;
+                let out_proj = load_mat_expect_nt(g, &format!("blk.{i}.shortconv.out_proj.weight"), d, d, 1)?;
+                let conv_w = load_conv_kernel(g, &format!("blk.{i}.shortconv.conv.weight"), d, cfg.l_cache)?;
+                OpWeights::Conv(ConvWeights { in_proj, out_proj, conv_w })
+            }
+            LayerKind::Sliding | LayerKind::Full => {
+                let q_proj = load_mat_expect_nt(g, &format!("blk.{i}.attn_q.weight"), d, d, 1)?;
+                let k_proj = load_mat_expect_nt(g, &format!("blk.{i}.attn_k.weight"), kv_dim, d, 1)?;
+                let v_proj = load_mat_expect_nt(g, &format!("blk.{i}.attn_v.weight"), kv_dim, d, 1)?;
+                let o_proj = load_mat_expect_nt(g, &format!("blk.{i}.attn_output.weight"), d, d, 1)?;
+                let gate_proj = load_mat_expect_nt(g, &format!("blk.{i}.attn_gate.weight"), cfg.n_head, d, 1)?;
+                let q_norm = load_f32_vec(g, &format!("blk.{i}.attn_q_norm.weight"))?;
+                let k_norm = load_f32_vec(g, &format!("blk.{i}.attn_k_norm.weight"))?;
+                OpWeights::Attn(AttnWeights { q_proj, k_proj, v_proj, o_proj, gate_proj, q_norm, k_norm })
+            }
+        };
+        Ok(Layer { kind, attn_norm, post_attn_norm, ffn_norm, post_ffn_norm, ffn_gate, ffn_up, ffn_down, op })
+    }
+
+    /// Allocate KV/conv caches for up to `max_seq` positions. No-op when the
+    /// current caches already cover `max_seq`.
+    pub fn init_cache(&mut self, max_seq: usize) {
+        if self.max_seq >= max_seq && self.kv.len() == self.config.n_layer && self.kv.iter().any(|k| k.is_some()) {
+            return;
+        }
+        let d = self.config.n_embd;
+        let hd = self.config.head_dim;
+        let mut kv = Vec::with_capacity(self.config.n_layer);
+        let mut conv_states = Vec::with_capacity(self.config.n_layer);
+        for i in 0..self.config.n_layer {
+            match self.config.layer_kinds[i] {
+                LayerKind::Conv => {
+                    kv.push(None);
+                    conv_states.push(Some(ConvState { hist: vec![0f32; (self.config.l_cache - 1) * d] }));
+                }
+                k => {
+                    let sliding = k == LayerKind::Sliding;
+                    let cap = if sliding { self.config.sliding_window } else { max_seq };
+                    kv.push(Some(KvCache { k: vec![0f32; self.config.n_head_kv * cap * hd], v: vec![0f32; self.config.n_head_kv * cap * hd], cap }));
+                    conv_states.push(None);
+                }
+            }
+        }
+        self.kv = kv;
+        self.conv_states = conv_states;
+        self.max_seq = max_seq;
+        self.pos = 0;
+    }
+
+    pub fn load(path: &Path, max_seq: usize, threads: usize) -> Result<Self, String> {
+        let mut m = Self::load_weights(path, threads)?;
+        m.init_cache(max_seq);
+        Ok(m)
     }
 
     pub fn reset(&mut self) {

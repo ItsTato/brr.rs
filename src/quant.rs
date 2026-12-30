@@ -162,11 +162,20 @@ fn repack_blocks(src: &[u8], dst: &mut [u8]) {
 }
 
 pub fn repack_q4k(src: &[u8]) -> Vec<u8> {
+    repack_q4k_nt(src, 0)
+}
+
+/// `nthreads == 0` selects the physical-core default for large tensors;
+/// `1` forces single-threaded repacking (used when the caller already runs
+/// several tensors concurrently, to avoid nested oversubscription).
+pub fn repack_q4k_nt(src: &[u8], nthreads_req: usize) -> Vec<u8> {
     assert!(src.len() % Q4_K_BLOCK_BYTES == 0);
     let mut dst = vec![0u8; src.len()];
     // Large tensors (hundreds of MB at load) repack in parallel across
     // block-aligned chunks; small ones stay single-threaded.
-    let nthreads = if src.len() >= (4 << 20) {
+    let nthreads = if nthreads_req > 0 {
+        nthreads_req.min(8).max(1)
+    } else if src.len() >= (4 << 20) {
         crate::pool::physical_cores().min(8).max(1)
     } else {
         1
@@ -278,88 +287,96 @@ pub fn verify_repack_block(native: &[u8]) -> bool {
 /// (144 bytes each) with the interleaved nibble layout used by the kernels.
 /// Per-32-value groups get an affine 4-bit scale/offset; the 8 groups of a
 /// 256-value super-block are then compressed into the native Q4_K 6-bit header.
+/// Quantize one 256-value f32 block into a compact 144-byte Q4_K block
+/// (identical math to [`quantize_q4k_row`], without allocation).
+pub fn quantize_q4k_block(src: &[f32], out: &mut [u8]) {
+    assert_eq!(src.len(), QK_K);
+    assert_eq!(out.len(), Q4_K_BLOCK_BYTES);
+    let x = src;
+    let mut sc_f = [0f32; 8];
+    let mut mn_f = [0f32; 8];
+    for g in 0..8 {
+        let xg = &x[g * 32..(g + 1) * 32];
+        let mut mx = f32::NEG_INFINITY;
+        let mut mi = f32::INFINITY;
+        for &v in xg {
+            if v > mx {
+                mx = v;
+            }
+            if v < mi {
+                mi = v;
+            }
+        }
+        let mn = (-mi).max(0.0);
+        let sc = (mx + mn).max(0.0) / 15.0;
+        if sc <= 1e-12 || !sc.is_finite() {
+            sc_f[g] = 0.0;
+            mn_f[g] = 0.0;
+        } else {
+            sc_f[g] = sc;
+            mn_f[g] = mn;
+        }
+    }
+    // Compress scales into d * sc6 (6-bit unsigned)
+    let max_sc = sc_f.iter().cloned().fold(0f32, f32::max);
+    let d_h = if max_sc > 0.0 { f32_to_f16(max_sc / 63.0) } else { 0 };
+    let d_act = f16_to_f32(d_h);
+    let mut sc6 = [0u8; 8];
+    for g in 0..8 {
+        sc6[g] = if d_act > 0.0 { ((sc_f[g] / d_act).round() as i32).clamp(0, 63) as u8 } else { 0 };
+    }
+    let max_mn = mn_f.iter().cloned().fold(0f32, f32::max);
+    let dm_h = if max_mn > 0.0 { f32_to_f16(max_mn / 63.0) } else { 0 };
+    let dm_act = f16_to_f32(dm_h);
+    let mut m6 = [0u8; 8];
+    for g in 0..8 {
+        m6[g] = if dm_act > 0.0 { ((mn_f[g] / dm_act).round() as i32).clamp(0, 63) as u8 } else { 0 };
+    }
+    let mut qv = [0u8; QK_K];
+    for g in 0..8 {
+        let sc = d_act * sc6[g] as f32;
+        let mn = dm_act * m6[g] as f32;
+        let xg = &x[g * 32..(g + 1) * 32];
+        if sc <= 0.0 {
+            for i in 0..32 {
+                qv[g * 32 + i] = 0;
+            }
+        } else {
+            let inv = 1.0 / sc;
+            for i in 0..32 {
+                qv[g * 32 + i] = ((xg[i] + mn) * inv).round().clamp(0.0, 15.0) as u8;
+            }
+        }
+    }
+    let b = out;
+    b[0..2].copy_from_slice(&d_h.to_le_bytes());
+    b[2..4].copy_from_slice(&dm_h.to_le_bytes());
+    for j in 0..4 {
+        b[4 + j] = (sc6[j] & 0x3f) | ((sc6[j + 4] >> 4) << 6);
+        b[8 + j] = (m6[j] & 0x3f) | ((m6[j + 4] >> 4) << 6);
+        b[12 + j] = (sc6[j + 4] & 0x0f) | ((m6[j + 4] & 0x0f) << 4);
+    }
+    let qs = &mut b[16..144];
+    for p in 0..4 {
+        let g0 = 2 * p;
+        let g1 = 2 * p + 1;
+        for i in 0..16 {
+            qs[32 * p + i] = (qv[g0 * 32 + i] & 0x0f) | ((qv[g0 * 32 + 16 + i] & 0x0f) << 4);
+            qs[32 * p + 16 + i] = (qv[g1 * 32 + i] & 0x0f) | ((qv[g1 * 32 + 16 + i] & 0x0f) << 4);
+        }
+    }
+
+}
+
 pub fn quantize_q4k_row(src: &[f32]) -> Vec<u8> {
     assert!(src.len() % QK_K == 0);
     let nb = src.len() / QK_K;
     let mut out = vec![0u8; nb * Q4_K_BLOCK_BYTES];
     for bi in 0..nb {
-        let x = &src[bi * QK_K..(bi + 1) * QK_K];
-        let mut sc_f = [0f32; 8];
-        let mut mn_f = [0f32; 8];
-        for g in 0..8 {
-            let xg = &x[g * 32..(g + 1) * 32];
-            let mut mx = f32::NEG_INFINITY;
-            let mut mi = f32::INFINITY;
-            for &v in xg {
-                if v > mx {
-                    mx = v;
-                }
-                if v < mi {
-                    mi = v;
-                }
-            }
-            let mn = (-mi).max(0.0);
-            let sc = (mx + mn).max(0.0) / 15.0;
-            if sc <= 1e-12 || !sc.is_finite() {
-                sc_f[g] = 0.0;
-                mn_f[g] = 0.0;
-            } else {
-                sc_f[g] = sc;
-                mn_f[g] = mn;
-            }
-        }
-        // Compress scales into d * sc6 (6-bit unsigned)
-        let max_sc = sc_f.iter().cloned().fold(0f32, f32::max);
-        let d_h = if max_sc > 0.0 { f32_to_f16(max_sc / 63.0) } else { 0 };
-        let d_act = f16_to_f32(d_h);
-        let mut sc6 = [0u8; 8];
-        for g in 0..8 {
-            sc6[g] = if d_act > 0.0 { ((sc_f[g] / d_act).round() as i32).clamp(0, 63) as u8 } else { 0 };
-        }
-        let max_mn = mn_f.iter().cloned().fold(0f32, f32::max);
-        let dm_h = if max_mn > 0.0 { f32_to_f16(max_mn / 63.0) } else { 0 };
-        let dm_act = f16_to_f32(dm_h);
-        let mut m6 = [0u8; 8];
-        for g in 0..8 {
-            m6[g] = if dm_act > 0.0 { ((mn_f[g] / dm_act).round() as i32).clamp(0, 63) as u8 } else { 0 };
-        }
-        let mut qv = [0u8; QK_K];
-        for g in 0..8 {
-            let sc = d_act * sc6[g] as f32;
-            let mn = dm_act * m6[g] as f32;
-            let xg = &x[g * 32..(g + 1) * 32];
-            if sc <= 0.0 {
-                for i in 0..32 {
-                    qv[g * 32 + i] = 0;
-                }
-            } else {
-                let inv = 1.0 / sc;
-                for i in 0..32 {
-                    qv[g * 32 + i] = ((xg[i] + mn) * inv).round().clamp(0.0, 15.0) as u8;
-                }
-            }
-        }
-        let b = &mut out[bi * Q4_K_BLOCK_BYTES..(bi + 1) * Q4_K_BLOCK_BYTES];
-        b[0..2].copy_from_slice(&d_h.to_le_bytes());
-        b[2..4].copy_from_slice(&dm_h.to_le_bytes());
-        for j in 0..4 {
-            b[4 + j] = (sc6[j] & 0x3f) | ((sc6[j + 4] >> 4) << 6);
-            b[8 + j] = (m6[j] & 0x3f) | ((m6[j + 4] >> 4) << 6);
-            b[12 + j] = (sc6[j + 4] & 0x0f) | ((m6[j + 4] & 0x0f) << 4);
-        }
-        let qs = &mut b[16..144];
-        for p in 0..4 {
-            let g0 = 2 * p;
-            let g1 = 2 * p + 1;
-            for i in 0..16 {
-                qs[32 * p + i] = (qv[g0 * 32 + i] & 0x0f) | ((qv[g0 * 32 + 16 + i] & 0x0f) << 4);
-                qs[32 * p + 16 + i] = (qv[g1 * 32 + i] & 0x0f) | ((qv[g1 * 32 + 16 + i] & 0x0f) << 4);
-            }
-        }
+        quantize_q4k_block(&src[bi * QK_K..(bi + 1) * QK_K], &mut out[bi * Q4_K_BLOCK_BYTES..(bi + 1) * Q4_K_BLOCK_BYTES]);
     }
     out
 }
-
 /// Quantize a row-major f32 matrix into compact Q4_K blocks.
 pub fn quantize_q4k_matrix(data: &[f32], rows: usize, cols: usize) -> Vec<u8> {
     assert_eq!(data.len(), rows * cols);
@@ -369,4 +386,31 @@ pub fn quantize_q4k_matrix(data: &[f32], rows: usize, cols: usize) -> Vec<u8> {
         out.extend_from_slice(&quantize_q4k_row(&data[r * cols..(r + 1) * cols]));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantize_block_matches_row() {
+        let mut st = 0x1234_5678u64;
+        let mut x = vec![0f32; QK_K * 3];
+        for v in x.iter_mut() {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *v = ((st >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0;
+        }
+        let row = quantize_q4k_row(&x);
+        for bi in 0..3 {
+            let mut blk = [0u8; Q4_K_BLOCK_BYTES];
+            quantize_q4k_block(&x[bi * QK_K..(bi + 1) * QK_K], &mut blk);
+            assert_eq!(&row[bi * Q4_K_BLOCK_BYTES..(bi + 1) * Q4_K_BLOCK_BYTES], &blk[..]);
+            // Round-trip error stays within the 4-bit affine bound.
+            let mut dq = [0f32; QK_K];
+            dequant_q4k_block_opt(&blk, &mut dq);
+            for i in 0..QK_K {
+                assert!((dq[i] - x[bi * QK_K + i]).abs() < 0.2, "roundtrip {} {}", dq[i], x[bi * QK_K + i]);
+            }
+        }
+    }
 }

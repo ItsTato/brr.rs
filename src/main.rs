@@ -725,25 +725,37 @@ fn cmd_info(c: &Common, tok: &Tokenizer, model_path: &Path, mmproj: Option<&Path
     Ok(())
 }
 
-fn cmd_run(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) -> Result<(), String> {
-    let (mut pinfo, pending) = prepare_prompt(c, tok)?;
+fn cmd_run(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, String>>, encoder: Option<&VisionEncoder>) -> Result<(), String> {
+    // Overlap weight loading with tokenizer parsing and prompt/image
+    // preparation: spawn weight loads first, then join the tokenizer.
+    let overlap = std::env::var_os("BRR_NO_OVERLAP").is_none();
+    let lm_path = c.model.clone();
+    let load_threads = c.threads;
+    let load0 = std::time::Instant::now();
+    let weights_handle = if overlap {
+        let p = lm_path.clone();
+        Some(std::thread::spawn(move || Model::load_weights(&p, load_threads)))
+    } else {
+        None
+    };
+    let draft_handle = if overlap && c.draft.is_some() && spec_eligible(c) {
+        let p = c.draft.clone().unwrap();
+        let dthreads = std::env::var("BRR_DRAFT_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(c.threads)
+            .max(1);
+        Some(std::thread::spawn(move || DraftModel::load(&p, 4096, dthreads)))
+    } else {
+        None
+    };
+    let tok = tok_handle.join().map_err(|_| "tokenizer thread panicked".to_string())??;
+    let (mut pinfo, pending) = prepare_prompt(c, &tok)?;
     if pinfo.prompt_ids.is_empty() {
         return Err("empty prompt".into());
     }
     let need_ctx = pinfo.prompt_ids.len() + c.max_tokens + 8;
     let max_seq = c.ctx.unwrap_or(0).max(need_ctx);
-    let lm_path = c.model.clone();
-    let load0 = std::time::Instant::now();
-    // For image requests, overlap target-model loading on spare CPU threads
-    // with vision encoding (which itself uses the CPU pool + optional GPU).
-    let load_threads = c.threads;
-    let overlap = !pending.is_empty() && std::env::var_os("BRR_NO_OVERLAP").is_none();
-    let load_handle = if overlap {
-        let p = lm_path.clone();
-        Some(std::thread::spawn(move || Model::load(&p, max_seq, load_threads)))
-    } else {
-        None
-    };
     if !pending.is_empty() {
         let enc = encoder.ok_or("--image requires --mmproj <path>")?;
         let mut feats = Vec::new();
@@ -765,13 +777,17 @@ fn cmd_run(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) -> Resu
         }
         pinfo.image_features = feats;
     }
-    let mut model = match load_handle {
+    let mut model = match weights_handle {
         Some(h) => h.join().map_err(|_| "model load thread panicked".to_string())??,
-        None => Model::load(&lm_path, max_seq, c.threads)?,
+        None => Model::load_weights(&lm_path, c.threads)?,
     };
+    model.init_cache(max_seq);
     let load_s = load0.elapsed().as_secs_f64();
-    let mut draft_model = load_draft(c, max_seq)?;
-    let emb = build_embeddings(&model, &pinfo, tok);
+    let mut draft_model = match draft_handle {
+        Some(h) => Some(h.join().map_err(|_| "draft load thread panicked".to_string())??),
+        None => load_draft(c, max_seq)?,
+    };
+    let emb = build_embeddings(&model, &pinfo, &tok);
 
     // Stops: model EOS, <|im_end|>, <|endoftext|>, plus explicit ids.
     let mut stops = vec![model.config.eos_id];
@@ -817,7 +833,7 @@ fn cmd_run(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) -> Resu
             generated.push(first);
             all_ids.push(first);
             first_token_s = Some(ttft0.elapsed().as_secs_f64());
-            stream_print(tok, &generated, &mut printed_len, &mut shown, c.quiet, c.json);
+            stream_print(&tok, &generated, &mut printed_len, &mut shown, c.quiet, c.json);
             let mut anchor = first;
             let mut spec = SpecGen::new(&mut model, draft_model.as_mut(), lookup_on);
             'spec_loop: while generated.len() < c.max_tokens {
@@ -838,7 +854,7 @@ fn cmd_run(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) -> Resu
                     generated.push(id);
                     all_ids.push(id);
                     anchor = id;
-                    stream_print(tok, &generated, &mut printed_len, &mut shown, c.quiet, c.json);
+                    stream_print(&tok, &generated, &mut printed_len, &mut shown, c.quiet, c.json);
                 }
             }
             eprintln!("{}", spec.stats_line());
@@ -856,7 +872,7 @@ fn cmd_run(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) -> Resu
             if first_token_s.is_none() {
                 first_token_s = Some(ttft0.elapsed().as_secs_f64());
             }
-            stream_print(tok, &generated, &mut printed_len, &mut shown, c.quiet, c.json);
+            stream_print(&tok, &generated, &mut printed_len, &mut shown, c.quiet, c.json);
             if step + 1 >= c.max_tokens {
                 break;
             }
@@ -925,20 +941,49 @@ fn synthetic_chat_tokens(tok: &Tokenizer, target: usize, think: bool) -> Vec<u32
     ids
 }
 
-fn cmd_bench(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) -> Result<(), String> {
+fn cmd_bench(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, String>>, encoder: Option<&VisionEncoder>) -> Result<(), String> {
+    // Overlap weight loading with tokenizer parsing (see cmd_run).
+    let overlap = std::env::var_os("BRR_NO_OVERLAP").is_none();
+    let lm_path = c.model.clone();
+    let load_threads = c.threads;
+    let load0 = std::time::Instant::now();
+    let weights_handle = if overlap {
+        let p = lm_path.clone();
+        Some(std::thread::spawn(move || Model::load_weights(&p, load_threads)))
+    } else {
+        None
+    };
+    let draft_handle = if overlap && c.draft.is_some() && spec_eligible(c) {
+        let p = c.draft.clone().unwrap();
+        let dthreads = std::env::var("BRR_DRAFT_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(c.threads)
+            .max(1);
+        Some(std::thread::spawn(move || DraftModel::load(&p, 4096, dthreads)))
+    } else {
+        None
+    };
+    let tok = tok_handle.join().map_err(|_| "tokenizer thread panicked".to_string())??;
     let pinfo = if let Some(n) = c.bench_tokens {
-        let ids = synthetic_chat_tokens(tok, n, c.think);
+        let ids = synthetic_chat_tokens(&tok, n, c.think);
         PromptInfo { prompt_ids: ids, image_features: Vec::new(), num_image_tokens: 0, image_sizes: Vec::new() }
     } else {
-        build_prompt(c, tok, encoder)?
+        build_prompt(c, &tok, encoder)?
     };
     let need_ctx = pinfo.prompt_ids.len() + c.max_tokens + 8;
     let max_seq = c.ctx.unwrap_or(0).max(need_ctx);
-    let load0 = std::time::Instant::now();
-    let mut model = Model::load(&c.model, max_seq, c.threads)?;
+    let mut model = match weights_handle {
+        Some(h) => h.join().map_err(|_| "model load thread panicked".to_string())??,
+        None => Model::load_weights(&lm_path, c.threads)?,
+    };
+    model.init_cache(max_seq);
     let load_s = load0.elapsed().as_secs_f64();
-    let mut draft_model = load_draft(c, max_seq)?;
-    let emb = build_embeddings(&model, &pinfo, tok);
+    let mut draft_model = match draft_handle {
+        Some(h) => Some(h.join().map_err(|_| "draft load thread panicked".to_string())??),
+        None => load_draft(c, max_seq)?,
+    };
+    let emb = build_embeddings(&model, &pinfo, &tok);
     let mut stops = vec![model.config.eos_id];
     for t in ["<|im_end|>", "<|endoftext|>"] {
         if let Some(id) = tok.token_to_id(t) {
@@ -1092,8 +1137,13 @@ fn main() {
         std::process::exit(2);
     }
     let run = || -> Result<(), String> {
-        let tok = Tokenizer::from_gguf(&c.model)?;
+        // Parse the tokenizer on a background thread so it overlaps the
+        // vision-encoder load (here) and target/draft weight loads (in
+        // cmd_run/cmd_bench). Tokenizer parse is 0.2-0.5 s of startup.
+        let tok_path = c.model.clone();
+        let tok_handle = std::thread::spawn(move || Tokenizer::from_gguf(&tok_path));
         if cmd == "info" {
+            let tok = tok_handle.join().map_err(|_| "tokenizer thread panicked".to_string())??;
             return cmd_info(&c, &tok, &c.model, c.mmproj.as_deref());
         }
         let mut encoder = match &c.mmproj {
@@ -1108,9 +1158,9 @@ fn main() {
                 if !c.quiet && !c.json {
                     eprintln!("[brr] {} — LFM3-VL-2B, {} threads", VERSION, c.threads);
                 }
-                cmd_run(&c, &tok, encoder.as_ref())
+                cmd_run(&c, tok_handle, encoder.as_ref())
             }
-            "bench" => cmd_bench(&c, &tok, encoder.as_ref()),
+            "bench" => cmd_bench(&c, tok_handle, encoder.as_ref()),
             other => Err(format!("unknown command '{other}' (try --help)")),
         }
     };
