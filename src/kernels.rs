@@ -330,27 +330,99 @@ struct ActB {
     b: Vec<i8>, // [ttile][g][c][tok][32B repeated chunk]
 }
 
-fn build_actb(xq: &XQuant, t: usize, cols: usize) -> ActB {
-    let ng = cols / 32;
-    let ntt = (t + 3) / 4;
-    let mut b = vec![0i8; ntt * ng * 4 * 4 * 32];
-    for tt in 0..ntt {
+fn fill_actb_range(q32: &[i8], t: usize, cols: usize, ng: usize, tt0: usize, tt1: usize, b: *mut i8) {
+    unsafe {
+    for tt in tt0..tt1 {
         for g in 0..ng {
             for c in 0..4 {
                 for tok in 0..4 {
                     let token = tt * 4 + tok;
                     let dst = (((tt * ng + g) * 4 + c) * 4 + tok) * 32;
                     if token < t {
-                        let src = &xq.q32[token * cols + g * 32 + c * 8..token * cols + g * 32 + c * 8 + 8];
+                        let src = q32.as_ptr().add(token * cols + g * 32 + c * 8) as *const u64;
+                        let v = std::ptr::read_unaligned(src);
                         for rep in 0..4 {
-                            b[dst + rep * 8..dst + rep * 8 + 8].copy_from_slice(src);
+                            std::ptr::write_unaligned(b.add(dst + rep * 8) as *mut u64, v);
+                        }
+                    } else {
+                        for j in 0..32 {
+                            *b.add(dst + j) = 0;
                         }
                     }
                 }
             }
         }
     }
+    }
+}
+
+fn build_actb(xq: &XQuant, t: usize, cols: usize) -> ActB {
+    let ng = cols / 32;
+    let ntt = (t + 3) / 4;
+    let mut b = vec![0i8; ntt * ng * 4 * 4 * 32];
+    fill_actb_range(&xq.q32, t, cols, ng, 0, ntt, b.as_mut_ptr());
     ActB { t, cols, ng, ntt, b }
+}
+
+fn build_actb_par(q32: &[i8], t: usize, cols: usize, pool: &Pool) -> ActB {
+    let ng = cols / 32;
+    let ntt = (t + 3) / 4;
+    let mut b = vec![0i8; ntt * ng * 4 * 4 * 32];
+    let nt = pool.threads().min(ntt.max(1));
+    if nt <= 1 || ntt < 2 {
+        fill_actb_range(q32, t, cols, ng, 0, ntt, b.as_mut_ptr());
+    } else {
+        let baddr = b.as_mut_ptr() as usize;
+        let qaddr = q32.as_ptr() as usize;
+        pool.run(|idx| {
+            if idx >= nt {
+                return;
+            }
+            let (a, e) = split_range(ntt, nt, idx);
+            unsafe {
+                let q = std::slice::from_raw_parts(qaddr as *const i8, q32.len());
+                fill_actb_range(q, t, cols, ng, a, e, baddr as *mut i8);
+            }
+        });
+    }
+    ActB { t, cols, ng, ntt, b }
+}
+
+/// Parallel per-group quantization into pre-resized flat buffers.
+fn quantize_groups_par(x: &[f32], t: usize, tpad: usize, cols: usize, group: usize, q: &mut Vec<i8>, s: &mut Vec<f32>, sum: &mut Vec<f32>, pool: &Pool) {
+    let ng = cols / group;
+    q.resize(tpad * cols, 0);
+    s.resize(t * ng, 0.0);
+    sum.resize(t * ng, 0.0);
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() && t >= 8 && pool.threads() > 1 {
+        let nt = pool.threads().min(t);
+        let qaddr = q.as_mut_ptr() as usize;
+        let saddr = s.as_mut_ptr() as usize;
+        let sumaddr = sum.as_mut_ptr() as usize;
+        let xaddr = x.as_ptr() as usize;
+        pool.run(|idx| {
+            if idx >= nt {
+                return;
+            }
+            let (t0, t1) = split_range(t, nt, idx);
+            unsafe {
+                let xs = std::slice::from_raw_parts((xaddr as *const f32).add(t0 * cols), (t1 - t0) * cols);
+                avx2::quantize_groups_avx2(
+                    xs,
+                    t1 - t0,
+                    ng,
+                    cols,
+                    group,
+                    (qaddr as *mut i8).add(t0 * cols),
+                    (saddr as *mut f32).add(t0 * ng),
+                    (sumaddr as *mut f32).add(t0 * ng),
+                );
+            }
+        });
+        return;
+    }
+    quantize_groups(x, t, tpad, cols, group, q, s, sum);
 }
 
 // ---------------------------------------------------------------- kernel
@@ -509,6 +581,51 @@ pub unsafe fn matmul_q4k_gemm8x8(pool: &Pool, w: &W8, act: &ActB, xq: &XQuant, t
     });
 }
 
+/// Fused multi-matrix 8x8 Q4_K GEMM sharing one activation quantization and a
+/// single pool region. Outputs are bit-identical to calling
+/// `matmul_q4k_gemm8x8` per matrix. Requires `t % 4 == 0` and matching cols.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn matmul_q4k_gemm8x8_multi(pool: &Pool, ws: &[&W8], yaddrs: &[usize], xq: &XQuant, _t: usize) {
+    let act = &xq.actb;
+    let mut panels: Vec<(usize, usize, usize)> = Vec::new();
+    for (mi, w) in ws.iter().enumerate() {
+        let mut ps = 0usize;
+        while ps < w.nwt {
+            let pe = (ps + 8).min(w.nwt);
+            panels.push((mi, ps, pe));
+            ps = pe;
+        }
+    }
+    let npanels = panels.len();
+    if npanels == 0 {
+        return;
+    }
+    let nt = pool.threads().min(npanels);
+    let wptrs: Vec<*const W8> = ws.iter().map(|w| *w as *const W8).collect();
+    let paddr = panels.as_ptr() as usize;
+    let waddr = wptrs.as_ptr() as usize;
+    let yaddr = yaddrs.as_ptr() as usize;
+    pool.run(|idx| {
+        if idx >= nt {
+            return;
+        }
+        let (a, b) = split_range(npanels, nt, idx);
+        let pbase = paddr as *const (usize, usize, usize);
+        let wp = waddr as *const *const W8;
+        let yp = yaddr as *const usize;
+        for pi in a..b {
+            let (mi, ps, pe) = *pbase.add(pi);
+            let w = &**wp.add(mi);
+            let y = *yp.add(mi) as *mut f32;
+            for tt in 0..act.ntt {
+                for wt in ps..pe {
+                    tile_8x4::<4, false>(w, act, xq, y, wt, tt * 4);
+                }
+            }
+        }
+    });
+}
+
 impl XQuant {
     pub fn new(x: &[f32], t: usize, cols: usize, need32: bool, need16: bool) -> Self {
         let mut out = XQuant {
@@ -554,6 +671,37 @@ impl XQuant {
                 out.sum16_g = group_major(&out.sum16, cols / 16, t, out.tpad);
             }
         }
+        out
+    }
+
+    /// XQuant for the 8x8-repacked Q4_K GEMM only: builds flat per-32-group
+    /// scale/sum and the 4-token ActB tile directly, skipping the group-major
+    /// buffers (`q32_gm`, `s32_g`, `sum32_g`) that the GEMM kernel never reads.
+    /// Bit-identical to `XQuant::new(x, t, cols, true, false)` for all inputs
+    /// consumed by `tile_8x4` (`actb`, `s32`, `sum32`).
+    pub fn new_gemm8x8(x: &[f32], t: usize, cols: usize, pool: &Pool) -> Self {
+        let mut out = XQuant {
+            t,
+            cols,
+            q32: Vec::new(),
+            q32_gm: Vec::new(),
+            actb: ActB::default(),
+            s32: Vec::new(),
+            sum32: Vec::new(),
+            q16: Vec::new(),
+            q16_gm: Vec::new(),
+            s16: Vec::new(),
+            sum16: Vec::new(),
+            s32_g: Vec::new(),
+            sum32_g: Vec::new(),
+            s16_g: Vec::new(),
+            sum16_g: Vec::new(),
+            ng32: cols / 32,
+            ng16: cols / 16,
+            tpad: (t + 7) / 8 * 8 + 8,
+        };
+        quantize_groups_par(x, t, out.tpad, cols, 32, &mut out.q32, &mut out.s32, &mut out.sum32, pool);
+        out.actb = build_actb_par(&out.q32, t, cols, pool);
         out
     }
 }
@@ -1176,7 +1324,7 @@ impl Mat {
             && std::env::var_os("BRR_NO_GEMM8X8").is_none()
             && self.w8().is_some()
         {
-            let xq = XQuant::new(x, t, self.cols, true, false);
+            let xq = XQuant::new_gemm8x8(x, t, self.cols, pool);
             unsafe { matmul_q4k_gemm8x8(pool, self.w8().unwrap(), &xq.actb, &xq, t, y) };
             return;
         }
@@ -1231,6 +1379,42 @@ impl Mat {
             assert_eq!(y.len(), t * m.rows);
         }
         assert_eq!(x.len(), t * cols);
+        // Fused multi-matrix 8x8 Q4_K GEMM: share one XQuant + ActB build and
+        // one pool region across all eligible matrices (e.g. FFN gate+up,
+        // QKV+attention gate). Outputs identical to per-matrix matmul.
+        if t >= 256
+            && t % 4 == 0
+            && has_avx2()
+            && std::env::var_os("BRR_NO_GEMM8X8").is_none()
+        {
+            let mut elig: Vec<(usize, &W8)> = Vec::new();
+            for (mi, m) in mats.iter().enumerate() {
+                if matches!(m.data, MatData::Q4K(_))
+                    && m.rows % 8 == 0
+                    && m.cols % 256 == 0
+                {
+                    if let Some(w) = m.w8() {
+                        elig.push((mi, w));
+                    }
+                }
+            }
+            if elig.len() >= 2 {
+                let xq = XQuant::new_gemm8x8(x, t, cols, pool);
+                let ws: Vec<&W8> = elig.iter().map(|&(_, w)| w).collect();
+                let yaddrs: Vec<usize> = elig.iter().map(|&(mi, _)| ys[mi].as_mut_ptr() as usize).collect();
+                unsafe { matmul_q4k_gemm8x8_multi(pool, &ws, &yaddrs, &xq, t) };
+                let all = elig.len() == mats.len();
+                if all {
+                    return;
+                }
+                for (mi, m) in mats.iter().enumerate() {
+                    if !elig.iter().any(|&(ei, _)| ei == mi) {
+                        m.matmul(x, t, ys[mi], pool);
+                    }
+                }
+                return;
+            }
+        }
         if t >= 128
             && std::env::var_os("BRR_NO_F32GEMM").is_none()
             && mats.iter().all(|m| matches!(m.data, MatData::Q4K(_) | MatData::Q6K(_)))
@@ -3107,6 +3291,32 @@ mod tests {
 
 
 
+
+    #[test]
+    fn gemm8x8_fast_xquant_matches_full() {
+        if !has_avx2() {
+            return;
+        }
+        let mut st = 0x1234abcdu64;
+        let mut rnd = move || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((st >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        };
+        let pool = Pool::new(4);
+        for &(t, cols) in &[(16usize, 256usize), (4, 512), (68, 2048)] {
+            let mut x = vec![0f32; t * cols];
+            for v in x.iter_mut() {
+                *v = rnd();
+            }
+            let full = XQuant::new(&x, t, cols, true, false);
+            let fast = XQuant::new_gemm8x8(&x, t, cols, &pool);
+            assert_eq!(fast.s32, full.s32, "s32 t={t} cols={cols}");
+            assert_eq!(fast.sum32, full.sum32, "sum32 t={t} cols={cols}");
+            assert_eq!(fast.actb.ng, full.actb.ng);
+            assert_eq!(fast.actb.ntt, full.actb.ntt);
+            assert_eq!(fast.actb.b, full.actb.b, "actb t={t} cols={cols}");
+        }
+    }
 
     #[test]
     fn gemm8x8_matches_single_token() {
