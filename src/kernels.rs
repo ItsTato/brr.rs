@@ -341,6 +341,44 @@ impl Mat {
         });
     }
 
+    /// Batched matmul for several matrices sharing one activation input:
+    /// quantizes `x` once and issues a single pool region (one barrier)
+    /// instead of one XQuant + barrier per matrix. `ys[i]` must be
+    /// `[t, mats[i].rows]`. All matrices must share `cols`.
+    pub fn matmul_many(mats: &[&Mat], x: &[f32], t: usize, ys: &mut [&mut [f32]], pool: &Pool) {
+        assert!(!mats.is_empty() && mats.len() == ys.len());
+        let cols = mats[0].cols;
+        for (m, y) in mats.iter().zip(ys.iter()) {
+            assert_eq!(m.cols, cols);
+            assert_eq!(y.len(), t * m.rows);
+        }
+        assert_eq!(x.len(), t * cols);
+        let need32 = mats.iter().any(|m| m.need32());
+        let need16 = mats.iter().any(|m| m.need16());
+        let xq = if need32 || need16 {
+            Some(XQuant::new(x, t, cols, need32, need16))
+        } else {
+            None
+        };
+        let xqr = xq.as_ref();
+        let yaddrs: Vec<usize> = ys.iter_mut().map(|y| y.as_mut_ptr() as usize).collect();
+        let nt_global = pool.threads();
+        pool.run(|idx| {
+            for (mi, mat) in mats.iter().enumerate() {
+                let rows = mat.rows;
+                let nt = nt_global.min(rows.max(1));
+                if idx >= nt {
+                    continue;
+                }
+                let (r0, r1) = split_range(rows, nt, idx);
+                let yp = yaddrs[mi] as *mut f32;
+                unsafe {
+                    mat.matmul_rows(x, xqr, t, yp, r0, r1);
+                }
+            }
+        });
+    }
+
     /// Generic batched matmul. Uses f32 weight-row dequant + f32 dots over the
     /// original activations for now; Q4_K/Q6_K have specialized tiled kernels
     /// elsewhere once prefill performance matters.
@@ -2208,6 +2246,34 @@ pub fn softmax_inplace(v: &mut [f32]) {
     for x in v.iter_mut() {
         *x *= inv;
     }
+}
+
+/// Parallel SwiGLU over flat element ranges (falls back to serial
+/// [`silu_mul`] for small inputs or single-threaded pools).
+pub fn silu_mul_par(gate: &mut [f32], up: &[f32], pool: &Pool) {
+    debug_assert_eq!(gate.len(), up.len());
+    let nt = pool.threads();
+    if nt <= 1 || gate.len() < 16384 {
+        silu_mul(gate, up);
+        return;
+    }
+    let n = gate.len();
+    let gaddr = gate.as_mut_ptr() as usize;
+    let uaddr = up.as_ptr() as usize;
+    pool.run(|idx| {
+        if idx >= nt {
+            return;
+        }
+        let (a, b) = split_range(n, nt, idx);
+        if a >= b {
+            return;
+        }
+        unsafe {
+            let g = std::slice::from_raw_parts_mut((gaddr as *mut f32).add(a), b - a);
+            let u = std::slice::from_raw_parts((uaddr as *const f32).add(a), b - a);
+            silu_mul(g, u);
+        }
+    });
 }
 
 /// In-place SwiGLU activation: `gate[i] = silu(gate[i]) * up[i]`.

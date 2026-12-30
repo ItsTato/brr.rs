@@ -534,7 +534,7 @@ impl Model {
             }
             // ---- operator pre-norm ----
             let mut h = vec![0f32; t * d];
-            rmsnorm_rows(&cur, t, d, &self.layers[li].attn_norm, self.config.eps, &mut h);
+            rmsnorm_rows_par(&cur, t, d, &self.layers[li].attn_norm, self.config.eps, &mut h, &self.pool);
 
             let mut op_out = vec![0f32; t * d];
             // Destructure to satisfy the borrow checker: we mutate caches while reading weights.
@@ -596,10 +596,13 @@ impl Model {
                     let mut v = vec![0f32; t * nkv];
                     let mut gate = vec![0f32; t * self.config.n_head];
                     let tp = std::time::Instant::now();
-                    aw.q_proj.matmul(&h, t, &mut q, &self.pool);
-                    aw.k_proj.matmul(&h, t, &mut k, &self.pool);
-                    aw.v_proj.matmul(&h, t, &mut v, &self.pool);
-                    aw.gate_proj.matmul(&h, t, &mut gate, &self.pool);
+                    Mat::matmul_many(
+                        &[&aw.q_proj, &aw.k_proj, &aw.v_proj, &aw.gate_proj],
+                        &h,
+                        t,
+                        &mut [&mut q[..], &mut k[..], &mut v[..], &mut gate[..]],
+                        &self.pool,
+                    );
                     prof_add(2, tp);
 
                     let tp_attn = std::time::Instant::now();
@@ -787,26 +790,31 @@ impl Model {
 
             // sandwich post-attention norm + residual
             let mut tmp = vec![0f32; t * d];
-            rmsnorm_rows(&op_out, t, d, &layer.post_attn_norm, self.config.eps, &mut tmp);
+            rmsnorm_rows_par(&op_out, t, d, &layer.post_attn_norm, self.config.eps, &mut tmp, &self.pool);
             add_inplace(&mut cur, &tmp);
 
             // ---- FFN ----
             let mut h2 = vec![0f32; t * d];
-            rmsnorm_rows(&cur, t, d, &layer.ffn_norm, self.config.eps, &mut h2);
+            rmsnorm_rows_par(&cur, t, d, &layer.ffn_norm, self.config.eps, &mut h2, &self.pool);
             let nf = self.config.n_ff;
             let mut gate_f = vec![0f32; t * nf];
             let mut up_f = vec![0f32; t * nf];
             let tp = std::time::Instant::now();
-            layer.ffn_gate.matmul(&h2, t, &mut gate_f, &self.pool);
-            layer.ffn_up.matmul(&h2, t, &mut up_f, &self.pool);
+            Mat::matmul_many(
+                &[&layer.ffn_gate, &layer.ffn_up],
+                &h2,
+                t,
+                &mut [&mut gate_f[..], &mut up_f[..]],
+                &self.pool,
+            );
             prof_add(5, tp);
-            crate::kernels::silu_mul(&mut gate_f, &up_f);
+            crate::kernels::silu_mul_par(&mut gate_f, &up_f, &self.pool);
             let mut down = vec![0f32; t * d];
             let tp = std::time::Instant::now();
             layer.ffn_down.matmul(&gate_f, t, &mut down, &self.pool);
             prof_add(6, tp);
             let mut tmp2 = vec![0f32; t * d];
-            rmsnorm_rows(&down, t, d, &layer.post_ffn_norm, self.config.eps, &mut tmp2);
+            rmsnorm_rows_par(&down, t, d, &layer.post_ffn_norm, self.config.eps, &mut tmp2, &self.pool);
             add_inplace(&mut cur, &tmp2);
         }
         self.pos += t;
@@ -815,12 +823,58 @@ impl Model {
         let tp = std::time::Instant::now();
         let (logits, argmax_all) = if all_logits {
             let mut hall = vec![0f32; t * d];
-            rmsnorm_rows(&cur, t, d, &self.output_norm, self.config.eps, &mut hall);
+            rmsnorm_rows_par(&cur, t, d, &self.output_norm, self.config.eps, &mut hall, &self.pool);
             let vocab = self.config.vocab;
             let mut logits_all = vec![0f32; t * vocab];
             self.token_embd.matmul(&hall, t, &mut logits_all, &self.pool);
             prof_add(7, tp);
-            let argmax_all: Vec<u32> = (0..t).map(|r| crate::sampler::argmax(&logits_all[r * vocab..(r + 1) * vocab])).collect();
+            let argmax_all: Vec<u32> = {
+                let nt = self.pool.threads().min(vocab.max(1));
+                if nt <= 1 || t == 0 {
+                    (0..t).map(|r| crate::sampler::argmax(&logits_all[r * vocab..(r + 1) * vocab])).collect()
+                } else {
+                    // Per-worker local maxima per token, then an ordered
+                    // reduction matching crate::sampler::argmax semantics
+                    // (NaN skipped, ties to the lowest token id).
+                    let mut local = vec![(f32::NEG_INFINITY, 0u32); nt * t];
+                    let laddr = local.as_mut_ptr() as usize;
+                    let gaddr = logits_all.as_ptr() as usize;
+                    self.pool.run(|idx| {
+                        if idx >= nt {
+                            return;
+                        }
+                        let (v0, v1) = crate::pool::split_range(vocab, nt, idx);
+                        for r in 0..t {
+                            let row = unsafe { std::slice::from_raw_parts((gaddr as *const f32).add(r * vocab + v0), v1 - v0) };
+                            let mut best = f32::NEG_INFINITY;
+                            let mut bi = v0;
+                            for (i, &v) in row.iter().enumerate() {
+                                if v > best {
+                                    best = v;
+                                    bi = v0 + i;
+                                }
+                            }
+                            unsafe {
+                                *(((laddr as *mut (f32, u32)).add(idx * t + r))) = (best, bi as u32);
+                            }
+                        }
+                    });
+                    (0..t)
+                        .map(|r| {
+                            let mut best = f32::NEG_INFINITY;
+                            let mut bi = 0u32;
+                            for wi in 0..nt {
+                                let (v, id) = local[wi * t + r];
+                                if v > best {
+                                    best = v;
+                                    bi = id;
+                                }
+                            }
+                            bi
+                        })
+                        .collect()
+                }
+            };
             let last_logits = logits_all[(t - 1) * vocab..t * vocab].to_vec();
             (last_logits, argmax_all)
         } else {
@@ -924,6 +978,32 @@ pub fn rmsnorm_vec_inplace(x: &mut [f32], w: &[f32], eps: f32) {
     for i in 0..n {
         x[i] = x[i] * inv * w[i];
     }
+}
+
+
+/// RMSNorm over token rows, parallel over rows for larger `t` (falls back to
+/// the serial loop for small `t` where a pool barrier would dominate).
+pub fn rmsnorm_rows_par(x: &[f32], t: usize, d: usize, w: &[f32], eps: f32, out: &mut [f32], pool: &Pool) {
+    let nt = pool.threads();
+    if t < 8 || nt <= 1 {
+        rmsnorm_rows(x, t, d, w, eps, out);
+        return;
+    }
+    let xaddr = x.as_ptr() as usize;
+    let oaddr = out.as_mut_ptr() as usize;
+    pool.run(|idx| {
+        if idx >= nt {
+            return;
+        }
+        let (a, b) = crate::pool::split_range(t, nt, idx);
+        for ti in a..b {
+            unsafe {
+                let xs = std::slice::from_raw_parts((xaddr as *const f32).add(ti * d), d);
+                let os = std::slice::from_raw_parts_mut((oaddr as *mut f32).add(ti * d), d);
+                rmsnorm_vec(xs, w, eps, os);
+            }
+        }
+    });
 }
 
 pub fn rmsnorm_rows(x: &[f32], t: usize, d: usize, w: &[f32], eps: f32, out: &mut [f32]) {
