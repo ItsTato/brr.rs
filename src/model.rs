@@ -634,6 +634,31 @@ impl Model {
         Ok(m)
     }
 
+    /// Eagerly build resident fp32 panels for all weight matrices
+    /// (used by `serve`, where the one-time build amortizes over all
+    /// requests). No-op for mats where panels are disabled/unavailable.
+    pub fn build_all_panels(&self) {
+        let _ = self.token_embd.panel();
+        for layer in &self.layers {
+            let _ = layer.ffn_gate.panel();
+            let _ = layer.ffn_up.panel();
+            let _ = layer.ffn_down.panel();
+            match &layer.op {
+                OpWeights::Conv(cw) => {
+                    let _ = cw.in_proj.panel();
+                    let _ = cw.out_proj.panel();
+                }
+                OpWeights::Attn(aw) => {
+                    let _ = aw.q_proj.panel();
+                    let _ = aw.k_proj.panel();
+                    let _ = aw.v_proj.panel();
+                    let _ = aw.o_proj.panel();
+                    let _ = aw.gate_proj.panel();
+                }
+            }
+        }
+    }
+
     pub fn reset(&mut self) {
         self.pos = 0;
         let d = self.config.n_embd;

@@ -257,6 +257,10 @@ pub struct Mat {
     pub rows: usize,
     pub cols: usize,
     pub data: MatData,
+    /// Lazily-built dequantized fp32 panel `[panel16][k][16]` for large-t
+    /// GEMMs (built once on first large-t use; ~4 bytes/weight). None when
+    /// panels are disabled/unavailable.
+    panel: std::sync::OnceLock<Option<Vec<f32>>>,
 }
 
 
@@ -277,7 +281,7 @@ impl Mat {
     pub fn from_f32(rows: usize, cols: usize, data: Vec<f32>) -> Self {
         assert_eq!(rows * cols, data.len());
         hugepage_hint(data.as_ptr() as *const u8, data.len() * 4);
-        Self { rows, cols, data: MatData::F32(data) }
+        Self { rows, cols, data: MatData::F32(data) , panel: std::sync::OnceLock::new() }
     }
     /// `raw` is native GGUF Q4_K bytes; repacked to the interleaved layout.
     pub fn from_q4k_raw(rows: usize, cols: usize, raw: &[u8]) -> Self {
@@ -291,21 +295,21 @@ impl Mat {
         assert_eq!(raw.len(), rows * cols / QK_K * Q4_K_BLOCK_BYTES);
         let packed = repack_q4k_nt(raw, nthreads);
         hugepage_hint(packed.as_ptr(), packed.len());
-        Self { rows, cols, data: MatData::Q4K(packed) }
+        Self { rows, cols, data: MatData::Q4K(packed) , panel: std::sync::OnceLock::new() }
     }
     pub fn from_q6k_raw(rows: usize, cols: usize, raw: &[u8]) -> Self {
         assert_eq!(cols % QK_K, 0);
         assert_eq!(raw.len(), rows * cols / QK_K * Q6_K_BLOCK_BYTES);
         let v = raw.to_vec();
         hugepage_hint(v.as_ptr(), v.len());
-        Self { rows, cols, data: MatData::Q6K(v) }
+        Self { rows, cols, data: MatData::Q6K(v) , panel: std::sync::OnceLock::new() }
     }
     /// Build a Q4_K matrix from an already-packed f32 quantization.
     pub fn from_q4k_quantized(rows: usize, cols: usize, packed: Vec<u8>) -> Self {
         assert_eq!(cols % QK_K, 0);
         assert_eq!(packed.len(), rows * cols / QK_K * Q4_K_PACKED_BYTES);
         hugepage_hint(packed.as_ptr(), packed.len());
-        Self { rows, cols, data: MatData::Q4K(packed) }
+        Self { rows, cols, data: MatData::Q4K(packed) , panel: std::sync::OnceLock::new() }
     }
 
     fn need32(&self) -> bool {
@@ -416,6 +420,139 @@ impl Mat {
     /// dequantization amortizes over tokens and the FMA kernel has no
     /// cvt/permute port bottleneck. Numerics differ slightly from the
     /// int8-activation path (closer to true f32 W.x).
+    /// Lazily build (once, in parallel) the dequantized fp32 panel for
+    /// this matrix: `[panel16][k][16]` f32, 4 bytes per weight. Returns
+    /// None when panels are disabled (BRR_NO_PANELS) or the global panel
+    /// memory budget (8 GiB) would be exceeded.
+    pub fn panel(&self) -> Option<&[f32]> {
+        self.panel
+            .get_or_init(|| {
+                if std::env::var_os("BRR_NO_PANELS").is_some() {
+                    return None;
+                }
+                static PANEL_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let bytes = self.rows * self.cols * 4;
+                // Budget: at most half of currently-available RAM (min 8 GiB cap),
+                // so machines with little free memory skip panels and use int8.
+                let avail: u64 = std::fs::read_to_string("/proc/meminfo")
+                    .ok()
+                    .and_then(|s| {
+                        s.lines()
+                            .find(|l| l.starts_with("MemAvailable:"))
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .map(|kb| kb * 1024)
+                    })
+                    .unwrap_or(8 * 1024 * 1024 * 1024);
+                let budget = ((avail / 2) as usize).min(8 * 1024 * 1024 * 1024);
+                if PANEL_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed) + bytes > budget {
+                    PANEL_BYTES.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+                    return None;
+                }
+                let panels = self.rows.div_ceil(16);
+                let mut panel = vec![0f32; panels * self.cols * 16];
+                let nt = crate::pool::physical_cores().min(8).max(1).min(panels.max(1));
+                let paddr = panel.as_mut_ptr() as usize;
+                let cols = self.cols;
+                std::thread::scope(|scope| {
+                    for wid in 0..nt {
+                        let (p0, p1) = split_range(panels, nt, wid);
+                        scope.spawn(move || {
+                            let mut tmp = vec![0f32; cols];
+                            for p in p0..p1 {
+                                for j in 0..16 {
+                                    let r = p * 16 + j;
+                                    if r >= self.rows {
+                                        break;
+                                    }
+                                    self.dequant_row(r, &mut tmp);
+                                    let base = unsafe { (paddr as *mut f32).add((p * cols) * 16 + j) };
+                                    for kk in 0..cols {
+                                        unsafe { *base.add(kk * 16) = tmp[kk]; }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+                Some(panel)
+            })
+            .as_deref()
+    }
+
+    fn panel_min_t(&self) -> usize {
+        if let Ok(v) = std::env::var("BRR_F32GEMM_MIN_T") {
+            if let Ok(n) = v.parse::<usize>() {
+                return n;
+            }
+        }
+        match &self.data {
+            // Q6 int8 GEMM is slow (~125 GFLOP/s), so panel build
+            // amortizes already at t=512; Q4 int8 GEMM is fast, so the
+            // resident panel only wins within a single prefill at t>=2048
+            // (below that the per-call dequant panel path is used).
+            MatData::Q6K(_) => 512,
+            _ => 2048,
+        }
+    }
+
+    /// Large-t GEMM over the resident fp32 panel (no per-call dequant).
+    pub fn matmul_f32_prebuilt(&self, x: &[f32], t: usize, y: &mut [f32], pool: &Pool) {
+        let panel = self.panel().expect("panel built");
+        let rows = self.rows;
+        let cols = self.cols;
+        let rb = 96usize;
+        let nc = 32usize;
+        let row_tiles = t.div_ceil(rb).max(1);
+        let col_tiles = rows.div_ceil(nc).max(1);
+        let total = row_tiles * col_tiles;
+        let nt = pool.threads().min(total).max(1);
+        let yaddr = y.as_mut_ptr() as usize;
+        let xaddr = x.as_ptr() as usize;
+        let paddr = panel.as_ptr() as usize;
+        pool.run(|idx| {
+            if idx >= nt {
+                return;
+            }
+            let start = total * idx / nt;
+            let end = total * (idx + 1) / nt;
+            for task in start..end {
+                let cp = task / row_tiles;
+                let rt = task % row_tiles;
+                let r0 = rt * rb;
+                let rm = rb.min(t - r0);
+                let c0 = cp * nc;
+                let cn = nc.min(rows - c0);
+                for pp in 0..2 {
+                    let pc = c0 + pp * 16;
+                    if pc >= c0 + cn {
+                        break;
+                    }
+                    let pcn = 16usize.min(c0 + cn - pc);
+                    let wp = unsafe { (paddr as *const f32).add((pc / 16) * cols * 16) };
+                    if pcn == 16 {
+                        unsafe {
+                            avx2::gemm_tile_f32_panel(xaddr as *const f32, cols, wp, rows, yaddr as *mut f32, r0, rm, pc);
+                        }
+                    } else {
+                        // Partial last panel: scalar dots over panel columns.
+                        for tt in r0..r0 + rm {
+                            for j in 0..pcn {
+                                let mut acc = 0f32;
+                                for kk in 0..cols {
+                                    let xv = unsafe { *((xaddr as *const f32).add(tt * cols + kk)) };
+                                    let wv = unsafe { *wp.add(kk * 16 + j) };
+                                    acc += xv * wv;
+                                }
+                                unsafe { *((yaddr as *mut f32).add(tt * rows + pc + j)) = acc; }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     pub fn matmul_f32_panel(&self, x: &[f32], t: usize, y: &mut [f32], pool: &Pool) {
         assert_eq!(x.len(), t * self.cols);
         assert_eq!(y.len(), t * self.rows);
@@ -548,9 +685,20 @@ impl Mat {
             self.matvec(x, y, pool);
             return;
         }
-        // Large-t prefill/verify batches: dequantized-panel fp32 GEMM
-        // (no activation quantization; dequant amortizes over tokens).
-        if f32_gemm_enabled(t, matches!(self.data, MatData::Q4K(_) | MatData::Q6K(_))) {
+        // Large-t prefill/verify batches: resident fp32 panel GEMM when
+        // built (built lazily on first large-t use; ~4 bytes/weight RAM),
+        // else per-call dequantized-panel GEMM.
+        if t >= self.panel_min_t()
+            && matches!(self.data, MatData::Q4K(_) | MatData::Q6K(_))
+            && has_avx2()
+            && self.panel().is_some()
+        {
+            self.matmul_f32_prebuilt(x, t, y, pool);
+            return;
+        }
+        if std::env::var_os("BRR_NO_PANELS").is_none()
+            && f32_gemm_enabled(t, matches!(self.data, MatData::Q4K(_) | MatData::Q6K(_)))
+        {
             self.matmul_f32_panel(x, t, y, pool);
             return;
         }
@@ -588,9 +736,13 @@ impl Mat {
             assert_eq!(y.len(), t * m.rows);
         }
         assert_eq!(x.len(), t * cols);
-        if f32_gemm_enabled(t, mats.iter().all(|m| matches!(m.data, MatData::Q4K(_) | MatData::Q6K(_)))) {
+        if t >= 128
+            && std::env::var_os("BRR_NO_F32GEMM").is_none()
+            && mats.iter().all(|m| matches!(m.data, MatData::Q4K(_) | MatData::Q6K(_)))
+            && has_avx2()
+        {
             for (m, yy) in mats.iter().zip(ys.iter_mut()) {
-                m.matmul_f32_panel(x, t, yy, pool);
+                m.matmul(x, t, yy, pool);
             }
             return;
         }

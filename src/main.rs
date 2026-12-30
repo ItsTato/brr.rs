@@ -1441,6 +1441,11 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
             None => Model::load_weights(&lm_path, c.threads)?,
         };
         model.init_cache(max_seq);
+        {
+            let tp = std::time::Instant::now();
+            model.build_all_panels();
+            eprintln!("[brr] serve: fp32 panels built in {:.2}s", tp.elapsed().as_secs_f64());
+        }
         let mut stops = vec![model.config.eos_id];
         for t in ["<|im_end|>", "<|endoftext|>"] {
             if let Some(id) = tok.token_to_id(t) {
