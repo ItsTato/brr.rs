@@ -299,6 +299,24 @@ fn load_mat_expect(g: &Gguf, name: &str, rows: usize, cols: usize) -> Result<Mat
     load_mat_expect_nt(g, name, rows, cols, 0)
 }
 
+/// Requantize a Q6_K tensor to Q4_K block-by-block (dequant + requantize).
+/// Lossy: used only behind BRR_FFN_DOWN_Q4 opt-in for ffn_down tensors.
+fn requant_q6_to_q4(g: &Gguf, name: &str, rows: usize, cols: usize) -> Result<Mat, String> {
+    let t = g.tensor_info(name)?;
+    if t.ggml_type != GGML_TYPE_Q6_K || t.dims != vec![cols as u64, rows as u64] {
+        return Err(format!("{name}: expected Q6_K [{cols},{rows}], got type {} dims {:?}", t.ggml_type, t.dims));
+    }
+    let raw = g.tensor_bytes(name)?;
+    let total_blocks = rows * cols / QK_K;
+    let mut packed = vec![0u8; total_blocks * crate::quant::Q4_K_PACKED_BYTES];
+    let mut buf = [0f32; QK_K];
+    for b in 0..total_blocks {
+        crate::quant::dequant_q6k_block(&raw[b * crate::quant::Q6_K_BLOCK_BYTES..(b + 1) * crate::quant::Q6_K_BLOCK_BYTES], &mut buf);
+        crate::quant::quantize_q4k_block(&buf, &mut packed[b * crate::quant::Q4_K_PACKED_BYTES..(b + 1) * crate::quant::Q4_K_PACKED_BYTES]);
+    }
+    Ok(Mat::from_q4k_quantized(rows, cols, packed))
+}
+
 fn load_mat_expect_nt(g: &Gguf, name: &str, rows: usize, cols: usize, rep_nt: usize) -> Result<Mat, String> {
     let t = g.tensor_info(name)?;
     if t.dims.len() != 2 {
@@ -551,7 +569,14 @@ impl Model {
         let post_ffn_norm = load_f32_vec(g, &format!("blk.{i}.post_ffw_norm.weight"))?;
         let ffn_gate = load_mat_expect_nt(g, &format!("blk.{i}.ffn_gate.weight"), cfg.n_ff, d, 1)?;
         let ffn_up = load_mat_expect_nt(g, &format!("blk.{i}.ffn_up.weight"), cfg.n_ff, d, 1)?;
-        let ffn_down = load_mat_expect_nt(g, &format!("blk.{i}.ffn_down.weight"), d, cfg.n_ff, 1)?;
+        let ffn_down_name = format!("blk.{i}.ffn_down.weight");
+        let ffn_down = if std::env::var_os("BRR_FFN_DOWN_Q4").is_some()
+            && g.tensor_info(&ffn_down_name).map(|t| t.ggml_type) == Ok(GGML_TYPE_Q6_K)
+        {
+            requant_q6_to_q4(g, &ffn_down_name, d, cfg.n_ff)?
+        } else {
+            load_mat_expect_nt(g, &ffn_down_name, d, cfg.n_ff, 1)?
+        };
         let op = match kind {
             LayerKind::Conv => {
                 let in_proj = load_mat_expect_nt(g, &format!("blk.{i}.shortconv.in_proj.weight"), 3 * d, d, 1)?;
