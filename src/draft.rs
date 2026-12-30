@@ -1,0 +1,1119 @@
+//! DSpark speculative drafter for LFM3-VL-2B (LiquidAI LFM3-VL-2B-DSpark GGUF).
+//!
+//! This module is self-contained: it loads the `dflash`-architecture drafter
+//! GGUF (Q4_K_M: `LFM3-VL-2B-DSpark-Q4_K_M.gguf`), runs the 5-layer Qwen3-style
+//! backbone over a block of `[anchor, MASK, ..., MASK]` tokens conditioned on
+//! target hidden states injected into its KV cache, and applies the greedy
+//! Markov head (+ confidence head) to produce up to `block_size = 9` draft
+//! tokens in a single parallel pass.
+//!
+//! It borrows the target model's token embedding and LM head (`&Mat`) at call
+//! time: the drafter GGUF ships neither tensor (it shares the target's tied
+//! Q6_K `token_embd.weight`).
+//!
+//! # Exact contract (validated against llama.cpp `src/models/dflash.cpp`,
+//! `src/models/dspark.cpp` and `common/speculative.cpp`)
+//!
+//! * Draft layers (5): pre-norm RMSNorm -> GQA attention (16 q / 4 kv heads,
+//!   head_dim 128, per-head q/k RMSNorm, full NeoX RoPE theta=1e6, non-causal
+//!   attention over `context[0..pos)` + the whole block) -> residual ->
+//!   pre-norm RMSNorm -> SwiGLU FFN (6144, SiLU(gate)*up) -> residual.
+//!   Final RMSNorm (`output_norm`).
+//! * The GGUF Q/K (and q_norm/k_norm) weights were permuted by the converter
+//!   from the checkpoint's interleaved (GPT-J) RoPE layout into NeoX layout
+//!   (`[even dims | odd dims]` per head), so plain NeoX RoPE on all 128 dims
+//!   with 64 frequencies reproduces the reference exactly.
+//! * Target conditioning (injection): for every committed context position
+//!   `p` the target's residual-stream inputs to target layers `[3,7,11,19,23]`
+//!   (= outputs of blocks 2,6,10,18,22) are concatenated to 10240 values,
+//!   projected by `fc.weight` (10240 -> 2048, Q4_K), RMSNormed with
+//!   `enc.output_norm`, then each layer `l` derives context K/V with
+//!   `blk.l.attn_k/attn_v`; K gets per-head `attn_k_norm` + RoPE at position
+//!   `p`, V is stored raw. There is no `attn_norm` before `wk`/`wv` here.
+//! * Block: for `sample_from_anchor = true`, `n_draft` tokens per block:
+//!   block token 0 = anchor token at position `pos`, block tokens 1..n_draft =
+//!   `mask_token_id` (124893) at positions `pos+1..pos+n_draft`. Embeddings are
+//!   raw rows of the target `token_embd` (no norm, no scale).
+//! * Markov head (greedy, `markov_head_type = vanilla`, no rnn context):
+//!   `prev = anchor`; for each draft slot `i`: `m = markov_w1[prev]` (rank 256
+//!   embedding row), `bias = markov_w2 * m` (128000 logits), draft token =
+//!   argmax(`base_logits[i] + bias`), then `prev = draft token`. The LM-head
+//!   logits `base_logits[i]` are the shared target LM head applied to the
+//!   final-normed hidden state of block slot `i`.
+//! * Confidence head: `conf[i] = sigmoid(conf_w . [hidden_i ; m_i] + conf_b)`
+//!   with `conf_w` shape [2304] (`n_embd + rank`), BF16 in the GGUF.
+//!
+//! The caller (target model + engine loop) is responsible for verification;
+//! [`greedy_verify`] implements the exact greedy acceptance rule.
+
+use crate::gguf::{
+    Gguf, MetaValue, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K,
+};
+use crate::kernels::{dot_f32, Mat, MatData};
+use crate::pool::{split_range, Pool};
+use crate::quant::{
+    dequant_q4k_block_opt, dequant_q6k_block, read_bf16, read_f16, Q4_K_PACKED_BYTES,
+    Q6_K_BLOCK_BYTES, QK_K,
+};
+use std::path::Path;
+
+/// Architecture / layout parameters read from the drafter GGUF.
+#[derive(Clone, Debug)]
+pub struct DraftConfig {
+    pub n_layer: usize,
+    pub n_embd: usize,
+    pub n_ff: usize,
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub head_dim: usize,
+    /// Draft vocabulary size (== target vocab; `markov_w1` rows).
+    pub vocab: usize,
+    pub eps: f32,
+    pub rope_theta: f32,
+    pub block_size: usize,
+    pub markov_rank: usize,
+    /// Target layer-input ids, in feature-concatenation order. The GGUF value is
+    /// `[3, 7, 11, 19, 23]`, i.e. the residual stream entering those blocks =
+    /// hidden states after target blocks 2, 6, 10, 18, 22 (HF `target_layer_ids`).
+    pub target_layers: Vec<usize>,
+    pub mask_token_id: u32,
+    pub sample_from_anchor: bool,
+    pub has_confidence_head: bool,
+}
+
+impl DraftConfig {
+    pub fn from_gguf(g: &Gguf) -> Result<Self, String> {
+        let arch = g.meta("general.architecture").and_then(|v| v.as_str()).unwrap_or("");
+        if arch != "dflash" {
+            return Err(format!("draft: expected general.architecture 'dflash', got '{arch}'"));
+        }
+        let need_u64 = |k: &str| -> Result<u64, String> {
+            g.meta_u64(k).ok_or_else(|| format!("draft: missing metadata '{k}'"))
+        };
+        let n_layer = need_u64("dflash.block_count")? as usize;
+        let n_embd = need_u64("dflash.embedding_length")? as usize;
+        let n_ff = need_u64("dflash.feed_forward_length")? as usize;
+        let n_head = need_u64("dflash.attention.head_count")? as usize;
+        let n_head_kv = match g.meta("dflash.attention.head_count_kv") {
+            Some(MetaValue::Array(a)) => a
+                .first()
+                .and_then(|v| v.as_u64())
+                .ok_or("draft: bad dflash.attention.head_count_kv")? as usize,
+            Some(v) => v.as_u64().ok_or("draft: bad dflash.attention.head_count_kv")? as usize,
+            None => return Err("draft: missing metadata 'dflash.attention.head_count_kv'".into()),
+        };
+        let head_dim = g
+            .meta_u64("dflash.attention.key_length")
+            .map(|v| v as usize)
+            .unwrap_or_else(|| n_embd / n_head);
+        let eps = g.meta_f64("dflash.attention.layer_norm_rms_epsilon").unwrap_or(1e-5) as f32;
+        let rope_theta = g.meta_f64("dflash.rope.freq_base").unwrap_or(1_000_000.0) as f32;
+        let block_size = g.meta_u64("dflash.block_size").unwrap_or(9) as usize;
+        let mask_token_id = g
+            .meta_u64("tokenizer.ggml.mask_token_id")
+            .or_else(|| g.meta_u64("dflash.mask_token_id"))
+            .unwrap_or(124893) as u32;
+        let sample_from_anchor = g
+            .meta("dflash.sample_from_anchor")
+            .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "true")))
+            .unwrap_or(true);
+        let target_layers: Vec<usize> = g
+            .meta("dflash.target_layers")
+            .and_then(|v| v.as_array())
+            .ok_or("draft: missing metadata 'dflash.target_layers'")?
+            .iter()
+            .map(|v| v.as_u64().unwrap_or(0) as usize)
+            .collect();
+        let markov = g.tensor_info("markov_w1.weight")?;
+        if markov.dims.len() < 2 {
+            return Err("draft: markov_w1.weight must be 2D [rank, vocab]".into());
+        }
+        let markov_rank = markov.dims[0] as usize;
+        let vocab = markov.dims[1] as usize;
+        let has_conf = g.tensors.contains_key("conf_proj.weight");
+
+        if n_layer == 0 || n_embd == 0 || n_head == 0 || n_head_kv == 0 || head_dim == 0 {
+            return Err("draft: degenerate architecture dimensions".into());
+        }
+        if n_embd % QK_K != 0 || n_ff % QK_K != 0 || head_dim % 2 != 0 {
+            return Err("draft: dimensions incompatible with QK_K / RoPE".into());
+        }
+        if n_head * head_dim != n_embd {
+            return Err(format!(
+                "draft: n_head*head_dim ({}*{}) != n_embd ({})",
+                n_head, head_dim, n_embd
+            ));
+        }
+        if n_head % n_head_kv != 0 {
+            return Err("draft: n_head not divisible by n_head_kv".into());
+        }
+        if target_layers.is_empty() {
+            return Err("draft: empty target_layers".into());
+        }
+        if block_size == 0 {
+            return Err("draft: block_size must be >= 1".into());
+        }
+        // Unsupported variants: fail loudly instead of mis-loading.
+        for t in ["joint_proj.weight", "markov_ctx_mix.weight", "mask_embd.weight", "d2t"] {
+            if g.tensors.contains_key(t) {
+                return Err(format!("draft: unsupported DSpark variant (tensor '{t}' present)"));
+            }
+        }
+        if let Some(true) = g
+            .meta("dflash.has_markov_context")
+            .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "true")))
+        {
+            return Err("draft: unsupported DSpark variant (has_markov_context=true)".into());
+        }
+        if let Some(v) = g.meta_u64("dflash.rope.dimension_count") {
+            if v as usize != head_dim {
+                return Err(format!("draft: partial RoPE ({v} of {head_dim}) unsupported"));
+            }
+        }
+        if let Some(true) = g
+            .meta("dflash.attention.causal")
+            .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "true")))
+        {
+            return Err("draft: causal draft attention unsupported".into());
+        }
+        Ok(Self {
+            n_layer,
+            n_embd,
+            n_ff,
+            n_head,
+            n_head_kv,
+            head_dim,
+            vocab,
+            eps,
+            rope_theta,
+            block_size,
+            markov_rank,
+            target_layers,
+            mask_token_id,
+            sample_from_anchor,
+            has_confidence_head: has_conf,
+        })
+    }
+}
+
+struct DraftLayer {
+    attn_norm: Vec<f32>,
+    wq: Mat,
+    wk: Mat,
+    wv: Mat,
+    wo: Mat,
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+    ffn_norm: Vec<f32>,
+    ffn_gate: Mat,
+    ffn_up: Mat,
+    ffn_down: Mat,
+}
+
+/// Result of one drafting pass (greedy decode of the block + Markov chain).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DraftOutput {
+    /// Draft token ids `d_0..d_{n-1}` (`n <= block_size`).
+    pub tokens: Vec<u32>,
+    /// Confidence per draft token in `(0, 1)` (`sigmoid` output); all `1.0`
+    /// when the model has no confidence head.
+    pub conf: Vec<f32>,
+}
+
+/// DSpark drafter with its feature-derived context KV cache.
+pub struct DraftModel {
+    pub config: DraftConfig,
+    pool: Pool,
+    /// Ring capacity of the feature-derived context KV cache (positions).
+    cap: usize,
+    /// Number of valid context positions `0..ctx_len`.
+    ctx_len: usize,
+    fast_gemm: bool,
+    fc: Mat,
+    /// Optional per-target-layer RMSNorm applied before `fc` (absent in LFM3).
+    fc_norm: Option<Vec<f32>>,
+    enc_norm: Vec<f32>,
+    out_norm: Vec<f32>,
+    layers: Vec<DraftLayer>,
+    markov_w1: Mat, // [vocab, rank]
+    markov_w2: Mat, // [vocab, rank]
+    markov_w2_b: Option<Vec<f32>>,
+    conf_w: Option<Vec<f32>>, // [rank + n_embd]
+    conf_b: f32,
+    inv_freq: Vec<f32>, // [head_dim / 2]
+    /// Per layer: `[n_head_kv][cap][head_dim]`, K already normed + RoPE'd.
+    kv_k: Vec<Vec<f32>>,
+    kv_v: Vec<Vec<f32>>,
+}
+
+fn load_vec(g: &Gguf, name: &str, expect_len: usize) -> Result<Vec<f32>, String> {
+    let t = g.tensor_info(name)?;
+    let ne: u64 = t.dims.iter().product();
+    if ne as usize != expect_len {
+        return Err(format!("{name}: expected {expect_len} values, got dims {:?}", t.dims));
+    }
+    let b = g.tensor_bytes(name)?;
+    let mut v = Vec::with_capacity(expect_len);
+    match t.ggml_type {
+        GGML_TYPE_F32 => {
+            if b.len() != expect_len * 4 {
+                return Err(format!("{name}: bad F32 byte length"));
+            }
+            for c in b.chunks_exact(4) {
+                v.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            }
+        }
+        GGML_TYPE_BF16 => {
+            if b.len() != expect_len * 2 {
+                return Err(format!("{name}: bad BF16 byte length"));
+            }
+            for c in b.chunks_exact(2) {
+                v.push(read_bf16(c));
+            }
+        }
+        GGML_TYPE_F16 => {
+            if b.len() != expect_len * 2 {
+                return Err(format!("{name}: bad F16 byte length"));
+            }
+            for c in b.chunks_exact(2) {
+                v.push(read_f16(c));
+            }
+        }
+        ty => return Err(format!("{name}: unsupported vector ggml type {ty}")),
+    }
+    Ok(v)
+}
+
+fn load_mat(g: &Gguf, name: &str, rows: usize, cols: usize) -> Result<Mat, String> {
+    let t = g.tensor_info(name)?;
+    if t.dims.len() < 2 || t.dims[0] as usize != cols || t.dims[1] as usize != rows {
+        return Err(format!("{name}: expected dims [{cols}, {rows}], got {:?}", t.dims));
+    }
+    if t.dims.iter().skip(2).any(|&d| d != 1) {
+        return Err(format!("{name}: expected 2D matrix, got dims {:?}", t.dims));
+    }
+    let b = g.tensor_bytes(name)?;
+    match t.ggml_type {
+        GGML_TYPE_F32 => {
+            if b.len() != rows * cols * 4 {
+                return Err(format!("{name}: bad F32 byte length"));
+            }
+            let mut v = Vec::with_capacity(rows * cols);
+            for c in b.chunks_exact(4) {
+                v.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            }
+            Ok(Mat::from_f32(rows, cols, v))
+        }
+        GGML_TYPE_Q4_K => {
+            if cols % QK_K != 0 {
+                return Err(format!("{name}: Q4_K cols {cols} not multiple of 256"));
+            }
+            Ok(Mat::from_q4k_raw(rows, cols, b))
+        }
+        GGML_TYPE_Q6_K => {
+            if cols % QK_K != 0 {
+                return Err(format!("{name}: Q6_K cols {cols} not multiple of 256"));
+            }
+            Ok(Mat::from_q6k_raw(rows, cols, b))
+        }
+        ty => Err(format!("{name}: unsupported matrix ggml type {ty} (F32/Q4_K/Q6_K only)")),
+    }
+}
+
+/// Dequantize one matrix row into `out` (exact f32).
+fn dequant_row_into(mat: &Mat, r: usize, out: &mut [f32]) {
+    assert!(r < mat.rows);
+    let cols = mat.cols;
+    assert_eq!(out.len(), cols);
+    match &mat.data {
+        MatData::F32(w) => out.copy_from_slice(&w[r * cols..(r + 1) * cols]),
+        MatData::Q4K(w) => {
+            // MatData::Q4K holds the packed 160-byte blocks (8 f16 scales,
+            // 8 f16 mins, 128 interleaved nibbles).
+            let stride = cols / QK_K * Q4_K_PACKED_BYTES;
+            let row = &w[r * stride..(r + 1) * stride];
+            for (b, blk) in row.chunks_exact(Q4_K_PACKED_BYTES).enumerate() {
+                dequant_q4k_block_opt(blk, &mut out[b * QK_K..(b + 1) * QK_K]);
+            }
+        }
+        MatData::Q6K(w) => {
+            let stride = cols / QK_K * Q6_K_BLOCK_BYTES;
+            let row = &w[r * stride..(r + 1) * stride];
+            for (b, blk) in row.chunks_exact(Q6_K_BLOCK_BYTES).enumerate() {
+                dequant_q6k_block(blk, &mut out[b * QK_K..(b + 1) * QK_K]);
+            }
+        }
+    }
+}
+
+/// Batched `y[t][rows] = W[rows, cols] * x[t][cols]` (row-major `x`, `y`).
+///
+/// `fast = true`: delegates to [`Mat::matmul`], which reads every weight row
+/// once and uses the engine's int8-activation AVX2 kernels for all `t`
+/// activation rows (Q4_K uses 8-row accumulator kernels there).
+/// `fast = false`: exact f32 reference (dequantize row once, `dot_f32` per row)
+/// — slow, used as the numerical reference in tests and debugging.
+fn matmul_rows(mat: &Mat, x: &[f32], t: usize, y: &mut [f32], pool: &Pool, fast: bool) {
+    let rows = mat.rows;
+    let cols = mat.cols;
+    if t == 0 || rows == 0 {
+        return;
+    }
+    assert_eq!(x.len(), t * cols);
+    assert_eq!(y.len(), t * rows);
+    if fast {
+        mat.matmul(x, t, y, pool);
+        return;
+    }
+    let nthreads = pool.threads().min(rows).max(1);
+    let yaddr = y.as_mut_ptr() as usize;
+    pool.run(|idx| {
+        if idx >= nthreads {
+            return;
+        }
+        let (r0, r1) = split_range(rows, nthreads, idx);
+        let yp = yaddr as *mut f32;
+        let mut wrow = vec![0f32; cols];
+        for r in r0..r1 {
+            dequant_row_into(mat, r, &mut wrow);
+            for tt in 0..t {
+                let v = dot_f32(&wrow, &x[tt * cols..(tt + 1) * cols]);
+                unsafe { *yp.add(tt * rows + r) = v };
+            }
+        }
+    });
+}
+
+#[inline]
+fn rmsnorm_into(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+    let n = x.len();
+    debug_assert_eq!(w.len(), n);
+    debug_assert_eq!(out.len(), n);
+    let mut ss = 0f32;
+    for &v in x {
+        ss += v * v;
+    }
+    let inv = 1.0 / (ss / n as f32 + eps).sqrt();
+    for i in 0..n {
+        out[i] = x[i] * inv * w[i];
+    }
+}
+
+#[inline]
+fn rmsnorm_inplace(x: &mut [f32], w: &[f32], eps: f32) {
+    let n = x.len();
+    debug_assert_eq!(w.len(), n);
+    let mut ss = 0f32;
+    for &v in x.iter() {
+        ss += v * v;
+    }
+    let inv = 1.0 / (ss / n as f32 + eps).sqrt();
+    for i in 0..n {
+        x[i] = x[i] * inv * w[i];
+    }
+}
+
+/// NeoX-style RoPE on `v` (len `head_dim`), full rotation, at absolute `pos`.
+/// `inv_freq[i] = theta^(-2i/head_dim)` for `i in 0..head_dim/2`.
+#[inline]
+fn apply_rope_neox(v: &mut [f32], inv_freq: &[f32], pos: usize) {
+    let hd = v.len();
+    let half = hd / 2;
+    debug_assert_eq!(inv_freq.len(), half);
+    for i in 0..half {
+        let angle = pos as f32 * inv_freq[i];
+        let (s, c) = angle.sin_cos();
+        let a = v[i];
+        let b = v[i + half];
+        v[i] = a * c - b * s;
+        v[i + half] = b * c + a * s;
+    }
+}
+
+#[inline]
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+fn softmax_inplace(v: &mut [f32]) {
+    if v.is_empty() {
+        return;
+    }
+    let mut m = f32::NEG_INFINITY;
+    for &x in v.iter() {
+        if x > m {
+            m = x;
+        }
+    }
+    let mut s = 0f32;
+    for x in v.iter_mut() {
+        let e = (*x - m).exp();
+        *x = e;
+        s += e;
+    }
+    let inv = 1.0 / s;
+    for x in v.iter_mut() {
+        *x *= inv;
+    }
+}
+
+impl DraftModel {
+    /// Load the drafter GGUF. `max_seq` bounds the feature-derived context KV
+    /// ring (positions `0..max_seq` are kept; older positions are dropped from
+    /// attention once the ring wraps). `threads` sizes the internal pool.
+    pub fn load(path: &Path, max_seq: usize, threads: usize) -> Result<Self, String> {
+        let t0 = std::time::Instant::now();
+        let g = Gguf::load(path)?;
+        let cfg = DraftConfig::from_gguf(&g)?;
+        let d = cfg.n_embd;
+        let hd = cfg.head_dim;
+        let kv_dim = cfg.n_head_kv * hd;
+        let n_target = cfg.target_layers.len();
+
+        let fc = load_mat(&g, "fc.weight", d, n_target * d)?;
+        let fc_norm = if g.tensors.contains_key("fc_norm.weight") {
+            Some(load_vec(&g, "fc_norm.weight", n_target * d)?)
+        } else {
+            None
+        };
+        let enc_norm = load_vec(&g, "enc.output_norm.weight", d)?;
+        let out_norm = load_vec(&g, "output_norm.weight", d)?;
+
+        let mut layers = Vec::with_capacity(cfg.n_layer);
+        for i in 0..cfg.n_layer {
+            let p = |s: &str| format!("blk.{i}.{s}");
+            let layer = DraftLayer {
+                attn_norm: load_vec(&g, &p("attn_norm.weight"), d)?,
+                wq: load_mat(&g, &p("attn_q.weight"), d, d)?,
+                wk: load_mat(&g, &p("attn_k.weight"), kv_dim, d)?,
+                wv: load_mat(&g, &p("attn_v.weight"), kv_dim, d)?,
+                wo: load_mat(&g, &p("attn_output.weight"), d, d)?,
+                q_norm: load_vec(&g, &p("attn_q_norm.weight"), hd)?,
+                k_norm: load_vec(&g, &p("attn_k_norm.weight"), hd)?,
+                ffn_norm: load_vec(&g, &p("ffn_norm.weight"), d)?,
+                ffn_gate: load_mat(&g, &p("ffn_gate.weight"), cfg.n_ff, d)?,
+                ffn_up: load_mat(&g, &p("ffn_up.weight"), cfg.n_ff, d)?,
+                ffn_down: load_mat(&g, &p("ffn_down.weight"), d, cfg.n_ff)?,
+            };
+            layers.push(layer);
+        }
+
+        let markov_w1 = load_mat(&g, "markov_w1.weight", cfg.vocab, cfg.markov_rank)?;
+        let markov_w2 = load_mat(&g, "markov_w2.weight", cfg.vocab, cfg.markov_rank)?;
+        let markov_w2_b = if g.tensors.contains_key("markov_w2.bias") {
+            Some(load_vec(&g, "markov_w2.bias", cfg.vocab)?)
+        } else {
+            None
+        };
+        let (conf_w, conf_b) = if cfg.has_confidence_head {
+            let w = load_vec(&g, "conf_proj.weight", d + cfg.markov_rank)?;
+            let b = if g.tensors.contains_key("conf_proj.bias") {
+                load_vec(&g, "conf_proj.bias", 1)?[0]
+            } else {
+                0.0
+            };
+            (Some(w), b)
+        } else {
+            (None, 0.0)
+        };
+        drop(g);
+
+        let cap = max_seq.max(1);
+        let kv_len = cfg.n_head_kv * cap * hd;
+        let mut kv_k = Vec::with_capacity(cfg.n_layer);
+        let mut kv_v = Vec::with_capacity(cfg.n_layer);
+        for _ in 0..cfg.n_layer {
+            kv_k.push(vec![0f32; kv_len]);
+            kv_v.push(vec![0f32; kv_len]);
+        }
+        let mut inv_freq = vec![0f32; hd / 2];
+        for (i, f) in inv_freq.iter_mut().enumerate() {
+            *f = 1.0 / cfg.rope_theta.powf((2 * i) as f32 / hd as f32);
+        }
+
+        let pool = Pool::new(threads.max(1));
+        eprintln!(
+            "[draft] loaded {} layers, embd {}, vocab {}, block_size {}, rank {}, target_layers {:?}, kv_cap {}, threads {} in {:.2}s",
+            cfg.n_layer, d, cfg.vocab, cfg.block_size, cfg.markov_rank, cfg.target_layers, cap, pool.threads(), t0.elapsed().as_secs_f32()
+        );
+        Ok(Self {
+            config: cfg,
+            pool,
+            cap,
+            ctx_len: 0,
+            fast_gemm: true,
+            fc,
+            fc_norm,
+            enc_norm,
+            out_norm,
+            layers,
+            markov_w1,
+            markov_w2,
+            markov_w2_b,
+            conf_w,
+            conf_b,
+            inv_freq,
+            kv_k,
+            kv_v,
+        })
+    }
+
+    /// Use the int8-activation GEMM kernels (default `true`). `false` switches
+    /// every quantized matmul to the exact f32 dequant reference path (for
+    /// numerical tests / debugging).
+    pub fn set_fast_gemm(&mut self, on: bool) {
+        self.fast_gemm = on;
+    }
+
+    pub fn fast_gemm(&self) -> bool {
+        self.fast_gemm
+    }
+
+    /// Number of committed context positions whose target features have been
+    /// injected (positions `0..ctx_len`).
+    pub fn ctx_len(&self) -> usize {
+        self.ctx_len
+    }
+
+    pub fn kv_cap(&self) -> usize {
+        self.cap
+    }
+
+    /// Number of f32 values expected per injected token row:
+    /// `target_layers.len() * n_embd`.
+    pub fn tap_width(&self) -> usize {
+        self.config.target_layers.len() * self.config.n_embd
+    }
+
+    /// Forget the whole draft context.
+    pub fn reset(&mut self) {
+        self.ctx_len = 0;
+    }
+
+    /// Logical rollback of the draft context to `n` positions (ring slots are
+    /// simply overwritten by the next `inject` at `pos0 == n`).
+    pub fn truncate(&mut self, n: usize) {
+        self.ctx_len = self.ctx_len.min(n);
+    }
+
+    /// Inject target hidden-state taps for newly committed context positions.
+    ///
+    /// * `taps`: `n_pos` rows of `tap_width()` f32 values; row `r` holds, for
+    ///   token position `pos0 + r`, the concatenation over
+    ///   `config.target_layers` (in that order) of the target residual stream
+    ///   *entering* those layers (`target_layers[k] == 0` means the token
+    ///   embedding row).
+    /// * `pos0` must equal the current `ctx_len()` (append-only). After
+    ///   verification of a block anchored at `P` with `a` accepted drafts,
+    ///   inject `a + 1` rows starting at `P` (anchor + accepted drafts); the
+    ///   trailing bonus token is the next anchor and stays out of the context.
+    pub fn inject(&mut self, taps: &[f32], pos0: usize, n_pos: usize) -> Result<(), String> {
+        let c = &self.config;
+        let d = c.n_embd;
+        let hd = c.head_dim;
+        let n_target = c.target_layers.len();
+        if taps.len() != n_pos * n_target * d {
+            return Err(format!(
+                "draft::inject: taps len {} != {} rows * {}",
+                taps.len(),
+                n_pos,
+                n_target * d
+            ));
+        }
+        if pos0 != self.ctx_len {
+            return Err(format!("draft::inject: pos0 {} != ctx_len {}", pos0, self.ctx_len));
+        }
+        if n_pos == 0 {
+            return Ok(());
+        }
+
+        // Optional per-target-layer RMSNorm before fc.
+        let mut x = taps.to_vec();
+        if let Some(fnw) = &self.fc_norm {
+            for r in 0..n_pos {
+                for k in 0..n_target {
+                    let off = (r * n_target + k) * d;
+                    rmsnorm_inplace(&mut x[off..off + d], &fnw[k * d..(k + 1) * d], c.eps);
+                }
+            }
+        }
+
+        // Feature fusion: fc -> enc.output_norm. g: [n_pos, d].
+        let mut g = vec![0f32; n_pos * d];
+        matmul_rows(&self.fc, &x, n_pos, &mut g, &self.pool, self.fast_gemm);
+        for r in 0..n_pos {
+            rmsnorm_inplace(&mut g[r * d..(r + 1) * d], &self.enc_norm, c.eps);
+        }
+
+        // Per-layer K/V projection + cache write.
+        let nkv = c.n_head_kv * hd;
+        let cap = self.cap;
+        let mut kbuf = vec![0f32; n_pos * nkv];
+        let mut vbuf = vec![0f32; n_pos * nkv];
+        for l in 0..c.n_layer {
+            let layer = &self.layers[l];
+            matmul_rows(&layer.wk, &g, n_pos, &mut kbuf, &self.pool, self.fast_gemm);
+            matmul_rows(&layer.wv, &g, n_pos, &mut vbuf, &self.pool, self.fast_gemm);
+            let inv_freq = &self.inv_freq;
+            let kc = &mut self.kv_k[l];
+            let vc = &mut self.kv_v[l];
+            for r in 0..n_pos {
+                let p = pos0 + r;
+                let slot = p % cap;
+                for kvh in 0..c.n_head_kv {
+                    let krow = &mut kbuf[r * nkv + kvh * hd..r * nkv + (kvh + 1) * hd];
+                    rmsnorm_inplace(krow, &layer.k_norm, c.eps);
+                    apply_rope_neox(krow, inv_freq, p);
+                    let dst = (kvh * cap + slot) * hd;
+                    kc[dst..dst + hd].copy_from_slice(krow);
+                    let vrow = &vbuf[r * nkv + kvh * hd..r * nkv + (kvh + 1) * hd];
+                    vc[dst..dst + hd].copy_from_slice(vrow);
+                }
+            }
+        }
+        self.ctx_len += n_pos;
+        Ok(())
+    }
+
+    /// One drafting pass: propose `n_draft` tokens (`1..=block_size`) for the
+    /// block anchored at `anchor_id` / position `pos` (`pos` must equal
+    /// `ctx_len()`). Greedy Markov decoding; also returns the confidence head
+    /// output per draft token. `token_embd` (`[vocab, n_embd]`) and `lm_head`
+    /// (`[vocab, n_embd]`) are the target's shared embedding / output matrices.
+    pub fn draft(
+        &mut self,
+        token_embd: &Mat,
+        lm_head: &Mat,
+        anchor_id: u32,
+        pos: usize,
+        n_draft: usize,
+    ) -> Result<DraftOutput, String> {
+        let c = &self.config;
+        let d = c.n_embd;
+        let hd = c.head_dim;
+        let nq = c.n_head * hd;
+        let nkv = c.n_head_kv * hd;
+        if n_draft == 0 || n_draft > c.block_size {
+            return Err(format!(
+                "draft::draft: n_draft {} out of range 1..={}",
+                n_draft, c.block_size
+            ));
+        }
+        if pos != self.ctx_len {
+            return Err(format!("draft::draft: pos {} != ctx_len {}", pos, self.ctx_len));
+        }
+        if token_embd.cols != d || lm_head.cols != d || lm_head.rows != c.vocab {
+            return Err(format!(
+                "draft::draft: shared matrices have wrong shape: token_embd [{},{}], lm_head [{},{}] (need cols {} and lm_head rows {})",
+                token_embd.rows, token_embd.cols, lm_head.rows, lm_head.cols, d, c.vocab
+            ));
+        }
+        if anchor_id as usize >= token_embd.rows || c.mask_token_id as usize >= token_embd.rows {
+            return Err("draft::draft: token id out of embedding range".into());
+        }
+
+        // sample_from_anchor = true: block = [anchor, mask x (n-1)], every slot
+        // yields a draft. false (EAGLE3-style bonus-anchor): block = [anchor,
+        // mask x n], slot 0 is a bonus slot and slots 1..=n yield the drafts.
+        let first_slot = if c.sample_from_anchor { 0 } else { 1 };
+        let n_block = n_draft + first_slot;
+
+        // Optional phase profiling: set BRR_DRAFT_PROF=1 to print one line per pass.
+        let prof = std::env::var_os("BRR_DRAFT_PROF").is_some();
+        let t_start = std::time::Instant::now();
+
+        // 1. Block embeddings (raw target token_embd rows, no norm/scale).
+        let mut cur = vec![0f32; n_block * d];
+        for i in 0..n_block {
+            let id = if i == 0 { anchor_id } else { c.mask_token_id } as usize;
+            dequant_row_into(token_embd, id, &mut cur[i * d..(i + 1) * d]);
+        }
+        let t_embed = t_start.elapsed();
+
+        // 2. Draft backbone.
+        let scale = 1.0 / (hd as f32).sqrt();
+        let nrep = c.n_head / c.n_head_kv;
+        let cap = self.cap;
+        let ctx_lo = self.ctx_len.saturating_sub(cap);
+        let n_ctx = self.ctx_len - ctx_lo;
+        for l in 0..c.n_layer {
+            let layer = &self.layers[l];
+
+            // pre-attn norm + q/k/v projections
+            let mut h = vec![0f32; n_block * d];
+            for i in 0..n_block {
+                rmsnorm_into(&cur[i * d..(i + 1) * d], &layer.attn_norm, c.eps, &mut h[i * d..(i + 1) * d]);
+            }
+            let mut q = vec![0f32; n_block * nq];
+            let mut k = vec![0f32; n_block * nkv];
+            let mut v = vec![0f32; n_block * nkv];
+            matmul_rows(&layer.wq, &h, n_block, &mut q, &self.pool, self.fast_gemm);
+            matmul_rows(&layer.wk, &h, n_block, &mut k, &self.pool, self.fast_gemm);
+            matmul_rows(&layer.wv, &h, n_block, &mut v, &self.pool, self.fast_gemm);
+
+            // per-head q/k RMSNorm + full NeoX RoPE at pos+i
+            for i in 0..n_block {
+                let p = pos + i;
+                for hh in 0..c.n_head {
+                    let qh = &mut q[i * nq + hh * hd..i * nq + (hh + 1) * hd];
+                    rmsnorm_inplace(qh, &layer.q_norm, c.eps);
+                    apply_rope_neox(qh, &self.inv_freq, p);
+                }
+                for kvh in 0..c.n_head_kv {
+                    let kh = &mut k[i * nkv + kvh * hd..i * nkv + (kvh + 1) * hd];
+                    rmsnorm_inplace(kh, &layer.k_norm, c.eps);
+                    apply_rope_neox(kh, &self.inv_freq, p);
+                }
+            }
+
+            // Non-causal attention over [context 0..ctx_len) + whole block.
+            let kc = &self.kv_k[l];
+            let vc = &self.kv_v[l];
+            let mut attn = vec![0f32; n_block * nq];
+            let mut scores = vec![0f32; n_ctx + n_block];
+            for i in 0..n_block {
+                for hh in 0..c.n_head {
+                    let kvh = hh / nrep;
+                    let qh = &q[i * nq + hh * hd..i * nq + (hh + 1) * hd];
+                    let kb = kvh * cap * hd;
+                    let mut ns = 0usize;
+                    for j in ctx_lo..self.ctx_len {
+                        let slot = j % cap;
+                        let kj = &kc[kb + slot * hd..kb + (slot + 1) * hd];
+                        scores[ns] = dot_f32(qh, kj) * scale;
+                        ns += 1;
+                    }
+                    for i2 in 0..n_block {
+                        let kj = &k[i2 * nkv + kvh * hd..i2 * nkv + (kvh + 1) * hd];
+                        scores[ns] = dot_f32(qh, kj) * scale;
+                        ns += 1;
+                    }
+                    softmax_inplace(&mut scores[..ns]);
+                    let outh = &mut attn[i * nq + hh * hd..i * nq + (hh + 1) * hd];
+                    let mut si = 0usize;
+                    for j in ctx_lo..self.ctx_len {
+                        let w = scores[si];
+                        si += 1;
+                        let slot = j % cap;
+                        let vj = &vc[kb + slot * hd..kb + (slot + 1) * hd];
+                        for x in 0..hd {
+                            outh[x] += w * vj[x];
+                        }
+                    }
+                    for i2 in 0..n_block {
+                        let w = scores[si];
+                        si += 1;
+                        let vj = &v[i2 * nkv + kvh * hd..i2 * nkv + (kvh + 1) * hd];
+                        for x in 0..hd {
+                            outh[x] += w * vj[x];
+                        }
+                    }
+                }
+            }
+
+            // output projection + residual
+            let mut op = vec![0f32; n_block * d];
+            matmul_rows(&layer.wo, &attn, n_block, &mut op, &self.pool, self.fast_gemm);
+            for (x, y) in cur.iter_mut().zip(op.iter()) {
+                *x += *y;
+            }
+
+            // FFN: pre-norm -> silu(gate) * up -> down + residual
+            let mut h2 = vec![0f32; n_block * d];
+            for i in 0..n_block {
+                rmsnorm_into(&cur[i * d..(i + 1) * d], &layer.ffn_norm, c.eps, &mut h2[i * d..(i + 1) * d]);
+            }
+            let nf = c.n_ff;
+            let mut gate = vec![0f32; n_block * nf];
+            let mut up = vec![0f32; n_block * nf];
+            matmul_rows(&layer.ffn_gate, &h2, n_block, &mut gate, &self.pool, self.fast_gemm);
+            matmul_rows(&layer.ffn_up, &h2, n_block, &mut up, &self.pool, self.fast_gemm);
+            for i in 0..n_block * nf {
+                let g = gate[i];
+                gate[i] = (g / (1.0 + (-g).exp())) * up[i];
+            }
+            let mut down = vec![0f32; n_block * d];
+            matmul_rows(&layer.ffn_down, &gate, n_block, &mut down, &self.pool, self.fast_gemm);
+            for (x, y) in cur.iter_mut().zip(down.iter()) {
+                *x += *y;
+            }
+        }
+
+        let t_layers = t_start.elapsed();
+
+        // 3. Final norm for every block slot.
+        let mut hfin = vec![0f32; n_block * d];
+        for i in 0..n_block {
+            rmsnorm_into(&cur[i * d..(i + 1) * d], &self.out_norm, c.eps, &mut hfin[i * d..(i + 1) * d]);
+        }
+        let t_norm = t_start.elapsed();
+
+        // 4. Shared LM head on the draft-yielding slots -> base logits [n_draft, vocab].
+        let vocab = c.vocab;
+        let mut base = vec![0f32; n_draft * vocab];
+        {
+            let hsel = &hfin[first_slot * d..(first_slot + n_draft) * d];
+            matmul_rows(lm_head, hsel, n_draft, &mut base, &self.pool, self.fast_gemm);
+        }
+        let t_lm = t_start.elapsed();
+
+        // 5. Greedy Markov chain (+ confidence head).
+        let mut tokens = Vec::with_capacity(n_draft);
+        let mut conf = Vec::with_capacity(n_draft);
+        let mut prev = anchor_id;
+        let mut m = vec![0f32; c.markov_rank];
+        let mut bias = vec![0f32; vocab];
+        for k in 0..n_draft {
+            let slot = k + first_slot;
+            // m = markov_w1[prev]
+            if prev as usize >= c.vocab {
+                return Err("draft::draft: prev token out of vocab range".into());
+            }
+            dequant_row_into(&self.markov_w1, prev as usize, &mut m);
+            // bias = markov_w2 * m (+ optional bias)
+            self.markov_w2.matvec(&m, &mut bias, &self.pool);
+            if let Some(b) = &self.markov_w2_b {
+                for vi in 0..vocab {
+                    bias[vi] += b[vi];
+                }
+            }
+            // argmax(base_k + bias)
+            let base_k = &base[k * vocab..(k + 1) * vocab];
+            let mut best = 0usize;
+            let mut best_v = f32::NEG_INFINITY;
+            for vi in 0..vocab {
+                let z = base_k[vi] + bias[vi];
+                if z > best_v {
+                    best_v = z;
+                    best = vi;
+                }
+            }
+            // confidence = sigmoid(w . [h_final(slot) ; m] + b)
+            let cf = if let Some(cw) = &self.conf_w {
+                let hk = &hfin[slot * d..(slot + 1) * d];
+                let s = self.conf_b
+                    + dot_f32(&cw[..d], hk)
+                    + dot_f32(&cw[d..d + c.markov_rank], &m);
+                sigmoid(s)
+            } else {
+                1.0
+            };
+            tokens.push(best as u32);
+            conf.push(cf);
+            prev = best as u32;
+        }
+        if prof {
+            let t_end = t_start.elapsed();
+            eprintln!(
+                "[draft prof] n={} fast={} total {:.1} ms: embed {:.1}, layers {:.1}, norm {:.1}, lm_head {:.1}, markov {:.1}",
+                n_draft,
+                self.fast_gemm,
+                t_end.as_secs_f32() * 1e3,
+                t_embed.as_secs_f32() * 1e3,
+                (t_layers - t_embed).as_secs_f32() * 1e3,
+                (t_norm - t_layers).as_secs_f32() * 1e3,
+                (t_lm - t_norm).as_secs_f32() * 1e3,
+                (t_end - t_lm).as_secs_f32() * 1e3
+            );
+        }
+        Ok(DraftOutput { tokens, conf })
+    }
+}
+
+/// Exact greedy verification of a draft block.
+///
+/// `target_next[i]` is the target model's greedy next token at verification row
+/// `i` (`0..=draft.len()`), where target row 0 is the anchor token and row `i`
+/// (`i >= 1`) is `draft[i-1]`. Returns `(accepted, ids)`:
+/// * `accepted` = number of leading draft tokens that match the target argmax,
+/// * `ids` = accepted drafts followed by the target's own next token (the
+///   bonus / correction token). `ids.len() == accepted + 1`.
+///
+/// After a verified block anchored at position `P`: `ids[..accepted]` are the
+/// drafts that become committed context at `P+1..=P+accepted`, `ids.last()` is
+/// the new anchor at position `P + accepted + 1`, and the target context should
+/// be rewound to `P + accepted + 1`. The context rows to inject into the
+/// drafter are rows `0..=accepted` starting at `P` (anchor + accepted drafts).
+pub fn greedy_verify(draft: &[u32], target_next: &[u32]) -> (usize, Vec<u32>) {
+    assert_eq!(target_next.len(), draft.len() + 1, "need one target row per draft token + bonus row");
+    let mut accepted = 0usize;
+    while accepted < draft.len() && draft[accepted] == target_next[accepted] {
+        accepted += 1;
+    }
+    let mut ids = Vec::with_capacity(accepted + 1);
+    ids.extend_from_slice(&draft[..accepted]);
+    ids.push(target_next[accepted]);
+    (accepted, ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn greedy_verify_partial_and_full() {
+        // First mismatch at index 0: no drafts accepted, bonus = target argmax.
+        let (a, ids) = greedy_verify(&[5, 6, 7], &[9, 1, 2, 3]);
+        assert_eq!(a, 0);
+        assert_eq!(ids, vec![9]);
+        // Mismatch at index 2.
+        let (a, ids) = greedy_verify(&[5, 6, 7], &[5, 6, 9, 1]);
+        assert_eq!(a, 2);
+        assert_eq!(ids, vec![5, 6, 9]);
+        // All drafts accepted: bonus comes from the last target row.
+        let (a, ids) = greedy_verify(&[5, 6, 7], &[5, 6, 7, 4]);
+        assert_eq!(a, 3);
+        assert_eq!(ids, vec![5, 6, 7, 4]);
+    }
+
+    #[test]
+    fn rope_neox_matches_reference_formula() {
+        // For i < half, pair (v[i], v[i+half]) is rotated by pos * theta^(-2i/hd).
+        let hd = 8usize;
+        let theta = 1_000_000.0f32;
+        let inv: Vec<f32> = (0..hd / 2).map(|i| 1.0 / theta.powf((2 * i) as f32 / hd as f32)).collect();
+        let mut v = vec![0.3f32, -1.2, 0.7, 2.0, 0.5, 0.25, -0.9, 1.5];
+        let orig = v.clone();
+        apply_rope_neox(&mut v, &inv, 7);
+        for i in 0..hd / 2 {
+            let ang = 7.0f32 * inv[i];
+            let (s, c) = ang.sin_cos();
+            let a = orig[i];
+            let b = orig[i + hd / 2];
+            assert!((v[i] - (a * c - b * s)).abs() < 1e-6);
+            assert!((v[i + hd / 2] - (b * c + a * s)).abs() < 1e-6);
+        }
+        // Round-trip at pos 0 is identity.
+        let mut w = orig.clone();
+        apply_rope_neox(&mut w, &inv, 0);
+        for i in 0..hd {
+            assert!((w[i] - orig[i]).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn rmsnorm_basic() {
+        let x = [1.0f32, 2.0, 3.0, 4.0];
+        let w = [1.0f32; 4];
+        let mut out = [0f32; 4];
+        rmsnorm_into(&x, &w, 1e-6, &mut out);
+        // mean square = 7.5
+        let inv = 1.0 / (7.5f32 + 1e-6).sqrt();
+        for i in 0..4 {
+            assert!((out[i] - x[i] * inv).abs() < 1e-6);
+        }
+    }
+
+    /// Deterministic synthetic target-feature rows (broadcast over 5 layers).
+    fn synth_taps(n_pos: usize, n_target: usize, d: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let mut out = vec![0f32; n_pos * n_target * d];
+        for (i, v) in out.iter_mut().enumerate() {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((s >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0;
+            let layer = (i / d) % n_target;
+            *v = u * (0.5 + 0.1 * layer as f32);
+        }
+        out
+    }
+
+    /// Integration test against the real drafter GGUF. Skipped unless
+    /// `BRR_DSPARK_GGUF` points to `LFM3-VL-2B-DSpark-Q4_K_M.gguf`; the target
+    /// token_embd matrix is taken from `BRR_TARGET_GGUF` (default
+    /// `$HOME/brr-models/LFM3-VL-2B-Q4_K_M.gguf`).
+    #[test]
+    fn real_gguf_dspark_smoke() {
+        let path = match std::env::var("BRR_DSPARK_GGUF") {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let target_path = std::env::var("BRR_TARGET_GGUF").unwrap_or_else(|_| {
+            format!("{}/brr-models/LFM3-VL-2B-Q4_K_M.gguf", std::env::var("HOME").unwrap_or_default())
+        });
+        let mut draft = DraftModel::load(Path::new(&path), 64, 4).expect("load drafter");
+        let c = draft.config.clone();
+        assert_eq!(c.n_layer, 5);
+        assert_eq!(c.n_embd, 2048);
+        assert_eq!(c.n_head, 16);
+        assert_eq!(c.n_head_kv, 4);
+        assert_eq!(c.head_dim, 128);
+        assert_eq!(c.block_size, 9);
+        assert_eq!(c.markov_rank, 256);
+        assert_eq!(c.vocab, 128000);
+        assert_eq!(c.target_layers, vec![3, 7, 11, 19, 23]);
+        assert!(c.sample_from_anchor);
+        assert!(c.has_confidence_head);
+        assert_eq!(c.mask_token_id, 124893);
+
+        // Shared target matrices (token_embd is tied LM head, Q6_K [128000, 2048]).
+        let mg = Gguf::load(Path::new(&target_path)).expect("load target gguf");
+        let token_embd = load_mat(&mg, "token_embd.weight", 128000, 2048).expect("token_embd");
+        drop(mg);
+
+        // Context of 3 synthetic positions.
+        let taps = synth_taps(3, c.target_layers.len(), c.n_embd, 7);
+        draft.inject(&taps, 0, 3).expect("inject 3");
+        assert_eq!(draft.ctx_len(), 3);
+        // Position mismatch must fail.
+        assert!(draft.draft(&token_embd, &token_embd, 42, 2, 9).is_err());
+        assert!(draft.draft(&token_embd, &token_embd, 42, 3, 10).is_err());
+
+        // Draft block anchored at pos 3 (anchor token 42).
+        let t0 = std::time::Instant::now();
+        let out_fast = draft.draft(&token_embd, &token_embd, 42, 3, 9).expect("draft fast");
+        let fast_ms = t0.elapsed().as_secs_f32() * 1e3;
+        assert_eq!(out_fast.tokens.len(), 9);
+        assert_eq!(out_fast.conf.len(), 9);
+        for &t in &out_fast.tokens {
+            assert!((t as usize) < c.vocab);
+        }
+        for &p in &out_fast.conf {
+            assert!(p > 0.0 && p < 1.0, "confidence {p} out of range");
+        }
+        eprintln!(
+            "[draft test] fast: {:.1} ms, tokens {:?}, conf {:?}",
+            fast_ms,
+            out_fast.tokens,
+            out_fast.conf.iter().map(|p| (p * 1000.0).round() / 1000.0).collect::<Vec<_>>()
+        );
+
+        // Deterministic: a second identical pass returns identical output.
+        let out_fast2 = draft.draft(&token_embd, &token_embd, 42, 3, 9).expect("draft fast 2");
+        assert_eq!(out_fast, out_fast2);
+        // Drafting must not mutate the context.
+        assert_eq!(draft.ctx_len(), 3);
+
+        // Exact f32 reference path: compare with the fast int8 path.
+        draft.set_fast_gemm(false);
+        let t0 = std::time::Instant::now();
+        let out_ref = draft.draft(&token_embd, &token_embd, 42, 3, 9).expect("draft ref");
+        let ref_ms = t0.elapsed().as_secs_f32() * 1e3;
+        draft.set_fast_gemm(true);
+        let same = out_fast.tokens.iter().zip(&out_ref.tokens).filter(|(a, b)| a == b).count();
+        let max_dconf = out_fast
+            .conf
+            .iter()
+            .zip(&out_ref.conf)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        eprintln!(
+            "[draft test] ref: {:.1} ms, tokens {:?}, agreeing {}/9, max |dconf| {:.4}",
+            ref_ms, out_ref.tokens, same, max_dconf
+        );
+        assert!(same >= 7, "fast and f32 paths disagree on too many draft tokens: {same}/9");
+        assert!(max_dconf < 0.05, "confidence gap too large: {max_dconf}");
+
+        // Append 2 more positions, rollback to 4, append 1 -> ctx_len 5.
+        let taps2 = synth_taps(2, c.target_layers.len(), c.n_embd, 11);
+        draft.inject(&taps2, 3, 2).expect("inject 2");
+        assert_eq!(draft.ctx_len(), 5);
+        draft.truncate(4);
+        assert_eq!(draft.ctx_len(), 4);
+        let taps3 = synth_taps(1, c.target_layers.len(), c.n_embd, 13);
+        draft.inject(&taps3, 4, 1).expect("inject 1");
+        assert_eq!(draft.ctx_len(), 5);
+        assert!(draft.inject(&taps3, 0, 1).is_err(), "append-only inject");
+        let out5 = draft.draft(&token_embd, &token_embd, 7, 5, 5).expect("draft 5");
+        assert_eq!(out5.tokens.len(), 5);
+    }
+}

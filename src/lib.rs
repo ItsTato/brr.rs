@@ -3,6 +3,7 @@
 //! transformer runtime, vision encoder and sampling are all implemented here.
 
 pub mod chat;
+pub mod draft;
 pub mod gguf;
 pub mod image;
 pub mod kernels;
