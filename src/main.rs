@@ -1,6 +1,7 @@
 //! brr command line interface: single-turn chat / raw completion / benchmark.
 
 use brr::chat::{self, ChatMessage, ChatOptions};
+use brr::draft::{greedy_verify, DraftModel};
 use brr::image::{self, RgbImage};
 use brr::model::{Config, Model};
 use brr::sampler::{Sampler, SamplerConfig};
@@ -14,6 +15,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 struct Common {
     model: PathBuf,
     mmproj: Option<PathBuf>,
+    draft: Option<PathBuf>,
     prompt: Option<String>,
     system: Option<String>,
     default_system: bool,
@@ -84,6 +86,7 @@ impl Default for Common {
         Self {
             model: PathBuf::new(),
             mmproj: None,
+            draft: None,
             prompt: None,
             system: None,
             default_system: false,
@@ -127,6 +130,7 @@ USAGE:
 COMMON OPTIONS:
     --model <path>            Language model GGUF (required)
     --mmproj <path>           Vision projector GGUF (required for --image)
+    --draft <path>            DSpark drafter GGUF for speculative decoding (greedy only)
     --prompt <text>           User prompt (chat mode) or raw text (--raw)
     --system <text>           Optional system message
     --default-system          Use Liquid's default system message
@@ -186,6 +190,7 @@ fn parse_common(args: &[String]) -> Result<Common, String> {
         match key.as_str() {
             "--model" | "-m" => c.model = PathBuf::from(val(&mut i)?),
             "--mmproj" => c.mmproj = Some(PathBuf::from(val(&mut i)?)),
+            "--draft" => c.draft = Some(PathBuf::from(val(&mut i)?)),
             "--prompt" | "-p" => c.prompt = Some(val(&mut i)?),
             "--system" => c.system = Some(val(&mut i)?),
             "--default-system" => c.default_system = true,
@@ -369,6 +374,127 @@ fn build_embeddings(model: &Model, p: &PromptInfo, tok: &Tokenizer) -> Vec<f32> 
     emb
 }
 
+/// Speculative decoding is exact only for greedy argmax verification;
+/// repetition penalty != 1.0 would change the target argmax per token, so
+/// those configurations fall back to plain decoding.
+fn spec_eligible(c: &Common) -> bool {
+    let greedy = c.greedy || !(c.temperature > 0.0) || !c.temperature.is_finite();
+    greedy && c.repetition_penalty == 1.0
+}
+
+fn draft_n() -> usize {
+    std::env::var("BRR_DRAFT_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5)
+        .clamp(1, 9)
+}
+
+fn draft_pmin() -> f32 {
+    std::env::var("BRR_DRAFT_PMIN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.0)
+}
+
+/// One speculative-decoding session: owns the target/draft borrows and the
+/// round statistics. Invariant at `step` entry: `model.pos ==
+/// draft.ctx_len() == P`, and `anchor` is the last emitted token, not yet
+/// fed to either model (its position is P).
+struct SpecGen<'a> {
+    model: &'a mut Model,
+    draft: &'a mut DraftModel,
+    tap_layers: Vec<usize>,
+    rounds: u64,
+    drafted: u64,
+    accepted: u64,
+}
+
+impl<'a> SpecGen<'a> {
+    fn new(model: &'a mut Model, draft: &'a mut DraftModel) -> Self {
+        let tap_layers = draft.config.target_layers.clone();
+        Self { model, draft, tap_layers, rounds: 0, drafted: 0, accepted: 0 }
+    }
+
+    /// One round: draft up to n tokens for `anchor` at the current
+    /// position, verify with one batched target forward, roll back to the
+    /// accepted prefix + bonus, and inject the committed taps. Returns the
+    /// token ids to emit (accepted drafts plus the bonus token; may exceed
+    /// the caller's remaining budget, which truncates).
+    fn step(&mut self, anchor: u32) -> Result<Vec<u32>, String> {
+        let p = self.model.pos;
+        debug_assert_eq!(p, self.draft.ctx_len());
+        let room = self.model.max_seq.saturating_sub(p + 1);
+        let nd = draft_n().min(self.draft.config.block_size).min(room);
+        if nd == 0 {
+            return Ok(Vec::new());
+        }
+        let outd = self.draft.draft(self.model.token_embd(), self.model.token_embd(), anchor, p, nd)?;
+        let pmin = draft_pmin();
+        let d = if pmin > 0.0 {
+            outd.tokens
+                .iter()
+                .zip(&outd.conf)
+                .take_while(|(_, cf)| **cf >= pmin)
+                .count()
+                .max(1)
+                .min(nd)
+        } else {
+            nd
+        };
+        self.drafted += d as u64;
+        let mut verify_in = vec![anchor];
+        verify_in.extend_from_slice(&outd.tokens[..d]);
+        let vo = self.model.forward_verify(&verify_in, &self.tap_layers);
+        let (accepted, ids) = greedy_verify(&outd.tokens[..d], &vo.argmax_all);
+        self.rounds += 1;
+        self.accepted += accepted as u64;
+        let snap = vo.conv_snap.as_ref().expect("verify captures conv snapshot");
+        self.model.rollback_to(p + ids.len(), snap, ids.len());
+        let tw = self.draft.tap_width();
+        self.draft.inject(&vo.taps[..ids.len() * tw], p, ids.len())?;
+        Ok(ids)
+    }
+
+    fn stats_line(&self) -> String {
+        let per_round = if self.rounds > 0 {
+            (self.accepted + self.rounds) as f64 / self.rounds as f64
+        } else {
+            0.0
+        };
+        format!(
+            "[brr] spec: rounds={} drafted={} accepted={} ({:.2} tok/round)",
+            self.rounds, self.drafted, self.accepted, per_round
+        )
+    }
+}
+
+/// Load the drafter when requested and eligible; warn and disable otherwise.
+fn load_draft(c: &Common, max_seq: usize) -> Result<Option<DraftModel>, String> {
+    match &c.draft {
+        None => Ok(None),
+        Some(p) => {
+            if !spec_eligible(c) {
+                eprintln!("[brr] warning: --draft needs greedy sampling with --repeat-penalty 1.0; using plain decoding");
+                return Ok(None);
+            }
+            Ok(Some(DraftModel::load(p, max_seq.min(4096), c.threads)?))
+        }
+    }
+}
+
+fn stream_print(tok: &Tokenizer, generated: &[u32], printed_len: &mut usize, shown: &mut String, quiet: bool, json: bool) {
+    if !json && !quiet {
+        let text_now = tok.decode(generated, true);
+        if text_now.len() > *printed_len && text_now.starts_with(shown.as_str()) {
+            print!("{}", &text_now[*printed_len..]);
+            let _ = std::io::stdout().flush();
+            *printed_len = text_now.len();
+            *shown = text_now;
+        }
+    }
+}
+
 fn sampler_config(c: &Common) -> SamplerConfig {
     SamplerConfig {
         temperature: c.temperature,
@@ -463,6 +589,7 @@ fn cmd_run(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) -> Resu
     let load0 = std::time::Instant::now();
     let mut model = Model::load(&lm_path, max_seq, c.threads)?;
     let load_s = load0.elapsed().as_secs_f64();
+    let mut draft_model = load_draft(c, max_seq)?;
     let emb = build_embeddings(&model, &pinfo, tok);
 
     // Stops: model EOS, <|im_end|>, <|endoftext|>, plus explicit ids.
@@ -483,38 +610,75 @@ fn cmd_run(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) -> Resu
     let mut shown = String::new();
 
     let t_prefill = std::time::Instant::now();
-    let mut logits = model.forward_embeddings(&emb, pinfo.prompt_ids.len());
+    let mut logits = if let Some(dm) = draft_model.as_mut() {
+        let tl = dm.config.target_layers.clone();
+        let (lg, taps) = model.prefill_taps(&emb, pinfo.prompt_ids.len(), &tl);
+        dm.inject(&taps, 0, pinfo.prompt_ids.len())?;
+        lg
+    } else {
+        model.forward_embeddings(&emb, pinfo.prompt_ids.len())
+    };
     let prefill_s = t_prefill.elapsed().as_secs_f64();
     let ttft0 = t_prefill;
     let mut first_token_s = None;
     let mut decode_s = 0f64;
     let mut stop_reason = "length";
-    for step in 0..c.max_tokens {
-        let td = std::time::Instant::now();
-        let next = sampler.sample(&mut logits, &all_ids);
-        if stops.contains(&next) {
+    if draft_model.is_some() {
+        // Speculative (DSpark) path: first token from prefill logits, then
+        // draft/verify rounds. Greedy eligibility was checked at load.
+        let first = sampler.sample(&mut logits, &all_ids);
+        if stops.contains(&first) {
             stop_reason = "stop";
-            break;
-        }
-        generated.push(next);
-        all_ids.push(next);
-        if first_token_s.is_none() {
+        } else {
+            generated.push(first);
+            all_ids.push(first);
             first_token_s = Some(ttft0.elapsed().as_secs_f64());
-        }
-        if !c.json && !c.quiet {
-            let text_now = tok.decode(&generated, true);
-            if text_now.len() > printed_len && text_now.starts_with(&shown) {
-                print!("{}", &text_now[printed_len..]);
-                let _ = std::io::stdout().flush();
-                printed_len = text_now.len();
-                shown = text_now;
+            stream_print(tok, &generated, &mut printed_len, &mut shown, c.quiet, c.json);
+            let mut anchor = first;
+            let mut spec = SpecGen::new(&mut model, draft_model.as_mut().unwrap());
+            'spec_loop: while generated.len() < c.max_tokens {
+                let td = std::time::Instant::now();
+                let ids = spec.step(anchor)?;
+                decode_s += td.elapsed().as_secs_f64();
+                if ids.is_empty() {
+                    break 'spec_loop;
+                }
+                for id in ids {
+                    if generated.len() >= c.max_tokens {
+                        break 'spec_loop;
+                    }
+                    if stops.contains(&id) {
+                        stop_reason = "stop";
+                        break 'spec_loop;
+                    }
+                    generated.push(id);
+                    all_ids.push(id);
+                    anchor = id;
+                    stream_print(tok, &generated, &mut printed_len, &mut shown, c.quiet, c.json);
+                }
             }
+            eprintln!("{}", spec.stats_line());
         }
-        if step + 1 >= c.max_tokens {
-            break;
+    } else {
+        for step in 0..c.max_tokens {
+            let td = std::time::Instant::now();
+            let next = sampler.sample(&mut logits, &all_ids);
+            if stops.contains(&next) {
+                stop_reason = "stop";
+                break;
+            }
+            generated.push(next);
+            all_ids.push(next);
+            if first_token_s.is_none() {
+                first_token_s = Some(ttft0.elapsed().as_secs_f64());
+            }
+            stream_print(tok, &generated, &mut printed_len, &mut shown, c.quiet, c.json);
+            if step + 1 >= c.max_tokens {
+                break;
+            }
+            logits = model.decode_one(next);
+            decode_s += td.elapsed().as_secs_f64();
         }
-        logits = model.decode_one(next);
-        decode_s += td.elapsed().as_secs_f64();
     }
     if !c.json && !c.quiet {
         println!();
@@ -589,6 +753,7 @@ fn cmd_bench(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) -> Re
     let load0 = std::time::Instant::now();
     let mut model = Model::load(&c.model, max_seq, c.threads)?;
     let load_s = load0.elapsed().as_secs_f64();
+    let mut draft_model = load_draft(c, max_seq)?;
     let emb = build_embeddings(&model, &pinfo, tok);
     let mut stops = vec![model.config.eos_id];
     for t in ["<|im_end|>", "<|endoftext|>"] {
@@ -603,28 +768,71 @@ fn cmd_bench(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) -> Re
     let total_runs = c.warmup + c.runs;
     for r in 0..total_runs {
         model.reset();
+        if let Some(dm) = draft_model.as_mut() {
+            dm.reset();
+        }
         let mut sampler = Sampler::new(sampler_config(c));
         let mut all_ids = pinfo.prompt_ids.clone();
         let mut gen = 0usize;
         let tp = std::time::Instant::now();
-        let mut logits = model.forward_embeddings(&emb, pinfo.prompt_ids.len());
+        let mut logits = if let Some(dm) = draft_model.as_mut() {
+            let tl = dm.config.target_layers.clone();
+            let (lg, taps) = model.prefill_taps(&emb, pinfo.prompt_ids.len(), &tl);
+            dm.inject(&taps, 0, pinfo.prompt_ids.len())?;
+            lg
+        } else {
+            model.forward_embeddings(&emb, pinfo.prompt_ids.len())
+        };
         let prefill_s = tp.elapsed().as_secs_f64();
         let mut decode_s = 0f64;
         let mut reason = "length";
-        for step in 0..c.max_tokens {
-            let next = sampler.sample(&mut logits, &all_ids);
-            if !c.ignore_eos && stops.contains(&next) {
+        if draft_model.is_some() {
+            let first = sampler.sample(&mut logits, &all_ids);
+            if !c.ignore_eos && stops.contains(&first) {
                 reason = "stop";
-                break;
+            } else {
+                gen += 1;
+                all_ids.push(first);
+                let mut anchor = first;
+                let mut spec = SpecGen::new(&mut model, draft_model.as_mut().unwrap());
+                'spec_bench: while gen < c.max_tokens {
+                    let td = std::time::Instant::now();
+                    let ids = spec.step(anchor)?;
+                    decode_s += td.elapsed().as_secs_f64();
+                    if ids.is_empty() {
+                        break 'spec_bench;
+                    }
+                    for id in ids {
+                        if gen >= c.max_tokens {
+                            break 'spec_bench;
+                        }
+                        if !c.ignore_eos && stops.contains(&id) {
+                            reason = "stop";
+                            break 'spec_bench;
+                        }
+                        gen += 1;
+                        all_ids.push(id);
+                        anchor = id;
+                    }
+                }
+                eprintln!("{}", spec.stats_line());
             }
-            gen += 1;
-            all_ids.push(next);
-            if step + 1 >= c.max_tokens {
-                break;
+        } else {
+            for step in 0..c.max_tokens {
+                let next = sampler.sample(&mut logits, &all_ids);
+                if !c.ignore_eos && stops.contains(&next) {
+                    reason = "stop";
+                    break;
+                }
+                gen += 1;
+                all_ids.push(next);
+                if step + 1 >= c.max_tokens {
+                    break;
+                }
+                let td = std::time::Instant::now();
+                logits = model.decode_one(next);
+                decode_s += td.elapsed().as_secs_f64();
             }
-            let td = std::time::Instant::now();
-            logits = model.decode_one(next);
-            decode_s += td.elapsed().as_secs_f64();
         }
         if std::env::var_os("BRR_PROFILE").is_some() {
             let names = ["conv_in", "conv_out", "qkv_gate", "attn", "o_proj", "ffn_gate_up", "ffn_down", "lm_head"];

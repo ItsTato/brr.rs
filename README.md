@@ -50,6 +50,10 @@ brr run --model model.gguf --mmproj mmproj.gguf --image validation/images/shapes
 brr bench --model model.gguf --tokens 512 --max-tokens 64 --runs 2 --warmup 1 \
   --greedy --repeat-penalty 1.0 --ignore-eos --threads 4
 
+# Speculative decoding with the DSpark drafter (greedy, repeat-penalty 1.0 only)
+brr run --model model.gguf --draft LFM3-VL-2B-DSpark-Q4_K_M.gguf \
+  --prompt "Count from 1 to 60, separated by commas." --max-tokens 64 --greedy --repeat-penalty 1.0
+
 # Model inspection
 brr info --model model.gguf --mmproj mmproj.gguf [--json]
 ```

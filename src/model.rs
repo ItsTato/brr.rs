@@ -168,6 +168,29 @@ struct ConvState {
     hist: Vec<f32>,
 }
 
+/// Short-conv state captured during a speculative verify forward, for
+/// rollback after partial acceptance (see `Model::rollback_to`).
+pub struct ConvSnap {
+    /// Per-conv-layer `[K-1][D]` histories before the forward (layer order).
+    pub pre_hist: Vec<Vec<f32>>,
+    /// Per-token gated rows: `[n_conv][t][D]`.
+    pub gated: Vec<f32>,
+    pub n_conv: usize,
+    pub t: usize,
+}
+
+/// Output of `Model::forward_embeddings_ex`.
+pub struct ForwardExOut {
+    /// Logits of the last row.
+    pub logits: Vec<f32>,
+    /// Per-row argmax over the LM head (only when all_logits was set).
+    pub argmax_all: Vec<u32>,
+    /// Target taps `[t][n_tap * D]` (empty unless tap_layers was non-empty).
+    pub taps: Vec<f32>,
+    /// Conv snapshot (only when capture_conv was set).
+    pub conv_snap: Option<ConvSnap>,
+}
+
 pub struct Model {
     pub config: Config,
     token_embd: Mat, // [vocab, D] (tied LM head)
@@ -387,6 +410,12 @@ impl Model {
         }
     }
 
+    /// The tied token embedding / LM head matrix (shared with the DSpark
+    /// drafter when speculative decoding is used).
+    pub fn token_embd(&self) -> &Mat {
+        &self.token_embd
+    }
+
     /// Look up a token row from the tied embedding matrix into `out` (len D).
     pub fn embed_token(&self, id: u32, out: &mut [f32]) {
         assert_eq!(out.len(), self.config.n_embd);
@@ -406,6 +435,61 @@ impl Model {
     /// Run the transformer over `t` input embeddings (`[t, D]`), appending to
     /// the caches at `self.pos`, and return logits for the last position.
     pub fn forward_embeddings(&mut self, input: &[f32], t: usize) -> Vec<f32> {
+        self.forward_embeddings_ex(input, t, &[], false, false).logits
+    }
+
+    /// Prefill capturing DSpark target taps (residual stream entering each
+    /// layer in `tap_layers`, per token). Returns (last-position logits,
+    /// taps `[t, tap_layers.len() * D]`).
+    pub fn prefill_taps(&mut self, input: &[f32], t: usize, tap_layers: &[usize]) -> (Vec<f32>, Vec<f32>) {
+        let out = self.forward_embeddings_ex(input, t, tap_layers, false, false);
+        (out.logits, out.taps)
+    }
+
+    /// One speculative-verification forward over token `ids` (`[anchor,
+    /// draft...]`): per-row argmax (greedy), taps for every row, and a conv
+    /// snapshot for rollback (see `rollback_to`).
+    pub fn forward_verify(&mut self, ids: &[u32], tap_layers: &[usize]) -> ForwardExOut {
+        let emb = self.embed_ids(ids);
+        self.forward_embeddings_ex(&emb, ids.len(), tap_layers, true, true)
+    }
+
+    /// Roll the caches back to `new_pos` after a verify forward: attention
+    /// KV slots at positions >= new_pos are stale and overwritten on the
+    /// next append; short-conv histories are rebuilt from the snapshot's
+    /// pre-forward history plus the first `n_new` captured gated rows.
+    pub fn rollback_to(&mut self, new_pos: usize, snap: &ConvSnap, n_new: usize) {
+        assert!(n_new >= 1 && n_new <= snap.t, "rollback n_new {n_new} out of range");
+        let d = self.config.n_embd;
+        let km1 = self.config.l_cache - 1;
+        let mut ci = 0usize;
+        for li in 0..self.config.n_layer {
+            if let Some(cs) = self.conv_states[li].as_mut() {
+                let start_row = n_new; // index into [pre_hist (km1 rows) ++ gated (n_new rows)]
+                for r in 0..km1 {
+                    let s = start_row + r;
+                    let src: &[f32] = if s < km1 {
+                        &snap.pre_hist[ci][s * d..(s + 1) * d]
+                    } else {
+                        let gi = s - km1;
+                        let base = (ci * snap.t + gi) * d;
+                        &snap.gated[base..base + d]
+                    };
+                    cs.hist[r * d..(r + 1) * d].copy_from_slice(src);
+                }
+                ci += 1;
+            }
+        }
+        assert_eq!(ci, snap.n_conv);
+        self.pos = new_pos;
+    }
+
+    /// Extended forward: see `forward_embeddings`. With `tap_layers`
+    /// non-empty, captures the residual stream at the top of each listed
+    /// layer for every row. With `all_logits`, runs the LM head on every
+    /// row and returns per-row argmax. With `capture_conv`, records
+    /// short-conv histories/gated rows for `rollback_to`.
+    pub fn forward_embeddings_ex(&mut self, input: &[f32], t: usize, tap_layers: &[usize], all_logits: bool, capture_conv: bool) -> ForwardExOut {
         let d = self.config.n_embd;
         assert_eq!(input.len(), t * d);
         if t == 0 {
@@ -416,7 +500,37 @@ impl Model {
             panic!("context overflow: {} + {} > {}", start, t, self.max_seq);
         }
         let mut cur = input.to_vec(); // [t, D]
+        // Tap capture setup: tap_map[li] = slot k in tap_layers, if any.
+        let n_tap = tap_layers.len();
+        let mut tap_map: Vec<Option<usize>> = vec![None; self.config.n_layer];
+        for (k, &tl) in tap_layers.iter().enumerate() {
+            assert!(tl < self.config.n_layer, "tap layer {tl} out of range");
+            tap_map[tl] = Some(k);
+        }
+        let mut taps: Vec<f32> = if n_tap > 0 { vec![0f32; t * n_tap * d] } else { Vec::new() };
+        // Conv snapshot setup (speculative verify rollback).
+        let n_conv = self.config.layer_kinds.iter().filter(|&&k| k == LayerKind::Conv).count();
+        let conv_snap = if capture_conv {
+            let pre_hist: Vec<Vec<f32>> = self
+                .conv_states
+                .iter()
+                .flatten()
+                .map(|cs| cs.hist.clone())
+                .collect();
+            assert_eq!(pre_hist.len(), n_conv);
+            Some(ConvSnap { pre_hist, gated: vec![0f32; n_conv * t * d], n_conv, t })
+        } else {
+            None
+        };
+        let mut conv_snap = conv_snap;
+        let mut conv_idx = 0usize;
         for li in 0..self.config.n_layer {
+            if let Some(k) = tap_map[li] {
+                for r in 0..t {
+                    let src = &cur[r * d..(r + 1) * d];
+                    taps[(r * n_tap + k) * d..(r * n_tap + k + 1) * d].copy_from_slice(src);
+                }
+            }
             // ---- operator pre-norm ----
             let mut h = vec![0f32; t * d];
             rmsnorm_rows(&cur, t, d, &self.layers[li].attn_norm, self.config.eps, &mut h);
@@ -444,6 +558,10 @@ impl Model {
                         for j in 0..d {
                             gated[j] = b[j] * x[j];
                         }
+                        if let Some(snap) = conv_snap.as_mut() {
+                            let base = (conv_idx * t + ti) * d;
+                            snap.gated[base..base + d].copy_from_slice(&gated);
+                        }
                         // causal depthwise conv width K over [hist..., gated]
                         // window: hist[0..km1] then gated
                         conv_depthwise(
@@ -465,6 +583,7 @@ impl Model {
                     let tp = std::time::Instant::now();
                     cw.out_proj.matmul(&y, t, &mut op_out, &self.pool);
                     prof_add(1, tp);
+                    conv_idx += 1;
                 }
                 OpWeights::Attn(aw) => {
                     let nq = self.config.n_head * self.config.head_dim;
@@ -691,15 +810,28 @@ impl Model {
         }
         self.pos += t;
 
-        // final norm + LM head on last position
-        let last = &cur[(t - 1) * d..t * d];
-        let mut hlast = vec![0f32; d];
-        rmsnorm_vec(last, &self.output_norm, self.config.eps, &mut hlast);
-        let mut logits = vec![0f32; self.config.vocab];
+        // final norm + LM head (last position, or all rows for verify)
         let tp = std::time::Instant::now();
-        self.token_embd.matvec(&hlast, &mut logits, &self.pool);
-        prof_add(7, tp);
-        logits
+        let (logits, argmax_all) = if all_logits {
+            let mut hall = vec![0f32; t * d];
+            rmsnorm_rows(&cur, t, d, &self.output_norm, self.config.eps, &mut hall);
+            let vocab = self.config.vocab;
+            let mut logits_all = vec![0f32; t * vocab];
+            self.token_embd.matmul(&hall, t, &mut logits_all, &self.pool);
+            prof_add(7, tp);
+            let argmax_all: Vec<u32> = (0..t).map(|r| crate::sampler::argmax(&logits_all[r * vocab..(r + 1) * vocab])).collect();
+            let last_logits = logits_all[(t - 1) * vocab..t * vocab].to_vec();
+            (last_logits, argmax_all)
+        } else {
+            let last = &cur[(t - 1) * d..t * d];
+            let mut hlast = vec![0f32; d];
+            rmsnorm_vec(last, &self.output_norm, self.config.eps, &mut hlast);
+            let mut logits = vec![0f32; self.config.vocab];
+            self.token_embd.matvec(&hlast, &mut logits, &self.pool);
+            prof_add(7, tp);
+            (logits, Vec::new())
+        };
+        ForwardExOut { logits, argmax_all, taps, conv_snap }
     }
 
     /// Token-id prefill; returns logits of the final prompt token.
