@@ -191,13 +191,20 @@ impl RgbImage {
         let filter_h = if new_h != self.height { Some(compute_axis_filter(self.height, new_h)) } else { None };
 
         // Horizontal pass first (matches torchvision / PIL), intermediate stored as u8.
-        let (mid, mid_w) = match &filter_w {
-            Some(f) => (filter_horizontal(&self.rgb, self.height, self.width, new_w, f), new_w),
-            None => (self.rgb.clone(), self.width),
-        };
-        let out = match &filter_h {
-            Some(f) => filter_vertical(&mid, new_h, mid_w, f),
-            None => mid,
+        // When an axis is unchanged its pass is skipped entirely (no copy).
+        let out = match &filter_w {
+            Some(f) => {
+                let mid = filter_horizontal(&self.rgb, self.height, self.width, new_w, f);
+                match &filter_h {
+                    Some(fh) => filter_vertical(&mid, new_h, new_w, fh),
+                    None => mid,
+                }
+            }
+            None => match &filter_h {
+                Some(fh) => filter_vertical(&self.rgb, new_h, self.width, fh),
+                // Both axes unchanged: handled by the identity return above.
+                None => self.rgb.clone(),
+            },
         };
         RgbImage { width: new_w, height: new_h, rgb: out }
     }
@@ -522,23 +529,45 @@ fn decode_bmp(data: &[u8]) -> Result<RgbImage, String> {
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
+/// Byte-at-a-time CRC32 table (polynomial 0xEDB8_8320), generated at compile time.
+/// Produces exactly the same checksums as the per-bit loop it replaces.
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
 fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
     for &b in bytes {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
-        }
+        crc = CRC32_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
     crc
 }
 
 fn adler32(bytes: &[u8]) -> u32 {
+    // Deferred modulo: 5552 is zlib's NMAX, the longest run for which the u32
+    // accumulators cannot overflow before reduction, so results are identical
+    // to reducing after every byte.
+    const NMAX: usize = 5552;
     let mut a: u32 = 1;
     let mut b: u32 = 0;
-    for &x in bytes {
-        a = (a + x as u32) % 65_521;
-        b = (b + a) % 65_521;
+    for chunk in bytes.chunks(NMAX) {
+        for &x in chunk {
+            a += x as u32;
+            b += a;
+        }
+        a %= 65_521;
+        b %= 65_521;
     }
     (b << 16) | a
 }
@@ -623,6 +652,7 @@ const HUFF_FAST_BITS: u32 = 9;
 const HUFF_FAST_SIZE: usize = 1 << HUFF_FAST_BITS;
 
 /// Canonical Huffman table for DEFLATE, with a 9-bit fast lookup table.
+#[derive(Clone)]
 struct Huffman {
     /// `(len << 12) | symbol` for codes of length <= 9, 0 if the lookup needs the slow path.
     fast: Vec<u16>,
@@ -735,17 +765,27 @@ const DIST_EXTRA: [u32; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7
 const CODE_LEN_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 
 fn inflate_fixed_tables() -> (Huffman, Huffman) {
-    let mut lit_lens = [0u8; 288];
-    for (i, l) in lit_lens.iter_mut().enumerate() {
-        *l = match i {
-            0..=143 => 8,
-            144..=255 => 9,
-            256..=279 => 7,
-            _ => 8,
-        };
-    }
-    let dist_lens = [5u8; 32];
-    (Huffman::new(&lit_lens).expect("fixed literal tree"), Huffman::new(&dist_lens).expect("fixed distance tree"))
+    // The fixed literal/distance trees never change; build them once instead of
+    // re-scattering hundreds of table entries for every fixed block.
+    static FIXED: std::sync::OnceLock<(Huffman, Huffman)> = std::sync::OnceLock::new();
+    FIXED
+        .get_or_init(|| {
+            let mut lit_lens = [0u8; 288];
+            for (i, l) in lit_lens.iter_mut().enumerate() {
+                *l = match i {
+                    0..=143 => 8,
+                    144..=255 => 9,
+                    256..=279 => 7,
+                    _ => 8,
+                };
+            }
+            let dist_lens = [5u8; 32];
+            (
+                Huffman::new(&lit_lens).expect("fixed literal tree"),
+                Huffman::new(&dist_lens).expect("fixed distance tree"),
+            )
+        })
+        .clone()
 }
 
 /// Inflates a raw DEFLATE stream (RFC 1951) into `out`, failing if the output would exceed `limit`.
@@ -853,11 +893,20 @@ fn inflate_into(inf: &mut Inflater, out: &mut Vec<u8>, limit: usize) -> Result<(
                         if out.len() + length > limit {
                             return Err("deflate output exceeds expected image size".to_string());
                         }
-                        let mut src = out.len() - distance;
-                        for _ in 0..length {
-                            let b = out[src];
-                            out.push(b);
-                            src += 1;
+                        // Byte-by-byte semantics: each appended byte becomes source for
+                        // later bytes when the match overlaps its own output. Copying
+                        // in chunks of at most `distance` bytes from a stack snapshot
+                        // preserves that exactly (each chunk reads only already-
+                        // written bytes) while letting the copy run as memmove.
+                        // Match lengths are at most 258, so the snapshot fits on stack.
+                        let mut copied = 0usize;
+                        while copied < length {
+                            let chunk = (length - copied).min(distance);
+                            let src = out.len() - distance;
+                            let mut tmp = [0u8; 258];
+                            tmp[..chunk].copy_from_slice(&out[src..src + chunk]);
+                            out.extend_from_slice(&tmp[..chunk]);
+                            copied += chunk;
                         }
                     }
                 }
@@ -892,7 +941,9 @@ fn zlib_decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     }
     let payload = &data[2..];
     let mut inf = Inflater::new(payload);
-    let mut out = Vec::with_capacity(limit.min(1 << 22));
+    // PNG callers pass the exact expected inflated size; reserve it (capped) up
+    // front instead of paying repeated Vec growth copies.
+    let mut out = Vec::with_capacity(limit.min(1 << 26));
     inflate_into(&mut inf, &mut out, limit)?;
     // Locate the Adler-32 trailer: bytes loaded into the bit buffer but not consumed are whole
     // bytes (nbits is a multiple of 8 here), so the stream ended at pos - nbits/8.
@@ -924,6 +975,61 @@ fn png_paeth(a: i32, b: i32, c: i32) -> i32 {
     }
 }
 
+/// Reverses one PNG scanline filter into `dst` (`dst.len() == src.len() == row_bytes`),
+/// reading the already-unfiltered previous row from `prev` when present.
+fn unfilter_row_into(filter: u8, src: &[u8], prev: Option<&[u8]>, bpp: usize, dst: &mut [u8]) -> Result<(), String> {
+    match filter {
+        0 => dst.copy_from_slice(src),
+        1 => {
+            for x in 0..dst.len() {
+                let a = if x >= bpp { dst[x - bpp] } else { 0 };
+                dst[x] = src[x].wrapping_add(a);
+            }
+        }
+        2 => match prev {
+            Some(p) => {
+                for (d, (s, b)) in dst.iter_mut().zip(src.iter().zip(p.iter())) {
+                    *d = s.wrapping_add(*b);
+                }
+            }
+            None => dst.copy_from_slice(src),
+        },
+        3 => match prev {
+            Some(p) => {
+                for x in 0..dst.len() {
+                    let a = if x >= bpp { dst[x - bpp] as u32 } else { 0 };
+                    dst[x] = src[x].wrapping_add(((a + p[x] as u32) >> 1) as u8);
+                }
+            }
+            None => {
+                for x in 0..dst.len() {
+                    let a = if x >= bpp { dst[x - bpp] as u32 } else { 0 };
+                    dst[x] = src[x].wrapping_add((a >> 1) as u8);
+                }
+            }
+        },
+        4 => match prev {
+            Some(p) => {
+                for x in 0..dst.len() {
+                    let a = if x >= bpp { dst[x - bpp] as i32 } else { 0 };
+                    let b = p[x] as i32;
+                    let c = if x >= bpp { p[x - bpp] as i32 } else { 0 };
+                    dst[x] = src[x].wrapping_add(png_paeth(a, b, c) as u8);
+                }
+            }
+            // Paeth(a, 0, 0) == a, so a first row filters exactly like Sub.
+            None => {
+                for x in 0..dst.len() {
+                    let a = if x >= bpp { dst[x - bpp] } else { 0 };
+                    dst[x] = src[x].wrapping_add(a);
+                }
+            }
+        },
+        other => return Err(format!("invalid PNG filter type {other}")),
+    }
+    Ok(())
+}
+
 /// Reverses PNG scanline filters for one (non-interlaced or Adam7-pass) image.
 /// `raw.len()` must be `height * (row_bytes + 1)`.
 fn png_unfilter(raw: &[u8], width: usize, height: usize, bits_per_pixel: usize, bpp: usize) -> Result<Vec<u8>, String> {
@@ -939,37 +1045,7 @@ fn png_unfilter(raw: &[u8], width: usize, height: usize, bits_per_pixel: usize, 
         let (done, rest) = out.split_at_mut(y * row_bytes);
         let row = &mut rest[..row_bytes];
         let prev: Option<&[u8]> = if y > 0 { Some(&done[(y - 1) * row_bytes..y * row_bytes]) } else { None };
-        match filter {
-            0 => row.copy_from_slice(src),
-            1 => {
-                for x in 0..row_bytes {
-                    let a = if x >= bpp { row[x - bpp] } else { 0 };
-                    row[x] = src[x].wrapping_add(a);
-                }
-            }
-            2 => {
-                for x in 0..row_bytes {
-                    let b = prev.map_or(0, |p| p[x]);
-                    row[x] = src[x].wrapping_add(b);
-                }
-            }
-            3 => {
-                for x in 0..row_bytes {
-                    let a = if x >= bpp { row[x - bpp] as u32 } else { 0 };
-                    let b = prev.map_or(0, |p| p[x] as u32);
-                    row[x] = src[x].wrapping_add(((a + b) >> 1) as u8);
-                }
-            }
-            4 => {
-                for x in 0..row_bytes {
-                    let a = if x >= bpp { row[x - bpp] as i32 } else { 0 };
-                    let b = prev.map_or(0, |p| p[x] as i32);
-                    let c = if x >= bpp { prev.map_or(0, |p| p[x - bpp] as i32) } else { 0 };
-                    row[x] = src[x].wrapping_add(png_paeth(a, b, c) as u8);
-                }
-            }
-            other => return Err(format!("invalid PNG filter type {other}")),
-        }
+        unfilter_row_into(filter, src, prev, bpp, row)?;
     }
     Ok(out)
 }
@@ -995,58 +1071,90 @@ fn png_sample(row: &[u8], sample_idx: usize, bit_depth: u8, scale: bool) -> u8 {
     }
 }
 
-/// Expands one unfiltered scanline into RGB8 (`width * 3` bytes); alpha is dropped.
-fn png_expand_row(
-    row: &[u8],
-    width: usize,
-    color_type: u8,
-    bit_depth: u8,
-    palette: &[[u8; 3]],
-    out: &mut Vec<u8>,
-) -> Result<(), String> {
-    out.clear();
-    out.reserve(width * 3);
-    match color_type {
-        0 => {
+/// Expands one unfiltered scanline into RGB8 (`width * 3` bytes in `dst`); alpha is dropped.
+/// The common 8/16-bit layouts get dedicated loops (bit-identical to the generic
+/// per-sample expansion); sub-byte grayscale and palette images use the generic path.
+fn expand_row(row: &[u8], width: usize, color_type: u8, bit_depth: u8, palette: &[[u8; 3]], dst: &mut [u8]) -> Result<(), String> {
+    debug_assert_eq!(dst.len(), width * 3);
+    match (color_type, bit_depth) {
+        (2, 8) => dst.copy_from_slice(&row[..width * 3]),
+        (2, 16) => {
             for x in 0..width {
-                let g = png_sample(row, x, bit_depth, true);
-                out.extend_from_slice(&[g, g, g]);
+                dst[x * 3] = row[x * 6];
+                dst[x * 3 + 1] = row[x * 6 + 2];
+                dst[x * 3 + 2] = row[x * 6 + 4];
             }
         }
-        2 => {
+        (6, 8) => {
             for x in 0..width {
-                let r = png_sample(row, x * 3, bit_depth, true);
-                let g = png_sample(row, x * 3 + 1, bit_depth, true);
-                let b = png_sample(row, x * 3 + 2, bit_depth, true);
-                out.extend_from_slice(&[r, g, b]);
+                dst[x * 3] = row[x * 4];
+                dst[x * 3 + 1] = row[x * 4 + 1];
+                dst[x * 3 + 2] = row[x * 4 + 2];
             }
         }
-        3 => {
+        (6, 16) => {
             for x in 0..width {
-                let idx = png_sample(row, x, bit_depth, false) as usize;
-                let p = palette
-                    .get(idx)
-                    .ok_or_else(|| format!("PNG palette index {idx} out of range (palette has {} entries)", palette.len()))?;
-                out.extend_from_slice(p);
+                dst[x * 3] = row[x * 8];
+                dst[x * 3 + 1] = row[x * 8 + 2];
+                dst[x * 3 + 2] = row[x * 8 + 4];
             }
         }
-        4 => {
+        (0, 8) | (4, 8) => {
+            let step = if color_type == 0 { 1 } else { 2 };
             for x in 0..width {
-                let g = png_sample(row, x * 2, bit_depth, true);
-                out.extend_from_slice(&[g, g, g]);
+                let g = row[x * step];
+                dst[x * 3] = g;
+                dst[x * 3 + 1] = g;
+                dst[x * 3 + 2] = g;
             }
         }
-        6 => {
+        (0, 16) | (4, 16) => {
+            let step = if color_type == 0 { 2 } else { 4 };
             for x in 0..width {
-                let r = png_sample(row, x * 4, bit_depth, true);
-                let g = png_sample(row, x * 4 + 1, bit_depth, true);
-                let b = png_sample(row, x * 4 + 2, bit_depth, true);
-                out.extend_from_slice(&[r, g, b]);
+                let g = row[x * step];
+                dst[x * 3] = g;
+                dst[x * 3 + 1] = g;
+                dst[x * 3 + 2] = g;
             }
         }
-        other => return Err(format!("unsupported PNG color type {other}")),
+        _ => match color_type {
+            0 => {
+                for x in 0..width {
+                    let g = png_sample(row, x, bit_depth, true);
+                    dst[x * 3] = g;
+                    dst[x * 3 + 1] = g;
+                    dst[x * 3 + 2] = g;
+                }
+            }
+            3 => {
+                for x in 0..width {
+                    let idx = png_sample(row, x, bit_depth, false) as usize;
+                    let p = palette.get(idx).ok_or_else(|| {
+                        format!("PNG palette index {idx} out of range (palette has {} entries)", palette.len())
+                    })?;
+                    dst[x * 3..x * 3 + 3].copy_from_slice(p);
+                }
+            }
+            4 => {
+                for x in 0..width {
+                    let g = png_sample(row, x * 2, bit_depth, true);
+                    dst[x * 3] = g;
+                    dst[x * 3 + 1] = g;
+                    dst[x * 3 + 2] = g;
+                }
+            }
+            other => return Err(format!("unsupported PNG color type {other}")),
+        },
     }
     Ok(())
+}
+
+/// Expands one unfiltered scanline into RGB8 appended to `out` (reset per call);
+/// alpha is dropped. Retained for the Adam7 path, which scatters rows afterwards.
+fn png_expand_row(row: &[u8], width: usize, color_type: u8, bit_depth: u8, palette: &[[u8; 3]], out: &mut Vec<u8>) -> Result<(), String> {
+    out.clear();
+    out.resize(width * 3, 0);
+    expand_row(row, width, color_type, bit_depth, palette, out)
 }
 
 /// Adam7 interlace passes: (x_start, y_start, x_step, y_step).
@@ -1206,11 +1314,30 @@ fn decode_png(data: &[u8]) -> Result<RgbImage, String> {
     let mut offset = 0usize;
 
     if hdr.interlace == 0 {
-        let rows = png_unfilter(&raw, hdr.width, hdr.height, bits_per_pixel, filter_bpp)?;
+        // Fused unfilter+expand, one row at a time: no full-size unfiltered copy.
         let row_bytes = (hdr.width * bits_per_pixel + 7) / 8;
-        for y in 0..hdr.height {
-            png_expand_row(&rows[y * row_bytes..(y + 1) * row_bytes], hdr.width, hdr.color_type, hdr.bit_depth, &palette, &mut row_rgb)?;
-            rgb[y * hdr.width * 3..(y + 1) * hdr.width * 3].copy_from_slice(&row_rgb);
+        let stride = row_bytes + 1;
+        if hdr.color_type == 2 && hdr.bit_depth == 8 {
+            // RGB8: unfiltered rows are already the RGB output, so unfilter
+            // straight into the destination rows.
+            for y in 0..hdr.height {
+                let filter = raw[y * stride];
+                let src = &raw[y * stride + 1..y * stride + 1 + row_bytes];
+                let (done, rest) = rgb.split_at_mut(y * row_bytes);
+                let prev: Option<&[u8]> = if y > 0 { Some(&done[(y - 1) * row_bytes..y * row_bytes]) } else { None };
+                unfilter_row_into(filter, src, prev, filter_bpp, &mut rest[..row_bytes])?;
+            }
+        } else {
+            let mut cur = vec![0u8; row_bytes];
+            let mut prev_buf = vec![0u8; row_bytes];
+            for y in 0..hdr.height {
+                let filter = raw[y * stride];
+                let src = &raw[y * stride + 1..y * stride + 1 + row_bytes];
+                let prev: Option<&[u8]> = if y > 0 { Some(&prev_buf[..]) } else { None };
+                unfilter_row_into(filter, src, prev, filter_bpp, &mut cur)?;
+                expand_row(&cur, hdr.width, hdr.color_type, hdr.bit_depth, &palette, &mut rgb[y * hdr.width * 3..(y + 1) * hdr.width * 3])?;
+                std::mem::swap(&mut cur, &mut prev_buf);
+            }
         }
     } else {
         for &(x0, y0, dx, dy) in ADAM7_PASSES.iter() {
@@ -1335,31 +1462,62 @@ fn compute_axis_filter(in_size: usize, out_size: usize) -> AxisFilter {
     AxisFilter { starts, counts, weights, stride, precision }
 }
 
+/// Worker count for a resample pass with the given tap-work estimate. Small jobs stay
+/// serial (thread spawn would cost more than they save); rows are independent, so
+/// parallel results are bit-identical to the serial ones.
+fn axis_threads(work: usize) -> usize {
+    if work < 1_000_000 {
+        1
+    } else {
+        crate::pool::physical_cores().clamp(1, 8)
+    }
+}
+
 /// Horizontal resample: RGB8 (in_w x height) -> RGB8 (out_w x height).
 fn filter_horizontal(src: &[u8], height: usize, in_w: usize, out_w: usize, f: &AxisFilter) -> Vec<u8> {
     let mut out = vec![0u8; height * out_w * CHANNELS];
     let in_stride = in_w * CHANNELS;
     let out_stride = out_w * CHANNELS;
-    let mut idx = vec![0usize; f.stride];
-    for y in 0..height {
+    let taps: usize = f.counts.iter().sum();
+    let nthreads = axis_threads(height.saturating_mul(taps)).min(height.max(1));
+    // One output row: all three channels accumulate in a single tap loop, in the
+    // same tap order (and with the same rounding offset) as three separate loops.
+    let row_kernel = |y: usize, src: &[u8], dst: &mut [u8], f: &AxisFilter| {
         let row = &src[y * in_stride..(y + 1) * in_stride];
-        let dst_row = &mut out[y * out_stride..(y + 1) * out_stride];
+        let rounding: i64 = 1i64 << (f.precision - 1);
         for x in 0..out_w {
             let start = f.starts[x];
             let count = f.counts[x];
             let ws = &f.weights[x * f.stride..x * f.stride + count];
-            for (j, slot) in idx[..count].iter_mut().enumerate() {
-                *slot = (start + j) * CHANNELS;
+            let (mut a0, mut a1, mut a2) = (rounding, rounding, rounding);
+            for j in 0..count {
+                let base = (start + j) * CHANNELS;
+                let w = ws[j] as i64;
+                a0 += row[base] as i64 * w;
+                a1 += row[base + 1] as i64 * w;
+                a2 += row[base + 2] as i64 * w;
             }
-            // One dot product per channel; index offsets are channel 0 positions.
-            for c in 0..CHANNELS {
-                let mut acc: i64 = 1i64 << (f.precision - 1);
-                for j in 0..count {
-                    acc += row[idx[j] + c] as i64 * ws[j] as i64;
-                }
-                dst_row[x * CHANNELS + c] = (acc >> f.precision).clamp(0, 255) as u8;
-            }
+            dst[x * CHANNELS] = (a0 >> f.precision).clamp(0, 255) as u8;
+            dst[x * CHANNELS + 1] = (a1 >> f.precision).clamp(0, 255) as u8;
+            dst[x * CHANNELS + 2] = (a2 >> f.precision).clamp(0, 255) as u8;
         }
+    };
+    if nthreads <= 1 {
+        for (y, dst_row) in out.chunks_mut(out_stride).enumerate() {
+            row_kernel(y, src, dst_row, f);
+        }
+    } else {
+        let rows_per = height.div_ceil(nthreads);
+        std::thread::scope(|scope| {
+            for (chunk_idx, chunk) in out.chunks_mut(rows_per * out_stride).enumerate() {
+                let y0 = chunk_idx * rows_per;
+                scope.spawn(move || {
+                    for (i, dst_row) in chunk.chunks_mut(out_stride).enumerate() {
+                        row_kernel(y0 + i, src, dst_row, f);
+                    }
+                });
+            }
+        });
     }
     out
 }
@@ -1368,25 +1526,48 @@ fn filter_horizontal(src: &[u8], height: usize, in_w: usize, out_w: usize, f: &A
 fn filter_vertical(src: &[u8], out_h: usize, width: usize, f: &AxisFilter) -> Vec<u8> {
     let row_stride = width * CHANNELS;
     let mut out = vec![0u8; out_h * row_stride];
-    for y in 0..out_h {
+    let taps: usize = f.counts.iter().sum();
+    let nthreads = axis_threads(width.saturating_mul(taps)).min(out_h.max(1));
+    // One output row, accumulating all channels interleaved in a single reused
+    // accumulator (previously one fresh Vec per row per channel). Tap order per
+    // output byte is unchanged, so results are bit-identical.
+    let row_kernel = |y: usize, src: &[u8], dst: &mut [u8], f: &AxisFilter, acc: &mut [i64]| {
+        let rounding: i64 = 1i64 << (f.precision - 1);
+        acc.fill(rounding);
         let start = f.starts[y];
         let count = f.counts[y];
         let ws = &f.weights[y * f.stride..y * f.stride + count];
-        let dst_row = &mut out[y * row_stride..(y + 1) * row_stride];
-        for c in 0..CHANNELS {
-            // Accumulate a whole output row at once for the given channel.
-            let mut acc = vec![1i64 << (f.precision - 1); width];
-            for j in 0..count {
-                let w = ws[j] as i64;
-                let src_row = &src[(start + j) * row_stride..(start + j + 1) * row_stride];
-                for x in 0..width {
-                    acc[x] += src_row[x * CHANNELS + c] as i64 * w;
-                }
-            }
-            for x in 0..width {
-                dst_row[x * CHANNELS + c] = (acc[x] >> f.precision).clamp(0, 255) as u8;
+        for j in 0..count {
+            let w = ws[j] as i64;
+            let src_row = &src[(start + j) * row_stride..(start + j + 1) * row_stride];
+            for i in 0..acc.len() {
+                acc[i] += src_row[i] as i64 * w;
             }
         }
+        for x in 0..width {
+            dst[x * CHANNELS] = (acc[x * CHANNELS] >> f.precision).clamp(0, 255) as u8;
+            dst[x * CHANNELS + 1] = (acc[x * CHANNELS + 1] >> f.precision).clamp(0, 255) as u8;
+            dst[x * CHANNELS + 2] = (acc[x * CHANNELS + 2] >> f.precision).clamp(0, 255) as u8;
+        }
+    };
+    if nthreads <= 1 {
+        let mut acc = vec![0i64; row_stride];
+        for (y, dst_row) in out.chunks_mut(row_stride).enumerate() {
+            row_kernel(y, src, dst_row, f, &mut acc);
+        }
+    } else {
+        let rows_per = out_h.div_ceil(nthreads);
+        std::thread::scope(|scope| {
+            for (chunk_idx, chunk) in out.chunks_mut(rows_per * row_stride).enumerate() {
+                let y0 = chunk_idx * rows_per;
+                scope.spawn(move || {
+                    let mut acc = vec![0i64; row_stride];
+                    for (i, dst_row) in chunk.chunks_mut(row_stride).enumerate() {
+                        row_kernel(y0 + i, src, dst_row, f, &mut acc);
+                    }
+                });
+            }
+        });
     }
     out
 }
@@ -1626,7 +1807,14 @@ pub fn preprocess_image(img: &RgbImage) -> Result<ProcessedImage, String> {
         return Err(format!("smart_resize returned unaligned size {resized_h}x{resized_w}"));
     }
 
-    let resized = img.resize_bicubic(resized_w, resized_h);
+    // Avoid an owned copy when smart_resize returns the input size unchanged.
+    let resized_owned;
+    let resized_rgb: &[u8] = if resized_w == img.width && resized_h == img.height {
+        &img.rgb
+    } else {
+        resized_owned = img.resize_bicubic(resized_w, resized_h);
+        &resized_owned.rgb
+    };
     let grid_h = resized_h / PATCH_SIZE;
     let grid_w = resized_w / PATCH_SIZE;
     if grid_h % MERGE_SIZE != 0 || grid_w % MERGE_SIZE != 0 {
@@ -1635,34 +1823,74 @@ pub fn preprocess_image(img: &RgbImage) -> Result<ProcessedImage, String> {
     let num_patches = grid_h * grid_w;
     let lut = normalized_lut();
 
-    let mut pixel_values = Vec::with_capacity(num_patches * PATCH_DIM);
+    // Patch (row, col) coordinates in merge-block order.
     let mut positions = Vec::with_capacity(num_patches);
-    let row_stride = resized_w * CHANNELS;
-
     for block_row in 0..grid_h / MERGE_SIZE {
         for block_col in 0..grid_w / MERGE_SIZE {
             for in_row in 0..MERGE_SIZE {
                 for in_col in 0..MERGE_SIZE {
-                    let row = block_row * MERGE_SIZE + in_row;
-                    let col = block_col * MERGE_SIZE + in_col;
-                    let y0 = row * PATCH_SIZE;
-                    let x0 = col * PATCH_SIZE;
-                    // Patch layout: [channel, temporal, patch_h, patch_w]; temporal duplicates the still frame.
-                    for c in 0..CHANNELS {
-                        for _t in 0..TEMPORAL_PATCH_SIZE {
-                            for py in 0..PATCH_SIZE {
-                                let base = (y0 + py) * row_stride + x0 * CHANNELS + c;
-                                for px in 0..PATCH_SIZE {
-                                    let p = resized.rgb[base + px * CHANNELS];
-                                    pixel_values.push(lut[p as usize]);
-                                }
-                            }
-                        }
-                    }
-                    positions.push((row, col));
+                    positions.push((block_row * MERGE_SIZE + in_row, block_col * MERGE_SIZE + in_col));
                 }
             }
         }
+    }
+
+    // Patch layout: [channel, temporal, patch_h, patch_w]; temporal duplicates the
+    // still frame, so each channel plane is gathered once and copied to both slots.
+    let row_stride = resized_w * CHANNELS;
+    let plane_len = PATCH_SIZE * PATCH_SIZE;
+    let fill_patch = |dst: &mut [std::mem::MaybeUninit<f32>], row: usize, col: usize| {
+        let y0 = row * PATCH_SIZE;
+        let x0 = col * PATCH_SIZE;
+        let mut plane = [0f32; PATCH_SIZE * PATCH_SIZE];
+        for c in 0..CHANNELS {
+            for py in 0..PATCH_SIZE {
+                let base = (y0 + py) * row_stride + x0 * CHANNELS + c;
+                for px in 0..PATCH_SIZE {
+                    plane[py * PATCH_SIZE + px] = lut[resized_rgb[base + px * CHANNELS] as usize];
+                }
+            }
+            let t0 = c * TEMPORAL_PATCH_SIZE * plane_len;
+            for (d, v) in dst[t0..t0 + plane_len].iter_mut().zip(plane.iter()) {
+                *d = std::mem::MaybeUninit::new(*v);
+            }
+            dst.copy_within(t0..t0 + plane_len, t0 + plane_len);
+        }
+    };
+
+    // Fill the exact-size output through its spare capacity (no per-element push
+    // checks, no zero-initialization pass); patches are independent, so large
+    // images patchify in parallel with bit-identical results.
+    let total = num_patches * PATCH_DIM;
+    let positions_ref: &[(usize, usize)] = &positions;
+    let mut pixel_values: Vec<f32> = Vec::with_capacity(total);
+    {
+        let buf = &mut pixel_values.spare_capacity_mut()[..total];
+        let nthreads = axis_threads(total).min(num_patches.max(1));
+        if nthreads <= 1 {
+            for (k, &(row, col)) in positions.iter().enumerate() {
+                fill_patch(&mut buf[k * PATCH_DIM..(k + 1) * PATCH_DIM], row, col);
+            }
+        } else {
+            let patches_per = num_patches.div_ceil(nthreads);
+            std::thread::scope(|scope| {
+                for (chunk_idx, chunk) in buf.chunks_mut(patches_per * PATCH_DIM).enumerate() {
+                    let start_patch = chunk_idx * patches_per;
+                    scope.spawn(move || {
+                        for (i, patch_dst) in chunk.chunks_mut(PATCH_DIM).enumerate() {
+                            let (row, col) = positions_ref[start_patch + i];
+                            fill_patch(patch_dst, row, col);
+                        }
+                    });
+                }
+            });
+        }
+    }
+    // SAFETY: fill_patch wrote every slot of buf[..total] above (each patch writes
+    // all PATCH_DIM slots) before this point; pixel_values still has length 0, so
+    // no uninitialized values can be observed on any earlier return path.
+    unsafe {
+        pixel_values.set_len(total);
     }
 
     debug_assert_eq!(pixel_values.len(), num_patches * PATCH_DIM);
