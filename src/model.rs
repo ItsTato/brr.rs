@@ -1140,8 +1140,50 @@ impl Model {
                         // attention single-threaded. Split by head instead:
                         // heads are independent given the read-only KV cache.
                         let head_par_blocked = use_blocked && t >= 8 && t < 32 && self.pool.threads() > 1;
-                        let head_par_scalar = t < 4 && self.pool.threads() > 1;
-                        if head_par_blocked {
+                        let head_par_scalar = t < 4 && t > 1 && self.pool.threads() > 1;
+                        if t == 1 {
+                            // Decode: one token per step. Group query heads by KV
+                            // head so each K/V row is streamed once per GQA group
+                            // instead of once per query head (4x less KV traffic
+                            // at long context; same per-head dot/axpy order).
+                            let nkv_heads = self.config.n_head_kv;
+                            let tasks_per_kv = if nrep <= 1 {
+                                1
+                            } else {
+                                ((self.pool.threads() + nkv_heads - 1) / nkv_heads).min(nrep).max(1)
+                            };
+                            let ntasks = nkv_heads * tasks_per_kv;
+                            let nt = self.pool.threads().min(ntasks).max(1);
+                            let p = start;
+                            let j0 = if sliding { (p + 1).saturating_sub(win) } else { 0 };
+                            let pool = &self.pool;
+                            pool.run(|wid| {
+                                if wid >= nt {
+                                    return;
+                                }
+                                let (task0, task1) = crate::pool::split_range(ntasks, nt, wid);
+                                ATTN_DECODE_SCORES.with(|cell| {
+                                    let mut scores = cell.borrow_mut();
+                                    for task in task0..task1 {
+                                        let kvh = task / tasks_per_kv;
+                                        let g = task % tasks_per_kv;
+                                        let (a, b) = crate::pool::split_range(nrep, tasks_per_kv, g);
+                                        if a >= b {
+                                            continue;
+                                        }
+                                        let h0 = kvh * nrep + a;
+                                        let h1 = kvh * nrep + b;
+                                        let ng = h1 - h0;
+                                        let out = unsafe {
+                                            std::slice::from_raw_parts_mut((out_addr as *mut f32).add(h0 * hd), ng * hd)
+                                        };
+                                        attention_decode_gqa(
+                                            q, gate, cache, kvh, h0, h1, p, j0, scale, hd, out, &mut scores,
+                                        );
+                                    }
+                                });
+                            });
+                        } else if head_par_blocked {
                             let nt = self.pool.threads().min(nheads);
                             let pool = &self.pool;
                             pool.run(|wid| {
@@ -1747,6 +1789,76 @@ impl Model {
     }
 }
 
+thread_local! {
+    /// Per-thread softmax-score scratch for single-token decode attention,
+    /// reused across layers/tokens (at 32k ctx a 4-head group is 512 KB; a
+    /// fresh Vec per layer would mmap/fault repeatedly).
+    static ATTN_DECODE_SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Single-token decode attention for query heads `h0..h1` sharing KV head
+/// `kvh`: streams each K/V row once and applies it to every query head in the
+/// group. Per-head dot/softmax/axpy order is unchanged, so outputs are
+/// identical to the per-head loop; only KV cache traffic drops (by up to the
+/// GQA group size, 4x here).
+fn attention_decode_gqa(
+    q: &[f32],
+    gate: &[f32],
+    cache: &KvCache,
+    kvh: usize,
+    h0: usize,
+    h1: usize,
+    p: usize,
+    j0: usize,
+    scale: f32,
+    hd: usize,
+    out: &mut [f32],
+    scores: &mut Vec<f32>,
+) {
+    let ng = h1 - h0;
+    let npos = p + 1 - j0;
+    let cap = cache.cap;
+    let kbase = kvh * cap * hd;
+    let need = ng * npos;
+    if scores.len() < need {
+        scores.resize(need, 0.0);
+    }
+    let kslab = &cache.k[kbase..kbase + cap * hd];
+    let vslab = &cache.v[kbase..kbase + cap * hd];
+    for (idx, j) in (j0..=p).enumerate() {
+        let kslot = j % cap;
+        let kj = &kslab[kslot * hd..(kslot + 1) * hd];
+        for gi in 0..ng {
+            let hh = h0 + gi;
+            let qh = &q[hh * hd..(hh + 1) * hd];
+            scores[gi * npos + idx] = dot_f32(qh, kj) * scale;
+        }
+    }
+    for gi in 0..ng {
+        crate::kernels::softmax_inplace(&mut scores[gi * npos..(gi + 1) * npos]);
+    }
+    for gi in 0..ng {
+        for x in out[gi * hd..(gi + 1) * hd].iter_mut() {
+            *x = 0.0;
+        }
+    }
+    for (idx, j) in (j0..=p).enumerate() {
+        let vslot = j % cap;
+        let vj = &vslab[vslot * hd..(vslot + 1) * hd];
+        for gi in 0..ng {
+            let w = scores[gi * npos + idx];
+            axpy_f32(&mut out[gi * hd..(gi + 1) * hd], vj, w);
+        }
+    }
+    for gi in 0..ng {
+        let hh = h0 + gi;
+        let g = sigmoid(gate[hh]);
+        for x in out[gi * hd..(gi + 1) * hd].iter_mut() {
+            *x *= g;
+        }
+    }
+}
+
 /// out[d] = sum_{k=0..K-1} w_t[k][d] * window[k][d], where window is
 /// [hist[0..K-1], current].
 fn conv_depthwise(hist: &[f32], cur: &[f32], w_t: &[f32], d: usize, ksize: usize, out: &mut [f32]) {
@@ -1876,6 +1988,71 @@ impl Mat {
                 for (b, blk) in row.chunks_exact(crate::quant::Q6_K_BLOCK_BYTES).enumerate() {
                     crate::quant::dequant_q6k_block(blk, &mut out[b * QK_K..(b + 1) * QK_K]);
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `attention_decode_gqa` must be bit-identical to the per-head decode
+    /// loop for both full (linear) and sliding-window (ring) caches.
+    #[test]
+    fn decode_gqa_matches_per_head() {
+        let mut state = 0x9e3779b97f4a7c15u64;
+        let mut rnd = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        let hd = 16usize;
+        let nrep = 4usize;
+        let nkv = 2usize;
+        let nheads = nrep * nkv;
+        for &(cap, sliding, p) in &[(64usize, false, 40usize), (16usize, true, 40usize)] {
+            let q: Vec<f32> = (0..nheads * hd).map(|_| rnd()).collect();
+            let gate: Vec<f32> = (0..nheads).map(|_| rnd()).collect();
+            let k: Vec<f32> = (0..nkv * cap * hd).map(|_| rnd()).collect();
+            let v: Vec<f32> = (0..nkv * cap * hd).map(|_| rnd()).collect();
+            let cache = KvCache { k: k.clone(), v: v.clone(), cap };
+            let j0 = if sliding { (p + 1).saturating_sub(cap) } else { 0 };
+            let npos = p + 1 - j0;
+            let scale = 1.0f32 / (hd as f32).sqrt();
+            let mut want = vec![0f32; nheads * hd];
+            for hh in 0..nheads {
+                let kvh = hh / nrep;
+                let kbase = kvh * cap * hd;
+                let mut sc = vec![0f32; npos];
+                for (idx, j) in (j0..=p).enumerate() {
+                    let slot = j % cap;
+                    let kj = &k[kbase + slot * hd..kbase + (slot + 1) * hd];
+                    sc[idx] = dot_f32(&q[hh * hd..(hh + 1) * hd], kj) * scale;
+                }
+                crate::kernels::softmax_inplace(&mut sc);
+                let outh = &mut want[hh * hd..(hh + 1) * hd];
+                for (idx, j) in (j0..=p).enumerate() {
+                    let slot = j % cap;
+                    let vj = &v[kbase + slot * hd..kbase + (slot + 1) * hd];
+                    axpy_f32(outh, vj, sc[idx]);
+                }
+                let g = sigmoid(gate[hh]);
+                for x in outh.iter_mut() {
+                    *x *= g;
+                }
+            }
+            let mut got = vec![0f32; nheads * hd];
+            let mut scores = Vec::new();
+            for kvh in 0..nkv {
+                let h0 = kvh * nrep;
+                let h1 = h0 + nrep;
+                attention_decode_gqa(
+                    &q, &gate, &cache, kvh, h0, h1, p, j0, scale, hd,
+                    &mut got[h0 * hd..h1 * hd], &mut scores,
+                );
+            }
+            for i in 0..want.len() {
+                assert_eq!(got[i].to_bits(), want[i].to_bits(), "mismatch at {i} (cap={cap} sliding={sliding})");
             }
         }
     }
