@@ -521,7 +521,7 @@ impl Model {
                                         let kj = &cache.k[kbase + kslot * hd..kbase + (kslot + 1) * hd];
                                         sc[idx] = dot_f32(qh, kj) * scale;
                                     }
-                                    softmax_inplace(sc);
+                                    crate::kernels::softmax_inplace(sc);
                                     let outh = unsafe {
                                         std::slice::from_raw_parts_mut((out_addr as *mut f32).add(ti * d + hh * hd), hd)
                                     };
@@ -639,28 +639,6 @@ fn conv_depthwise(hist: &[f32], cur: &[f32], w_t: &[f32], d: usize, ksize: usize
 #[inline]
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
-}
-
-fn softmax_inplace(v: &mut [f32]) {
-    if v.is_empty() {
-        return;
-    }
-    let mut m = f32::NEG_INFINITY;
-    for &x in v.iter() {
-        if x > m {
-            m = x;
-        }
-    }
-    let mut s = 0f32;
-    for x in v.iter_mut() {
-        let e = (*x - m).exp();
-        *x = e;
-        s += e;
-    }
-    let inv = 1.0 / s;
-    for x in v.iter_mut() {
-        *x *= inv;
-    }
 }
 
 #[inline]

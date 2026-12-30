@@ -606,13 +606,13 @@ pub mod avx2 {
         _mm_cvtss_f32(x)
     }
 
-    /// Vectorized exp(-x) based SwiGLU. Degree-5 exp2 polynomial on [-0.5, 0.5]
-    /// with exact power-of-two scaling; max relative error ~2e-6.
+    /// Vectorized exp(x) for 8 f32 lanes. Degree-5 exp2 polynomial on
+    /// [-0.5, 0.5] with exact power-of-two scaling; max relative error ~2e-6
+    /// for x in [-87, 87]; larger |x| saturates (exp under/overflows to a
+    /// finite extreme instead of 0/inf).
+    #[inline]
     #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn silu_mul_avx2(gate: &mut [f32], up: &[f32]) {
-        let n = gate.len();
-        let gp = gate.as_mut_ptr();
-        let upp = up.as_ptr();
+    pub unsafe fn exp_ps_avx2(x: __m256) -> __m256 {
         let log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
         let c5 = _mm256_set1_ps(0.00133335581);
         let c4 = _mm256_set1_ps(0.00961812911);
@@ -622,20 +622,93 @@ pub mod avx2 {
         let one = _mm256_set1_ps(1.0);
         let lo = _mm256_set1_ps(-126.0);
         let hi = _mm256_set1_ps(127.0);
+        let y = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(x, log2e), lo), hi);
+        let n_i = _mm256_round_ps::<{_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC}>(y);
+        let r = _mm256_sub_ps(y, n_i);
+        let mut p = _mm256_fmadd_ps(c5, r, c4);
+        p = _mm256_fmadd_ps(p, r, c3);
+        p = _mm256_fmadd_ps(p, r, c2);
+        p = _mm256_fmadd_ps(p, r, c1);
+        p = _mm256_fmadd_ps(p, r, one);
+        let ni = _mm256_cvtps_epi32(n_i);
+        let bits = _mm256_slli_epi32(_mm256_add_epi32(ni, _mm256_set1_epi32(127)), 23);
+        _mm256_mul_ps(p, _mm256_castsi256_ps(bits))
+    }
+
+    /// Softmax over a slice in place: max-subtract, vectorized exp, normalize.
+    /// Degenerate inputs (non-finite max) fall back to the scalar formula so
+    /// NaN/-inf propagation matches the scalar reference exactly.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn softmax_inplace_avx2(v: &mut [f32]) {
+        let n = v.len();
+        if n == 0 {
+            return;
+        }
+        let p = v.as_mut_ptr();
+        let mut vmax = _mm256_set1_ps(f32::NEG_INFINITY);
+        let mut j = 0usize;
+        while j + 8 <= n {
+            vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(p.add(j)));
+            j += 8;
+        }
+        let mut mx = hmax256(vmax);
+        while j < n {
+            mx = mx.max(*p.add(j));
+            j += 1;
+        }
+        if !mx.is_finite() {
+            // Scalar fallback (all -inf / NaN / +inf max).
+            let mut s = 0f32;
+            for x in v.iter_mut() {
+                let e = (*x - mx).exp();
+                *x = e;
+                s += e;
+            }
+            let inv = 1.0 / s;
+            for x in v.iter_mut() {
+                *x *= inv;
+            }
+            return;
+        }
+        let vmx = _mm256_set1_ps(mx);
+        let mut vsum = _mm256_setzero_ps();
+        j = 0;
+        while j + 8 <= n {
+            let e = exp_ps_avx2(_mm256_sub_ps(_mm256_loadu_ps(p.add(j)), vmx));
+            _mm256_storeu_ps(p.add(j), e);
+            vsum = _mm256_add_ps(vsum, e);
+            j += 8;
+        }
+        let mut sum = hsum256(vsum);
+        while j < n {
+            let e = (*p.add(j) - mx).exp();
+            *p.add(j) = e;
+            sum += e;
+            j += 1;
+        }
+        let vinv = _mm256_set1_ps(1.0 / sum);
+        j = 0;
+        while j + 8 <= n {
+            _mm256_storeu_ps(p.add(j), _mm256_mul_ps(_mm256_loadu_ps(p.add(j)), vinv));
+            j += 8;
+        }
+        while j < n {
+            *p.add(j) = *p.add(j) * (1.0 / sum);
+            j += 1;
+        }
+    }
+
+    /// Vectorized exp(-x) based SwiGLU.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn silu_mul_avx2(gate: &mut [f32], up: &[f32]) {
+        let n = gate.len();
+        let gp = gate.as_mut_ptr();
+        let upp = up.as_ptr();
+        let one = _mm256_set1_ps(1.0);
         let mut i = 0usize;
         while i + 8 <= n {
             let x = _mm256_loadu_ps(gp.add(i));
-            let y = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_sub_ps(_mm256_setzero_ps(), x), log2e), lo), hi);
-            let n_i = _mm256_round_ps::<{_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC}>(y);
-            let r = _mm256_sub_ps(y, n_i);
-            let mut p = _mm256_fmadd_ps(c5, r, c4);
-            p = _mm256_fmadd_ps(p, r, c3);
-            p = _mm256_fmadd_ps(p, r, c2);
-            p = _mm256_fmadd_ps(p, r, c1);
-            p = _mm256_fmadd_ps(p, r, one);
-            let ni = _mm256_cvtps_epi32(n_i);
-            let bits = _mm256_slli_epi32(_mm256_add_epi32(ni, _mm256_set1_epi32(127)), 23);
-            let ex = _mm256_mul_ps(p, _mm256_castsi256_ps(bits));
+            let ex = exp_ps_avx2(_mm256_sub_ps(_mm256_setzero_ps(), x));
             let denom = _mm256_add_ps(one, ex);
             let upv = _mm256_loadu_ps(upp.add(i));
             let res = _mm256_div_ps(_mm256_mul_ps(x, upv), denom);
@@ -1407,6 +1480,37 @@ mod tests {
     }
 
     #[test]
+    fn softmax_avx2_matches_scalar() {
+        let mut s = 0xabcdef01u64;
+        let mut v: Vec<f32> = (0..1000).map(|_| ((lcg(&mut s) as f32) / (1u64 << 31) as f32) * 20.0 - 10.0).collect();
+        let mut want = v.clone();
+        // Scalar reference.
+        {
+            let m = want.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0f32;
+            for x in want.iter_mut() {
+                *x = (*x - m).exp();
+                sum += *x;
+            }
+            for x in want.iter_mut() {
+                *x /= sum;
+            }
+        }
+        softmax_inplace(&mut v);
+        let maxdiff = v.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let sum: f32 = v.iter().sum();
+        assert!(maxdiff < 1e-5, "softmax maxdiff {maxdiff}");
+        assert!((sum - 1.0).abs() < 1e-5, "softmax sum {sum}");
+        // Degenerate inputs keep scalar semantics.
+        let mut neg = vec![f32::NEG_INFINITY; 16];
+        softmax_inplace(&mut neg);
+        assert!(neg.iter().all(|x| x.is_nan()));
+        let mut one = vec![3.25f32];
+        softmax_inplace(&mut one);
+        assert_eq!(one[0], 1.0);
+    }
+
+    #[test]
     fn fused_q4k_8t_matches_single_token() {
         if !has_avx2() {
             return;
@@ -1440,6 +1544,37 @@ mod tests {
             maxdiff = maxdiff.max((out[k] - r).abs());
         }
         assert!(maxdiff <= 1e-3 + 1e-4 * maxref, "q4k 8t maxdiff {maxdiff} vs maxref {maxref}");
+    }
+}
+
+/// In-place softmax (max-subtracted). AVX2 polynomial exp on x86_64 with
+/// AVX2+FMA, scalar libm exp fallback elsewhere.
+pub fn softmax_inplace(v: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        unsafe {
+            avx2::softmax_inplace_avx2(v);
+        }
+        return;
+    }
+    if v.is_empty() {
+        return;
+    }
+    let mut m = f32::NEG_INFINITY;
+    for &x in v.iter() {
+        if x > m {
+            m = x;
+        }
+    }
+    let mut s = 0f32;
+    for x in v.iter_mut() {
+        let e = (*x - m).exp();
+        *x = e;
+        s += e;
+    }
+    let inv = 1.0 / s;
+    for x in v.iter_mut() {
+        *x *= inv;
     }
 }
 
