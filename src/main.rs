@@ -1225,10 +1225,13 @@ fn cmd_bench(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
 //
 // Design: one scheduler thread owns the model and all sequence states;
 // connection threads only parse HTTP/JSON, enqueue a request, and wait for
-// the scheduler's reply. The scheduler prefills new requests (single-seq
-// forward, then clones KV/conv state) and advances all active sequences
-// with one batched forward per step (weights streamed once per step for
-// the whole batch). Requests beyond --seqs queue in the channel.
+// the scheduler's reply. New requests enter a pending queue and are
+// prefilled in chunks (default 128 tokens per scheduler step, env
+// BRR_PREFILL_CHUNK) interleaved with batched decode steps for active
+// sequences, so a long admission no longer stalls the batch for its
+// whole prefill; KV/conv state is cloned into a SeqState only when the
+// final chunk completes. Requests beyond --seqs (actives + pendings)
+// queue in the channel.
 struct ServeReq {
     prompt: String,
     max_tokens: usize,
@@ -1245,6 +1248,26 @@ struct ActiveMeta {
     history: Vec<u32>,
     sampler: Sampler,
     max_tokens: usize,
+    reply: std::sync::mpsc::Sender<Result<(String, usize, String), String>>,
+}
+
+/// Admission whose prompt is being (or is about to be) prefilled in
+/// chunks. `emb` holds the full `[prompt_len, D]` embedding matrix built
+/// once at ingest; `offset` counts tokens already run through
+/// `forward_embeddings` (== `model.pos` while this entry is the
+/// in-flight head of the pending queue). Only the head entry is
+/// mid-forward: the model's single-seq caches are the staging area, so
+/// chunks of different admissions cannot be interleaved without a
+/// cache swap (see report risks).
+struct PendingPrefill {
+    prompt_ids: Vec<u32>,
+    emb: Vec<f32>,
+    offset: usize,
+    max_tokens: usize,
+    temperature: f32,
+    top_k: usize,
+    repeat_penalty: f32,
+    seed: u64,
     reply: std::sync::mpsc::Sender<Result<(String, usize, String), String>>,
 }
 
@@ -1479,9 +1502,31 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
         let mut states: Vec<SeqState> = Vec::new();
         let mut metas: Vec<ActiveMeta> = Vec::new();
 
-        // Admit one request: tokenize, prefill single-seq, clone state.
-        // Returns via reply channel on immediate finish/error.
-        macro_rules! admit {
+        // Chunked-prefill prototype: admissions are tokenized/embedded once
+        // into a FIFO pending queue, then prefilled one chunk per scheduler
+        // iteration interleaved with one batched decode step. The in-flight
+        // partial prefill lives in the model's single-seq caches
+        // (model.kv/conv_states with model.pos == head.offset);
+        // forward_batch_step only touches per-seq SeqState clones and never
+        // model.kv/pos/conv_states, so decode steps between chunks cannot
+        // disturb it. The state is cloned into a SeqState only when the
+        // final chunk completes (matching the previous whole-prefill admit).
+        // BRR_PREFILL_CHUNK overrides the chunk size (default 128).
+        let prefill_chunk: usize = std::env::var("BRR_PREFILL_CHUNK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(128)
+            .max(1);
+        let prefill_log = std::env::var_os("BRR_PREFILL_LOG").is_some();
+        let serve_t0 = std::time::Instant::now();
+        let embd = model.config.n_embd;
+        let mut pending: std::collections::VecDeque<PendingPrefill> = std::collections::VecDeque::new();
+        eprintln!("[brr] serve: chunked prefill enabled (chunk_tokens={prefill_chunk})");
+
+        // Ingest one request into the pending queue (tokenize + embed once;
+        // no forward yet). embed_ids takes &model and touches no cache
+        // state, so it is safe while another admission is mid-prefill.
+        macro_rules! ingest {
             ($req:expr) => {{
                 let req = $req;
                 let mut text = format!("<|startoftext|>{}", req.prompt);
@@ -1492,29 +1537,78 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                 if prompt_ids.is_empty() || prompt_ids.len() >= max_seq {
                     let _ = req.reply.send(Err(format!("prompt too long or empty ({} tokens, ctx {})", prompt_ids.len(), max_seq)));
                 } else {
-                    model.reset();
                     let emb = model.embed_ids(&prompt_ids);
-                    let mut logits = model.forward_embeddings(&emb, prompt_ids.len());
-                    let cfg = SamplerConfig {
+                    pending.push_back(PendingPrefill {
+                        prompt_ids,
+                        emb,
+                        offset: 0,
+                        max_tokens: req.max_tokens,
                         temperature: req.temperature,
                         top_k: req.top_k,
+                        repeat_penalty: req.repeat_penalty,
+                        seed: req.seed,
+                        reply: req.reply,
+                    });
+                }
+            }};
+        }
+
+        loop {
+            // Fill reserved slots (actives + pendings) from the channel
+            // without blocking; excess requests queue in the channel.
+            while metas.len() + pending.len() < max_seqs {
+                match req_rx.try_recv() {
+                    Ok(req) => ingest!(req),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+            if metas.is_empty() && pending.is_empty() {
+                match req_rx.recv() {
+                    Ok(req) => {
+                        ingest!(req);
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            }
+            // One prefill chunk for the head pending admission. Chunks are
+            // slices of the precomputed embedding matrix; forward appends
+            // them at model.pos (== offset) and advances pos by the chunk.
+            if !pending.is_empty() {
+                if pending[0].offset == 0 {
+                    model.reset();
+                }
+                assert_eq!(model.pos, pending[0].offset, "chunked prefill: model.pos drifted from pending offset");
+                let start = pending[0].offset;
+                let end = (start + prefill_chunk).min(pending[0].prompt_ids.len());
+                let mut logits = model.forward_embeddings(&pending[0].emb[start * embd..end * embd], end - start);
+                pending[0].offset = end;
+                if prefill_log {
+                    eprintln!("[chunked] t={:.2}s prefill {}/{} tok done (actives={}, pending={})", serve_t0.elapsed().as_secs_f64(), end, pending[0].prompt_ids.len(), metas.len(), pending.len());
+                }
+                if end == pending[0].prompt_ids.len() {
+                    let p = pending.pop_front().unwrap();
+                    let cfg = SamplerConfig {
+                        temperature: p.temperature,
+                        top_k: p.top_k,
                         top_p: 1.0,
                         min_p: 0.0,
-                        repetition_penalty: req.repeat_penalty,
+                        repetition_penalty: p.repeat_penalty,
                         presence_penalty: 0.0,
                         frequency_penalty: 0.0,
-                        seed: req.seed,
-                        greedy: c.greedy || !(req.temperature > 0.0),
+                        seed: p.seed,
+                        greedy: c.greedy || !(p.temperature > 0.0),
                     };
                     let mut sampler = Sampler::new(cfg);
-                    let mut history = prompt_ids.clone();
+                    let mut history = p.prompt_ids.clone();
                     let first = sampler.sample(&mut logits, &history);
                     history.push(first);
                     if stops.contains(&first) {
-                        let _ = req.reply.send(Ok((String::new(), 0, "stop".to_string())));
-                    } else if req.max_tokens <= 1 {
+                        let _ = p.reply.send(Ok((String::new(), 0, "stop".to_string())));
+                    } else if p.max_tokens <= 1 {
                         let txt = tok.decode(&[first], true);
-                        let _ = req.reply.send(Ok((txt, 1, "length".to_string())));
+                        let _ = p.reply.send(Ok((txt, 1, "length".to_string())));
                     } else if states.len() < max_seqs {
                         states.push(SeqState::clone_from_model(&model));
                         metas.push(ActiveMeta {
@@ -1522,32 +1616,22 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                             out_ids: vec![first],
                             history,
                             sampler,
-                            max_tokens: req.max_tokens,
-                            reply: req.reply,
+                            max_tokens: p.max_tokens,
+                            reply: p.reply,
                         });
+                        if prefill_log {
+                            eprintln!("[chunked] t={:.2}s admission complete ({} tok prefilled, actives={})", serve_t0.elapsed().as_secs_f64(), p.prompt_ids.len(), metas.len());
+                        }
                     } else {
-                        // Should not happen (admission gated by slots), but
-                        // finish immediately with the first token.
+                        // Should not happen (admission gated by reserved
+                        // slots), but finish with the first token.
                         let txt = tok.decode(&[first], true);
-                        let _ = req.reply.send(Ok((txt, 1, "length".to_string())));
+                        let _ = p.reply.send(Ok((txt, 1, "length".to_string())));
                     }
-                }
-            }};
-        }
-
-        loop {
-            while metas.len() < max_seqs {
-                match req_rx.try_recv() {
-                    Ok(req) => admit!(req),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
                 }
             }
             if metas.is_empty() {
-                match req_rx.recv() {
-                    Ok(req) => admit!(req),
-                    Err(_) => break,
-                }
+                // Nothing to decode: take the next prefill chunk now.
                 continue;
             }
             let tokens_b: Vec<u32> = metas.iter().map(|m| m.pending).collect();
