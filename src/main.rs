@@ -43,6 +43,42 @@ struct Common {
     ignore_eos: bool,
 }
 
+/// Default worker-thread count: physical cores when detectable. SMT
+/// siblings share memory bandwidth, and on this class of laptop 8 logical
+/// threads measured *slower* than 4 physical cores for prefill
+/// (49 vs 61 tok/s at 256 tokens) with no decode gain.
+fn default_threads() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") {
+            let mut seen = std::collections::HashSet::new();
+            let (mut phys, mut core) = (0u32, 0u32);
+            let mut have = false;
+            for line in info.lines() {
+                if line.is_empty() {
+                    if have {
+                        seen.insert((phys, core));
+                    }
+                    have = false;
+                } else if let Some(v) = line.strip_prefix("physical id") {
+                    phys = v.split(':').nth(1).and_then(|x| x.trim().parse().ok()).unwrap_or(0);
+                    have = true;
+                } else if let Some(v) = line.strip_prefix("core id") {
+                    core = v.split(':').nth(1).and_then(|x| x.trim().parse().ok()).unwrap_or(0);
+                    have = true;
+                }
+            }
+            if have {
+                seen.insert((phys, core));
+            }
+            if !seen.is_empty() {
+                return seen.len();
+            }
+        }
+    }
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+}
+
 impl Default for Common {
     fn default() -> Self {
         Self {
@@ -53,7 +89,7 @@ impl Default for Common {
             default_system: false,
             images: Vec::new(),
             max_tokens: 128,
-            threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4),
+            threads: default_threads(),
             ctx: None,
             temperature: 0.1,
             top_k: 50,
@@ -96,7 +132,7 @@ COMMON OPTIONS:
     --default-system          Use Liquid's default system message
     --image <path>            Attach an image (repeatable)
     --max-tokens <n>          Maximum new tokens (default 128)
-    --threads <n>             Worker threads (default: logical CPUs)
+    --threads <n>             Worker threads (default: physical cores)
     --ctx <n>                 KV cache capacity (default: prompt + max-tokens + margin)
     --think / --no-think      Enable/disable reasoning (default: --no-think)
     --raw                     No chat template; feed prompt as raw completion
