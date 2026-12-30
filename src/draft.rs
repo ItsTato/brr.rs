@@ -251,6 +251,10 @@ pub struct DraftModel {
     ws_g: Vec<f32>,
     ws_kbuf: Vec<f32>,
     ws_vbuf: Vec<f32>,
+    /// Precomputed RoPE cos/sin tables sized [cap][head_dim/2] (identical
+    /// f32 values to computing sin_cos per call).
+    rope_cos: Vec<f32>,
+    rope_sin: Vec<f32>,
 }
 
 fn load_vec(g: &Gguf, name: &str, expect_len: usize) -> Result<Vec<f32>, String> {
@@ -438,10 +442,91 @@ fn apply_rope_neox(v: &mut [f32], inv_freq: &[f32], pos: usize) {
 }
 
 #[inline]
+fn apply_rope_tbl(v: &mut [f32], cos: &[f32], sin: &[f32]) {
+    let hd = v.len();
+    let half = hd / 2;
+    for i in 0..half {
+        let a = v[i];
+        let b = v[i + half];
+        v[i] = a * cos[i] - b * sin[i];
+        v[i + half] = b * cos[i] + a * sin[i];
+    }
+}
+
+/// Apply RoPE using precomputed tables when `pos < cap`, else direct
+/// sin_cos computation (identical f32 values either way).
+fn rope_apply(v: &mut [f32], pos: usize, cap: usize, rope_cos: &[f32], rope_sin: &[f32], inv_freq: &[f32]) {
+    let half = v.len() / 2;
+    if pos < cap {
+        apply_rope_tbl(v, &rope_cos[pos * half..(pos + 1) * half], &rope_sin[pos * half..(pos + 1) * half]);
+    } else {
+        apply_rope_neox(v, inv_freq, pos);
+    }
+}
+
+#[inline]
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+
+
+/// Parallel argmax of `base[i] + bias[i] (+ bias_b[i])` over the vocab.
+/// Semantics match the serial scan (NaN skipped, ties to lowest id).
+fn argmax_base_bias(base: &[f32], bias: &[f32], bias_b: Option<&[f32]>, pool: &Pool) -> u32 {
+    debug_assert_eq!(base.len(), bias.len());
+    let vocab = base.len();
+    let nt = pool.threads().min(vocab.max(1));
+    if nt <= 1 || vocab < 16384 {
+        let mut best = f32::NEG_INFINITY;
+        let mut bi = 0usize;
+        for i in 0..vocab {
+            let z = base[i] + bias[i] + bias_b.map_or(0.0, |b| b[i]);
+            if z > best {
+                best = z;
+                bi = i;
+            }
+        }
+        return bi as u32;
+    }
+    let mut local = vec![(f32::NEG_INFINITY, 0u32); nt];
+    let laddr = local.as_mut_ptr() as usize;
+    let baddr = base.as_ptr() as usize;
+    let biasaddr = bias.as_ptr() as usize;
+    let bbaddr = bias_b.map_or(0usize, |b| b.as_ptr() as usize);
+    let has_bb = bias_b.is_some();
+    pool.run(|idx| {
+        if idx >= nt {
+            return;
+        }
+        let (v0, v1) = split_range(vocab, nt, idx);
+        let mut best = f32::NEG_INFINITY;
+        let mut bi = v0;
+        for i in v0..v1 {
+            let z = unsafe {
+                *(((baddr as *const f32).add(i))) + *(((biasaddr as *const f32).add(i)))
+                    + if has_bb { *(((bbaddr as *const f32).add(i))) } else { 0.0 }
+            };
+            if z > best {
+                best = z;
+                bi = i;
+            }
+        }
+        unsafe {
+            *(((laddr as *mut (f32, u32)).add(idx))) = (best, bi as u32);
+        }
+    });
+    let mut best = f32::NEG_INFINITY;
+    let mut bi = 0u32;
+    for wi in 0..nt {
+        let (v, id) = local[wi];
+        if v > best {
+            best = v;
+            bi = id;
+        }
+    }
+    bi
+}
 
 impl DraftModel {
     /// Load the drafter GGUF. `max_seq` bounds the feature-derived context KV
@@ -522,6 +607,16 @@ impl DraftModel {
             "[draft] loaded {} layers, embd {}, vocab {}, block_size {}, rank {}, target_layers {:?}, kv_cap {}, threads {} in {:.2}s",
             cfg.n_layer, d, cfg.vocab, cfg.block_size, cfg.markov_rank, cfg.target_layers, cap, pool.threads(), t0.elapsed().as_secs_f32()
         );
+        let half = hd / 2;
+        let mut rope_cos = vec![0f32; cap * half];
+        let mut rope_sin = vec![0f32; cap * half];
+        for p in 0..cap {
+            for i in 0..half {
+                let (sn, cs) = (p as f32 * inv_freq[i]).sin_cos();
+                rope_cos[p * half + i] = cs;
+                rope_sin[p * half + i] = sn;
+            }
+        }
         Ok(Self {
             config: cfg,
             pool,
@@ -547,6 +642,8 @@ impl DraftModel {
             ws_g: Vec::new(),
             ws_kbuf: Vec::new(),
             ws_vbuf: Vec::new(),
+            rope_cos,
+            rope_sin,
         })
     }
 
@@ -664,7 +761,6 @@ impl DraftModel {
             let layer = &self.layers[l];
             matmul_rows(&layer.wk, g, n_pos, &mut *kbuf, &self.pool, self.fast_gemm);
             matmul_rows(&layer.wv, g, n_pos, &mut *vbuf, &self.pool, self.fast_gemm);
-            let inv_freq = &self.inv_freq;
             let kc = &mut self.kv_k[l];
             let vc = &mut self.kv_v[l];
             for r in 0..n_pos {
@@ -673,7 +769,7 @@ impl DraftModel {
                 for kvh in 0..c.n_head_kv {
                     let krow = &mut kbuf[r * nkv + kvh * hd..r * nkv + (kvh + 1) * hd];
                     rmsnorm_inplace(krow, &layer.k_norm, c.eps);
-                    apply_rope_neox(krow, inv_freq, p);
+                    rope_apply(krow, p, cap, &self.rope_cos, &self.rope_sin, &self.inv_freq);
                     let dst = (kvh * cap + slot) * hd;
                     kc[dst..dst + hd].copy_from_slice(krow);
                     let vrow = &vbuf[r * nkv + kvh * hd..r * nkv + (kvh + 1) * hd];
@@ -771,12 +867,12 @@ impl DraftModel {
                 for hh in 0..c.n_head {
                     let qh = &mut q[i * nq + hh * hd..i * nq + (hh + 1) * hd];
                     rmsnorm_inplace(qh, &layer.q_norm, c.eps);
-                    apply_rope_neox(qh, &self.inv_freq, p);
+                    rope_apply(qh, p, cap, &self.rope_cos, &self.rope_sin, &self.inv_freq);
                 }
                 for kvh in 0..c.n_head_kv {
                     let kh = &mut k[i * nkv + kvh * hd..i * nkv + (kvh + 1) * hd];
                     rmsnorm_inplace(kh, &layer.k_norm, c.eps);
-                    apply_rope_neox(kh, &self.inv_freq, p);
+                    rope_apply(kh, p, cap, &self.rope_cos, &self.rope_sin, &self.inv_freq);
                 }
             }
 
@@ -943,22 +1039,10 @@ impl DraftModel {
             dequant_row_into(&self.markov_w1, prev as usize, &mut *m);
             // bias = markov_w2 * m (+ optional bias)
             self.markov_w2.matvec(m, &mut *bias, &self.pool);
-            if let Some(b) = &self.markov_w2_b {
-                for vi in 0..vocab {
-                    bias[vi] += b[vi];
-                }
-            }
-            // argmax(base_k + bias)
+            // argmax(base_k + bias (+ optional bias)) fused/parallel; the
+            // optional markov bias add is folded into the scan.
             let base_k = &base[k * vocab..(k + 1) * vocab];
-            let mut best = 0usize;
-            let mut best_v = f32::NEG_INFINITY;
-            for vi in 0..vocab {
-                let z = base_k[vi] + bias[vi];
-                if z > best_v {
-                    best_v = z;
-                    best = vi;
-                }
-            }
+            let best = argmax_base_bias(base_k, bias, self.markov_w2_b.as_deref(), &self.pool) as usize;
             // confidence = sigmoid(w . [h_final(slot) ; m] + b)
             let cf = if let Some(cw) = &self.conf_w {
                 let hk = &hfin[slot * d..(slot + 1) * d];
