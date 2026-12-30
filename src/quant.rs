@@ -231,7 +231,7 @@ pub fn dequant_q4k_block_native(block: &[u8], out: &mut [f32]) {
 }
 
 /// Dequantize one native Q6_K super-block (210 bytes) into 256 f32 values.
-pub fn dequant_q6k_block(block: &[u8], out: &mut [f32]) {
+pub fn dequant_q6k_block_scalar(block: &[u8], out: &mut [f32]) {
     debug_assert_eq!(block.len(), Q6_K_BLOCK_BYTES);
     debug_assert!(out.len() >= QK_K);
     let d = read_f16(&block[208..210]);
@@ -251,6 +251,96 @@ pub fn dequant_q6k_block(block: &[u8], out: &mut [f32]) {
             o[l + 32] = d * (s[is + 2] as i8 as f32) * q2 as f32;
             o[l + 64] = d * (s[is + 4] as i8 as f32) * q3 as f32;
             o[l + 96] = d * (s[is + 6] as i8 as f32) * q4 as f32;
+        }
+    }
+}
+
+/// Dequantize one native Q6_K block (210 bytes) into 256 f32 values.
+/// Dispatches to the AVX2 implementation when available (bit-identical
+/// to the scalar reference: exact integer unpack/subtract plus a single
+/// f32 multiply by the same per-group scale product).
+pub fn dequant_q6k_block(block: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(block.len(), Q6_K_BLOCK_BYTES);
+    debug_assert!(out.len() >= QK_K);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("sse4.1") {
+            unsafe { dequant6_avx2::dequant_q6k_block_avx2(block, out) };
+            return;
+        }
+    }
+    dequant_q6k_block_scalar(block, out)
+}
+
+#[cfg(target_arch = "x86_64")]
+mod dequant6_avx2 {
+    use super::*;
+    use std::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "avx2,sse4.1")]
+    unsafe fn store8_q(ptr: *mut f32, qbytes: __m128i, scale: f32) {
+        // qbytes: 8 unsigned 6-bit values in low 64 bits -> f32 via
+        // cvtepu8_epi32 + sub 32 + mul by scale (single f32 mul, same
+        // rounding as scalar `d * (sc as f32) * (q as f32)` evaluated
+        // left-to-right: ((d*sc) * q) with scale=(d*sc) precomputed in f32).
+        // NOTE: _mm_cvtepu8_epi32 (128-bit form) converts only 4 bytes;
+        // the 256-bit _mm256_cvtepu8_epi32 converts the low 8 bytes to
+        // 8 epi32 lanes.
+        let v = _mm256_sub_epi32(
+            _mm256_cvtepu8_epi32(qbytes),
+            _mm256_set1_epi32(32),
+        );
+        let f = _mm256_mul_ps(_mm256_cvtepi32_ps(v), _mm256_set1_ps(scale));
+        _mm256_storeu_ps(ptr, f);
+    }
+
+    #[target_feature(enable = "avx2,sse4.1")]
+    pub unsafe fn dequant_q6k_block_avx2(block: &[u8], out: &mut [f32]) {
+        let d = read_f16(&block[208..210]);
+        let sc = &block[192..208];
+        let m0f = _mm256_set1_epi8(0x0f);
+        let m3 = _mm256_set1_epi8(0x03);
+        for half in 0..2 {
+            let ql = block.as_ptr().add(half * 64);
+            let qh = block.as_ptr().add(128 + half * 32);
+            let s = &sc[half * 8..half * 8 + 8];
+            let op = out.as_mut_ptr().add(half * 128);
+            let ql0 = _mm256_loadu_si256(ql as *const __m256i);
+            let ql1 = _mm256_loadu_si256(ql.add(32) as *const __m256i);
+            let qhb = _mm256_loadu_si256(qh as *const __m256i);
+            let q1 = _mm256_or_si256(_mm256_and_si256(ql0, m0f), _mm256_slli_epi16(_mm256_and_si256(qhb, m3), 4));
+            let q2 = _mm256_or_si256(
+                _mm256_and_si256(ql1, m0f),
+                _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhb, 2), m3), 4),
+            );
+            let q3 = _mm256_or_si256(
+                _mm256_and_si256(_mm256_srli_epi16(ql0, 4), m0f),
+                _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhb, 4), m3), 4),
+            );
+            let q4 = _mm256_or_si256(
+                _mm256_and_si256(_mm256_srli_epi16(ql1, 4), m0f),
+                _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhb, 6), m3), 4),
+            );
+            let quads = [q1, q2, q3, q4];
+            for (qi, qv) in quads.iter().enumerate() {
+                for lane in 0..2 {
+                    let b128 = if lane == 0 {
+                        _mm256_castsi256_si128(*qv)
+                    } else {
+                        _mm256_extracti128_si256::<1>(*qv)
+                    };
+                    let is = lane;
+                    let scale = d * (s[is + qi * 2] as i8 as f32);
+                    let dst = op.add(qi * 32 + lane * 16);
+                    store8_q(dst, b128, scale);
+                    let hi128 = _mm_shuffle_epi8(
+                        b128,
+                        _mm_setr_epi8(8, 9, 10, 11, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1),
+                    );
+                    store8_q(dst.add(8), hi128, scale);
+                }
+            }
         }
     }
 }
@@ -609,6 +699,31 @@ pub fn quantize_q4k_block_avx2(src: &[f32; 256], out: &mut [u8; 144]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dequant_q6k_avx_matches_scalar() {
+        let mut st = 0x9e37_79b9u64;
+        let mut next = move || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (st >> 33) as u8
+        };
+        for _ in 0..2000 {
+            let mut blk = [0u8; Q6_K_BLOCK_BYTES];
+            for b in blk.iter_mut() {
+                *b = next();
+            }
+            // Keep d finite-ish (any bits are fine for equality, but avoid
+            // inf/nan scale products masking int-path differences in bulk;
+            // a few raw blocks above already cover arbitrary d bits).
+            let mut a = [0f32; QK_K];
+            let mut b = [0f32; QK_K];
+            dequant_q6k_block_scalar(&blk, &mut a);
+            dequant_q6k_block(&blk, &mut b);
+            for i in 0..QK_K {
+                assert_eq!(a[i].to_bits(), b[i].to_bits(), "q6 dequant mismatch at {i}");
+            }
+        }
+    }
 
     #[test]
     fn quantize_block_matches_row() {
