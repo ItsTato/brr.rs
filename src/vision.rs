@@ -55,7 +55,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------------------
 // Model constants (validated against GGUF metadata at load)
@@ -117,6 +117,8 @@ pub struct VisionEncoder {
     /// Reusable inference scratch buffers (encode takes &self; the mutex
     /// serializes concurrent encodes sharing the buffers).
     ws: Mutex<Workspace>,
+    /// Optional runtime-loaded OpenCL GPU offload for large f32 GEMMs.
+    gpu: Option<Arc<crate::opencl::GpuGemm>>,
 }
 
 // All linear weights below are stored panel-packed as [n/16][k][16] f32
@@ -168,10 +170,117 @@ struct Projector {
     b2: Vec<f32>,     // [OUT_DIM]
 }
 
+fn gpu_eligible(threads: usize) -> bool {
+    if std::env::var_os("BRR_NO_GPU").is_some() {
+        return false;
+    }
+    match std::env::var("BRR_GPU").ok().as_deref() {
+        Some("1") | Some("true") | Some("on") => true,
+        Some("0") | Some("false") | Some("off") => false,
+        _ => threads <= 2,
+    }
+}
+
+fn load_patch(g: &Gguf, file: &mut File) -> Result<Vec<f32>, String> {
+    let w0 = g.tensor_f32_file(file, "v.patch_embd.weight", &[16, 16, 3, 1024])?;
+    let w1 = g.tensor_f32_file(file, "v.patch_embd.weight.1", &[16, 16, 3, 1024])?;
+    let mut patch_raw = vec![0f32; HIDDEN * PATCH_DIM];
+    for o in 0..HIDDEN {
+        for c in 0..PATCH_CHANNELS {
+            let dst = o * PATCH_DIM + c * 2 * 256;
+            let src = o * PATCH_RAW + c * 256;
+            patch_raw[dst..dst + 256].copy_from_slice(&w0[src..src + 256]);
+            patch_raw[dst + 256..dst + 512].copy_from_slice(&w1[src..src + 256]);
+        }
+    }
+    Ok(pack_panels(&patch_raw, HIDDEN, PATCH_DIM))
+}
+
+fn load_layer(g: &Gguf, file: &mut File, il: usize) -> Result<Layer, String> {
+    let p = format!("v.blk.{il}.");
+    let has_conv = g.has_tensor(&format!("{p}conv2d_in_proj.weight"));
+    let has_attn = g.has_tensor(&format!("{p}attn_q.weight"));
+    if has_conv == has_attn {
+        return Err(format!(
+            "layer {il}: ambiguous layer type (conv tensors: {has_conv}, attention tensors: {has_attn})"
+        ));
+    }
+    let ln1 = g.tensor_f32_file(file, &format!("{p}ln1.weight"), &[HIDDEN])?;
+    let ln2 = g.tensor_f32_file(file, &format!("{p}ln2.weight"), &[HIDDEN])?;
+    let gate = g.tensor_f32_file(file, &format!("{p}ffn_gate.weight"), &[HIDDEN, FFN])?;
+    let up = g.tensor_f32_file(file, &format!("{p}ffn_up.weight"), &[HIDDEN, FFN])?;
+    let down = g.tensor_f32_file(file, &format!("{p}ffn_down.weight"), &[FFN, HIDDEN])?;
+    let mut gate_up = Vec::with_capacity(2 * FFN * HIDDEN);
+    gate_up.extend_from_slice(&gate);
+    gate_up.extend_from_slice(&up);
+    drop(gate);
+    drop(up);
+    let ffn = Ffn {
+        gate_up: pack_panels(&gate_up, 2 * FFN, HIDDEN),
+        down: pack_panels(&down, HIDDEN, FFN),
+    };
+    drop(gate_up);
+    drop(down);
+    let op = if has_conv {
+        let in_proj_raw =
+            g.tensor_f32_file(file, &format!("{p}conv2d_in_proj.weight"), &[HIDDEN, 3 * HIDDEN])?;
+        let in_proj = pack_panels(&in_proj_raw, 3 * HIDDEN, HIDDEN);
+        drop(in_proj_raw);
+        let out_proj_raw =
+            g.tensor_f32_file(file, &format!("{p}conv2d_out_proj.weight"), &[HIDDEN, HIDDEN])?;
+        let out_proj = pack_panels(&out_proj_raw, HIDDEN, HIDDEN);
+        drop(out_proj_raw);
+        let spatial = g.tensor_f32_file(file, &format!("{p}conv2d_spatial.weight"), &[3, 3, 1, HIDDEN])?;
+        let mut spatial_t = vec![0f32; 9 * HIDDEN];
+        for oc in 0..HIDDEN {
+            for tap in 0..9 {
+                spatial_t[tap * HIDDEN + oc] = spatial[oc * 9 + tap];
+            }
+        }
+        Op::Conv(ConvBlock {
+            in_proj,
+            out_proj,
+            spatial_t,
+        })
+    } else {
+        let kv_dim = N_KV_HEADS * HEAD_DIM;
+        let mut load_packed = |name: &str, dims: &[usize]| -> Result<Vec<f32>, String> {
+            let raw = g.tensor_f32_file(file, name, dims)?;
+            Ok(pack_panels(&raw, dims[1], dims[0]))
+        };
+        Op::Attn(AttnBlock {
+            q: load_packed(&format!("{p}attn_q.weight"), &[HIDDEN, HIDDEN])?,
+            k: load_packed(&format!("{p}attn_k.weight"), &[HIDDEN, kv_dim])?,
+            v: load_packed(&format!("{p}attn_v.weight"), &[HIDDEN, kv_dim])?,
+            out: load_packed(&format!("{p}attn_out.weight"), &[HIDDEN, HIDDEN])?,
+            q_norm: g.tensor_f32_file(file, &format!("{p}attn_q_norm.weight"), &[HEAD_DIM])?,
+            k_norm: g.tensor_f32_file(file, &format!("{p}attn_k_norm.weight"), &[HEAD_DIM])?,
+        })
+    };
+    Ok(Layer { ln1, ln2, ffn, op })
+}
+
+fn load_projector(g: &Gguf, file: &mut File) -> Result<Projector, String> {
+    let w0_raw = g.tensor_f32_file(file, "mm.0.weight", &[PROJ_IN, PROJ_HIDDEN])?;
+    let w0 = pack_panels(&w0_raw, PROJ_HIDDEN, PROJ_IN);
+    drop(w0_raw);
+    let w2_raw = g.tensor_f32_file(file, "mm.2.weight", &[PROJ_HIDDEN, OUT_DIM])?;
+    let w2 = pack_panels(&w2_raw, OUT_DIM, PROJ_HIDDEN);
+    drop(w2_raw);
+    Ok(Projector {
+        norm_w: g.tensor_f32_file(file, "mm.input_norm.weight", &[HIDDEN])?,
+        norm_b: g.tensor_f32_file(file, "mm.input_norm.bias", &[HIDDEN])?,
+        w0,
+        b0: g.tensor_f32_file(file, "mm.0.bias", &[PROJ_HIDDEN])?,
+        w2,
+        b2: g.tensor_f32_file(file, "mm.2.bias", &[OUT_DIM])?,
+    })
+}
+
 impl VisionEncoder {
     /// Load the vision encoder weights from an LFM3-VL mmproj GGUF file.
     pub fn load(mmproj_gguf: &Path) -> Result<Self, String> {
-        let mut g = Gguf::open(mmproj_gguf)?;
+        let g = Gguf::open(mmproj_gguf)?;
         validate_metadata(&g)?;
 
         let norm_eps = g
@@ -181,125 +290,108 @@ impl VisionEncoder {
             return Err(format!("invalid vision norm epsilon {norm_eps}"));
         }
 
-        // Patch embedding: GGUF stores two temporal kernels [kw=16, kh=16, c=3, out=1024],
-        // each in [out][channel][patch_y][patch_x] memory order. HF's patch
-        // vector is flattened (channel, temporal, patch_y, patch_x), so build
-        // the HF-layout weight [out, 1536]: for every channel, slice 0's 256
-        // values followed by slice 1's 256 values.
-        let w0 = g.tensor_f32("v.patch_embd.weight", &[16, 16, 3, 1024])?;
-        let w1 = g.tensor_f32("v.patch_embd.weight.1", &[16, 16, 3, 1024])?;
-        let mut patch_raw = vec![0f32; HIDDEN * PATCH_DIM];
-        for o in 0..HIDDEN {
-            for c in 0..PATCH_CHANNELS {
-                let dst = o * PATCH_DIM + c * 2 * 256;
-                let src = o * PATCH_RAW + c * 256;
-                patch_raw[dst..dst + 256].copy_from_slice(&w0[src..src + 256]);
-                patch_raw[dst + 256..dst + 512].copy_from_slice(&w1[src..src + 256]);
-            }
+        // Parallel tensor loading: the 379 MB mmproj is otherwise converted and
+        // panel-packed sequentially, which costs ~1.2 s per image process.
+        // Workers read disjoint tensors through their own file handles via
+        // `pread`-style seek+read, so no shared cursor is mutated.
+        enum LoadOut {
+            Patch(Vec<f32>),
+            Embed(Vec<f32>),
+            Layer(Layer),
+            Projector(Projector),
         }
-        drop(w0);
-        drop(w1);
-        let patch_w = pack_panels(&patch_raw, HIDDEN, PATCH_DIM);
-        drop(patch_raw);
-
-        let embed_norm = g.tensor_f32("v.embedding_norm.weight", &[HIDDEN])?;
-
-        let mut layers = Vec::with_capacity(N_LAYERS);
-        let mut n_conv = 0usize;
-        let mut n_attn = 0usize;
-        for il in 0..N_LAYERS {
-            let p = format!("v.blk.{il}.");
-            let has_conv = g.has_tensor(&format!("{p}conv2d_in_proj.weight"));
-            let has_attn = g.has_tensor(&format!("{p}attn_q.weight"));
-            if has_conv == has_attn {
-                return Err(format!(
-                    "layer {il}: ambiguous layer type (conv tensors: {has_conv}, attention tensors: {has_attn})"
-                ));
-            }
-            let ln1 = g.tensor_f32(&format!("{p}ln1.weight"), &[HIDDEN])?;
-            let ln2 = g.tensor_f32(&format!("{p}ln2.weight"), &[HIDDEN])?;
-
-            let gate = g.tensor_f32(&format!("{p}ffn_gate.weight"), &[HIDDEN, FFN])?;
-            let up = g.tensor_f32(&format!("{p}ffn_up.weight"), &[HIDDEN, FFN])?;
-            let down = g.tensor_f32(&format!("{p}ffn_down.weight"), &[FFN, HIDDEN])?;
-            let mut gate_up = Vec::with_capacity(2 * FFN * HIDDEN);
-            gate_up.extend_from_slice(&gate);
-            gate_up.extend_from_slice(&up);
-            drop(gate);
-            drop(up);
-            let ffn = Ffn {
-                gate_up: pack_panels(&gate_up, 2 * FFN, HIDDEN),
-                down: pack_panels(&down, HIDDEN, FFN),
-            };
-            drop(gate_up);
-            drop(down);
-
-            let op = if has_conv {
-                n_conv += 1;
-                let in_proj_raw =
-                    g.tensor_f32(&format!("{p}conv2d_in_proj.weight"), &[HIDDEN, 3 * HIDDEN])?;
-                let in_proj = pack_panels(&in_proj_raw, 3 * HIDDEN, HIDDEN);
-                drop(in_proj_raw);
-                let out_proj_raw =
-                    g.tensor_f32(&format!("{p}conv2d_out_proj.weight"), &[HIDDEN, HIDDEN])?;
-                let out_proj = pack_panels(&out_proj_raw, HIDDEN, HIDDEN);
-                drop(out_proj_raw);
-                let spatial =
-                    g.tensor_f32(&format!("{p}conv2d_spatial.weight"), &[3, 3, 1, HIDDEN])?;
-                // [oc][kh][kw] (channel-major kernels) -> [kh*3+kw][oc] for vectorized channel passes
-                let mut spatial_t = vec![0f32; 9 * HIDDEN];
-                for oc in 0..HIDDEN {
-                    for tap in 0..9 {
-                        spatial_t[tap * HIDDEN + oc] = spatial[oc * 9 + tap];
+        let ntasks = N_LAYERS + 3; // patch, embed, layers, projector
+        let nworkers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(ntasks);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<Result<LoadOut, String>>>> =
+            (0..ntasks).map(|_| std::sync::Mutex::new(None)).collect();
+        let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..nworkers {
+                let slots = &slots;
+                let next = &next;
+                let first_err = &first_err;
+                let g = &g;
+                scope.spawn(move || {
+                    let mut file = match File::open(mmproj_gguf) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            let mut er = first_err.lock().unwrap();
+                            if er.is_none() {
+                                *er = Some(format!("cannot open {}: {e}", mmproj_gguf.display()));
+                            }
+                            return;
+                        }
+                    };
+                    loop {
+                        if first_err.lock().unwrap().is_some() {
+                            break;
+                        }
+                        let task = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if task >= ntasks {
+                            break;
+                        }
+                        let res = match task {
+                            0 => load_patch(g, &mut file).map(LoadOut::Patch),
+                            1 => g
+                                .tensor_f32_file(&mut file, "v.embedding_norm.weight", &[HIDDEN])
+                                .map(LoadOut::Embed),
+                            16 => load_projector(g, &mut file).map(LoadOut::Projector),
+                            _ => load_layer(g, &mut file, task - 2).map(LoadOut::Layer),
+                        };
+                        if let Err(e) = &res {
+                            let mut er = first_err.lock().unwrap();
+                            if er.is_none() {
+                                *er = Some(e.clone());
+                            }
+                        }
+                        *slots[task].lock().unwrap() = Some(res);
                     }
+                });
+            }
+        });
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(e);
+        }
+        let mut outputs: Vec<Option<LoadOut>> = Vec::with_capacity(ntasks);
+        for (i, slot) in slots.into_iter().enumerate() {
+            let v = slot.into_inner().unwrap().ok_or_else(|| format!("vision load task {i} did not run"))?;
+            outputs.push(Some(v?));
+        }
+        let patch_w = match outputs[0].take().unwrap() {
+            LoadOut::Patch(v) => v,
+            _ => return Err("internal: patch slot mismatch".into()),
+        };
+        let embed_norm = match outputs[1].take().unwrap() {
+            LoadOut::Embed(v) => v,
+            _ => return Err("internal: embed slot mismatch".into()),
+        };
+        let mut layers = Vec::with_capacity(N_LAYERS);
+        let (mut n_conv, mut n_attn) = (0usize, 0usize);
+        for il in 0..N_LAYERS {
+            match outputs[2 + il].take().unwrap() {
+                LoadOut::Layer(l) => {
+                    match l.op {
+                        Op::Conv(_) => n_conv += 1,
+                        Op::Attn(_) => n_attn += 1,
+                    }
+                    layers.push(l);
                 }
-                Op::Conv(ConvBlock {
-                    in_proj,
-                    out_proj,
-                    spatial_t,
-                })
-            } else {
-                n_attn += 1;
-                let kv_dim = N_KV_HEADS * HEAD_DIM;
-                let load_packed = |g: &mut Gguf, name: &str, dims: &[usize]| -> Result<Vec<f32>, String> {
-                    let raw = g.tensor_f32(name, dims)?;
-                    Ok(pack_panels(&raw, dims[1], dims[0]))
-                };
-                Op::Attn(AttnBlock {
-                    q: load_packed(&mut g, &format!("{p}attn_q.weight"), &[HIDDEN, HIDDEN])?,
-                    k: load_packed(&mut g, &format!("{p}attn_k.weight"), &[HIDDEN, kv_dim])?,
-                    v: load_packed(&mut g, &format!("{p}attn_v.weight"), &[HIDDEN, kv_dim])?,
-                    out: load_packed(&mut g, &format!("{p}attn_out.weight"), &[HIDDEN, HIDDEN])?,
-                    q_norm: g.tensor_f32(&format!("{p}attn_q_norm.weight"), &[HEAD_DIM])?,
-                    k_norm: g.tensor_f32(&format!("{p}attn_k_norm.weight"), &[HEAD_DIM])?,
-                })
-            };
-            layers.push(Layer {
-                ln1,
-                ln2,
-                ffn,
-                op,
-            });
+                _ => return Err("internal: layer slot mismatch".into()),
+            }
         }
         if n_conv != 8 || n_attn != 6 {
             return Err(format!(
                 "unexpected layer mix: {n_conv} conv + {n_attn} attention (expected 8 + 6)"
             ));
         }
-
-        let w0_raw = g.tensor_f32("mm.0.weight", &[PROJ_IN, PROJ_HIDDEN])?;
-        let w0 = pack_panels(&w0_raw, PROJ_HIDDEN, PROJ_IN);
-        drop(w0_raw);
-        let w2_raw = g.tensor_f32("mm.2.weight", &[PROJ_HIDDEN, OUT_DIM])?;
-        let w2 = pack_panels(&w2_raw, OUT_DIM, PROJ_HIDDEN);
-        drop(w2_raw);
-        let projector = Projector {
-            norm_w: g.tensor_f32("mm.input_norm.weight", &[HIDDEN])?,
-            norm_b: g.tensor_f32("mm.input_norm.bias", &[HIDDEN])?,
-            w0,
-            b0: g.tensor_f32("mm.0.bias", &[PROJ_HIDDEN])?,
-            w2,
-            b2: g.tensor_f32("mm.2.bias", &[OUT_DIM])?,
+        let projector = match outputs[2 + N_LAYERS].take().unwrap() {
+            LoadOut::Projector(p) => p,
+            _ => return Err("internal: projector slot mismatch".into()),
         };
 
         let mut inv_freq = [0f32; ROPE_FREQS];
@@ -308,11 +400,20 @@ impl VisionEncoder {
             *f = (1.0f64 / VISION_ROPE_THETA.powf((2 * k) as f64 / (ROPE_FREQS * 2) as f64)) as f32;
         }
 
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 8);
+        let threads = crate::pool::physical_cores().clamp(1, 8);
 
+        // GPU offload auto-enables only when CPU parallelism is constrained
+        // (<=2 threads), where the iGPU adds throughput without stealing a
+        // compute-saturated CPU's power budget. `BRR_GPU=1` forces it on for
+        // any thread count (and `BRR_GPU=0`/`BRR_NO_GPU=1` disables it).
+        let gpu = if gpu_eligible(threads) {
+            crate::opencl::GpuGemm::new().map(Arc::new)
+        } else {
+            None
+        };
+        if std::env::var_os("BRR_GPU_DEBUG").is_some() {
+            eprintln!("[vision] GPU offload: {}", if gpu.is_some() { "enabled" } else { "unavailable/disabled" });
+        }
         Ok(Self {
             patch_w,
             embed_norm,
@@ -322,6 +423,7 @@ impl VisionEncoder {
             inv_freq,
             threads,
             ws: Mutex::new(Workspace::default()),
+            gpu,
         })
     }
 
@@ -394,6 +496,12 @@ impl VisionEncoder {
     /// Set the number of worker threads (clamped to at least 1).
     pub fn set_threads(&mut self, n: usize) {
         self.threads = n.max(1);
+        let want = gpu_eligible(self.threads);
+        if want && self.gpu.is_none() {
+            self.gpu = crate::opencl::GpuGemm::new().map(Arc::new);
+        } else if !want && self.gpu.is_some() {
+            self.gpu = None;
+        }
     }
 
     fn lock_ws(&self) -> std::sync::MutexGuard<'_, Workspace> {
@@ -448,7 +556,7 @@ impl VisionEncoder {
         let mut hidden = std::mem::take(&mut ws.hidden);
         ensure(&mut hidden, n * HIDDEN);
         let hidden = &mut hidden[..n * HIDDEN];
-        gemm(x0, n, PATCH_DIM, &self.patch_w, HIDDEN, hidden, threads);
+        gemm(x0, n, PATCH_DIM, &self.patch_w, HIDDEN, hidden, threads, self.gpu.as_deref());
         rmsnorm_inplace(hidden, &self.embed_norm, self.norm_eps, threads);
         hook(usize::MAX, hidden);
 
@@ -498,6 +606,7 @@ impl VisionEncoder {
                     gh,
                     gw,
                     threads,
+                    self.gpu.as_deref(),
                     &mut ws.proj,
                     &mut ws.gated,
                     &mut ws.conv,
@@ -510,6 +619,7 @@ impl VisionEncoder {
                     &rope,
                     self.norm_eps,
                     threads,
+                    self.gpu.as_deref(),
                     &mut ws.q,
                     &mut ws.k,
                     &mut ws.v,
@@ -531,6 +641,7 @@ impl VisionEncoder {
                 &ws.normed[..n * HIDDEN],
                 n,
                 threads,
+                self.gpu.as_deref(),
                 &mut ws.gu,
                 &mut ws.mid,
                 &mut ws.delta,
@@ -596,7 +707,7 @@ impl VisionEncoder {
         // mm.0: 4096 -> 4096 + bias + exact GELU.
         ensure(z_buf, m * PROJ_HIDDEN);
         let z = &mut z_buf[..m * PROJ_HIDDEN];
-        gemm(merged, m, PROJ_IN, &proj.w0, PROJ_HIDDEN, z, threads);
+        gemm(merged, m, PROJ_IN, &proj.w0, PROJ_HIDDEN, z, threads, self.gpu.as_deref());
         let zptr = SyncPtr(z.as_mut_ptr());
         par_for(m, threads, |i| {
             let zptr = zptr;
@@ -611,7 +722,7 @@ impl VisionEncoder {
 
         // mm.2: 4096 -> 2048 + bias.
         let mut out = vec![0f32; m * OUT_DIM];
-        gemm(z, m, PROJ_HIDDEN, &proj.w2, OUT_DIM, &mut out, threads);
+        gemm(z, m, PROJ_HIDDEN, &proj.w2, OUT_DIM, &mut out, threads, self.gpu.as_deref());
         let optr = SyncPtr(out.as_mut_ptr());
         par_for(m, threads, |i| {
             let optr = optr;
@@ -702,6 +813,7 @@ fn ffn_forward(
     x: &[f32],
     n: usize,
     threads: usize,
+    gpu: Option<&crate::opencl::GpuGemm>,
     gu_buf: &mut Vec<f32>,
     mid_buf: &mut Vec<f32>,
     out_buf: &mut Vec<f32>,
@@ -714,7 +826,7 @@ fn ffn_forward(
     let out = &mut out_buf[..n * HIDDEN];
 
     // gate and up projections fused into one GEMM: [n, 2*FFN]
-    gemm(x, n, HIDDEN, &ffn.gate_up, 2 * FFN, gu, threads);
+    gemm(x, n, HIDDEN, &ffn.gate_up, 2 * FFN, gu, threads, gpu);
     let mptr = SyncPtr(mid.as_mut_ptr());
     let gu_ref: &[f32] = gu;
     #[cfg(target_arch = "x86_64")]
@@ -737,7 +849,7 @@ fn ffn_forward(
             }
         }
     });
-    gemm(mid, n, FFN, &ffn.down, HIDDEN, out, threads);
+    gemm(mid, n, FFN, &ffn.down, HIDDEN, out, threads, gpu);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -747,6 +859,7 @@ fn conv_forward(
     gh: usize,
     gw: usize,
     threads: usize,
+    gpu: Option<&crate::opencl::GpuGemm>,
     proj_buf: &mut Vec<f32>,
     gated_buf: &mut Vec<f32>,
     conv_buf: &mut Vec<f32>,
@@ -763,7 +876,7 @@ fn conv_forward(
     let out = &mut out_buf[..n * HIDDEN];
 
     // in_proj -> [n, 3*HIDDEN], chunks B | C | X
-    gemm(x, n, HIDDEN, &blk.in_proj, 3 * HIDDEN, proj, threads);
+    gemm(x, n, HIDDEN, &blk.in_proj, 3 * HIDDEN, proj, threads, gpu);
 
     // gated = B * X
     let gptr = SyncPtr(gated.as_mut_ptr());
@@ -796,7 +909,7 @@ fn conv_forward(
     });
 
     // out_proj
-    gemm(conv, n, HIDDEN, &blk.out_proj, HIDDEN, out, threads);
+    gemm(conv, n, HIDDEN, &blk.out_proj, HIDDEN, out, threads, gpu);
 }
 
 /// Depthwise 3x3 convolution with zero padding 1 over a raster (gh x gw) grid.
@@ -893,6 +1006,7 @@ fn attn_forward(
     rope: &RopeTables,
     eps: f32,
     threads: usize,
+    gpu: Option<&crate::opencl::GpuGemm>,
     q_buf: &mut Vec<f32>,
     k_buf: &mut Vec<f32>,
     v_buf: &mut Vec<f32>,
@@ -911,9 +1025,9 @@ fn attn_forward(
     let attn_out = &mut attn_buf[..n * HIDDEN];
     let out = &mut out_buf[..n * HIDDEN];
 
-    gemm(x, n, HIDDEN, &blk.q, HIDDEN, q, threads);
-    gemm(x, n, HIDDEN, &blk.k, kv_dim, k, threads);
-    gemm(x, n, HIDDEN, &blk.v, kv_dim, v, threads);
+    gemm(x, n, HIDDEN, &blk.q, HIDDEN, q, threads, gpu);
+    gemm(x, n, HIDDEN, &blk.k, kv_dim, k, threads, gpu);
+    gemm(x, n, HIDDEN, &blk.v, kv_dim, v, threads, gpu);
 
     // Per-head RMSNorm + axial RoPE on Q and K.
     qk_norm_rope(q, n, N_HEADS, &blk.q_norm, rope, eps, threads);
@@ -996,7 +1110,7 @@ fn attn_forward(
         });
     }
 
-    gemm(attn_out, n, HIDDEN, &blk.out, HIDDEN, out, threads);
+    gemm(attn_out, n, HIDDEN, &blk.out, HIDDEN, out, threads, gpu);
 }
 
 /// Per-head RMSNorm (over HEAD_DIM) followed by axial RoPE. `v` is laid out
@@ -1536,17 +1650,40 @@ unsafe fn gemm_tile_scalar(
 
 /// Tiled, multithreaded GEMM: `y[m, n] = x[m, k] * W[n, k]^T`, where `wp` is
 /// the panel-packed form of `W` (see [`pack_panels`]). Dispatches to AVX2+FMA
-/// when available, scalar otherwise.
-fn gemm(x: &[f32], m: usize, k: usize, wp: &[f32], n: usize, y: &mut [f32], threads: usize) {
+/// when available, scalar otherwise, and optionally splits columns with the
+/// OpenCL GPU offload helper.
+fn gemm(x: &[f32], m: usize, k: usize, wp: &[f32], n: usize, y: &mut [f32], threads: usize, gpu: Option<&crate::opencl::GpuGemm>) {
     assert!(m > 0 && k > 0 && n > 0, "gemm: empty dimensions");
     assert_eq!(n % PANEL, 0, "gemm: n must be a multiple of {PANEL}");
     assert!(x.len() >= m * k, "gemm: x too small");
     assert!(wp.len() >= n * k, "gemm: packed weights too small");
     assert!(y.len() >= m * n, "gemm: y too small");
+    if let Some(g) = gpu {
+        let yptr = y.as_mut_ptr();
+        let ylen = y.len();
+        let ok = unsafe {
+            g.hybrid_gemm(
+                x, m, k, wp, n, yptr,
+                |n_cpu| {
+                    let ys = std::slice::from_raw_parts_mut(yptr, ylen);
+                    gemm_cpu(x, m, k, wp, n, ys, threads, n_cpu);
+                },
+                threads,
+            )
+        };
+        if ok {
+            return;
+        }
+    }
+    gemm_cpu(x, m, k, wp, n, y, threads, n);
+}
 
-    let nc = GEMM_NC.min(n);
+/// CPU-only tiled GEMM writing the leading `n_cols` output columns (row stride
+/// remains `n`, so hybrid CPU+GPU calls can fill disjoint column ranges).
+fn gemm_cpu(x: &[f32], m: usize, k: usize, wp: &[f32], n: usize, y: &mut [f32], threads: usize, n_cols: usize) {
+    let nc = GEMM_NC.min(n_cols);
     let row_tiles = (m + GEMM_RB - 1) / GEMM_RB;
-    let col_panels = (n + nc - 1) / nc;
+    let col_panels = (n_cols + nc - 1) / nc;
     let total = row_tiles * col_panels;
     let nt = threads.min(total).max(1);
 
@@ -1568,7 +1705,7 @@ fn gemm(x: &[f32], m: usize, k: usize, wp: &[f32], n: usize, y: &mut [f32], thre
             let r0 = rt * GEMM_RB;
             let rm = GEMM_RB.min(m - r0);
             let c0 = cp * nc;
-            let cn = nc.min(n - c0);
+            let cn = nc.min(n_cols - c0);
             #[cfg(target_arch = "x86_64")]
             if use_avx2 {
                 unsafe {
@@ -2119,9 +2256,14 @@ impl Gguf {
         self.kv.get(key).and_then(|v| v.as_str())
     }
 
-    /// Load a tensor, validating its GGUF dimensions, and convert to f32.
-    /// `expect_dims` are in GGUF order (ne[0], ne[1], ...).
-    fn tensor_f32(&mut self, name: &str, expect_dims: &[usize]) -> Result<Vec<f32>, String> {
+    /// Load a tensor, validating its GGUF dimensions, and convert to f32,
+    /// using an explicit file handle so parallel workers do not share a cursor.
+    fn tensor_f32_file(
+        &self,
+        file: &mut File,
+        name: &str,
+        expect_dims: &[usize],
+    ) -> Result<Vec<f32>, String> {
         let (dims, ty, offset) = {
             let info = self
                 .infos
@@ -2154,8 +2296,11 @@ impl Gguf {
         if start + nbytes as u64 > self.cur.len {
             return Err(format!("tensor '{name}': data extends past end of file"));
         }
-        self.cur.pos = start;
-        let raw = self.cur.read_vec(nbytes)?;
+        file.seek(SeekFrom::Start(start))
+            .map_err(|e| format!("seek failed for '{name}': {e}"))?;
+        let mut raw = vec![0u8; nbytes];
+        file.read_exact(&mut raw)
+            .map_err(|e| format!("read failed for '{name}': {e}"))?;
         let mut out = vec![0f32; n];
         match ty {
             GGML_TYPE_F32 => {
@@ -2186,6 +2331,15 @@ impl Gguf {
             return Err(format!("tensor '{name}' contains non-finite values"));
         }
         Ok(out)
+    }
+
+    /// Load a tensor, validating its GGUF dimensions, and convert to f32.
+    /// `expect_dims` are in GGUF order (ne[0], ne[1], ...).
+    #[allow(dead_code)]
+    fn tensor_f32(&mut self, name: &str, expect_dims: &[usize]) -> Result<Vec<f32>, String> {
+        let file = self.cur.file.try_clone().map_err(|e| format!("clone file: {e}"))?;
+        let mut file = file;
+        self.tensor_f32_file(&mut file, name, expect_dims)
     }
 }
 

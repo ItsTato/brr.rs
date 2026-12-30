@@ -167,7 +167,7 @@ pub fn repack_q4k(src: &[u8]) -> Vec<u8> {
     // Large tensors (hundreds of MB at load) repack in parallel across
     // block-aligned chunks; small ones stay single-threaded.
     let nthreads = if src.len() >= (4 << 20) {
-        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8)
+        crate::pool::physical_cores().min(8).max(1)
     } else {
         1
     };

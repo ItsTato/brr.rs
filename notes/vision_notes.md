@@ -30,7 +30,7 @@ impl VisionEncoder {
 * `encode_raster` is the same computation taking patches already in raster order
   (`p = row * grid_w + col`). Output is bitwise identical to `encode`.
 * `grid_h`, `grid_w` must be even and non-zero; `num_patches <= 65536`.
-* Default threads = `available_parallelism` clamped to 1..=8 (8 on Che).
+* Default threads = physical core count clamped to 1..=8 (4 on Che; 8 logical/SMT does not help f32 GEMMs and uses ~2x CPU time).
   `set_threads` changes it. Results are bitwise identical for any thread count
   (1 vs 8 verified); the scratch workspace is behind a `Mutex` so `encode(&self)`
   is `Sync` and concurrent calls are serialized safely.
@@ -166,8 +166,8 @@ Optimizations in final code:
   and `lfm3vl.cpp` (patchifier split, spatial conv, RoPE sections {16,16,0,0},
   projector interleave), but end-to-end LM caption quality still depends on the
   lead's integration test against Ollama.
-* 4 threads matched or beat 8 threads on this 4-core laptop; default remains 8
-  (per spec) and can be lowered via `set_threads(4)`.
+* 4 threads match or beat 8 threads on this 4-core laptop; default is now the
+  physical core count (4) and can be changed via `set_threads(n)`.
 * Non-x86_64 builds use the scalar path (compiled only on x86_64 here; scalar
   path was exercised via `BRR_VISION_SCALAR=1` on x86_64).
 * `encode` holds the workspace mutex for the whole call, so concurrent encodes

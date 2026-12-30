@@ -50,35 +50,7 @@ struct Common {
 /// threads measured *slower* than 4 physical cores for prefill
 /// (49 vs 61 tok/s at 256 tokens) with no decode gain.
 fn default_threads() -> usize {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") {
-            let mut seen = std::collections::HashSet::new();
-            let (mut phys, mut core) = (0u32, 0u32);
-            let mut have = false;
-            for line in info.lines() {
-                if line.is_empty() {
-                    if have {
-                        seen.insert((phys, core));
-                    }
-                    have = false;
-                } else if let Some(v) = line.strip_prefix("physical id") {
-                    phys = v.split(':').nth(1).and_then(|x| x.trim().parse().ok()).unwrap_or(0);
-                    have = true;
-                } else if let Some(v) = line.strip_prefix("core id") {
-                    core = v.split(':').nth(1).and_then(|x| x.trim().parse().ok()).unwrap_or(0);
-                    have = true;
-                }
-            }
-            if have {
-                seen.insert((phys, core));
-            }
-            if !seen.is_empty() {
-                return seen.len();
-            }
-        }
-    }
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+    brr::pool::physical_cores()
 }
 
 impl Default for Common {
@@ -266,36 +238,20 @@ struct PromptInfo {
     image_sizes: Vec<(usize, usize)>,
 }
 
-fn build_prompt(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) -> Result<PromptInfo, String> {
-    let mut image_batches = Vec::new();
+fn prepare_prompt(c: &Common, tok: &Tokenizer) -> Result<(PromptInfo, Vec<VisionImage>), String> {
+    let mut pending: Vec<VisionImage> = Vec::new();
     let mut grid_sizes = Vec::new();
-    let mut feats = Vec::new();
     let mut total_img_tokens = 0usize;
     if !c.images.is_empty() {
-        let enc = encoder.ok_or("--image requires --mmproj <path>")?;
-        let t0 = std::time::Instant::now();
         for p in &c.images {
             let img = RgbImage::load_with_fallback(p).map_err(|e| format!("image {}: {e}", p.display()))?;
             let proc = image::preprocess_image(&img).map_err(|e| format!("preprocess {}: {e}", p.display()))?;
             let vi = VisionImage { grid_h: proc.grid_h, grid_w: proc.grid_w, patches: proc.pixel_values };
-            let f = enc.encode(&vi).map_err(|e| format!("vision encode: {e}"))?;
-            if !c.quiet && !c.json {
-                eprintln!(
-                    "[brr] image {}: {}x{} patches ({} tokens) encoded in {:.2}s",
-                    p.display(),
-                    proc.grid_h,
-                    proc.grid_w,
-                    proc.num_image_tokens,
-                    t0.elapsed().as_secs_f64()
-                );
-            }
             total_img_tokens += proc.num_image_tokens;
             grid_sizes.push((proc.grid_h, proc.grid_w));
-            feats.extend_from_slice(&f);
-            image_batches.push(vi);
+            pending.push(vi);
         }
     }
-    let _ = &image_batches;
     let ids;
     if let Some(ids0) = &c.ids {
         ids = ids0.clone();
@@ -324,7 +280,6 @@ fn build_prompt(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) ->
         let opts = ChatOptions { add_generation_prompt: true, enable_thinking: c.think, preserve_thinking: false };
         let text = chat::render_chat(&msgs, &opts)?;
         let mut raw_ids = tok.encode(&text);
-        // Expand image placeholders to one token per merged image feature.
         if c.images.is_empty() {
             ids = raw_ids;
         } else {
@@ -354,7 +309,33 @@ fn build_prompt(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) ->
     if c.dump_tokens {
         eprintln!("prompt ids ({}): {}", ids.len(), ids.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
     }
-    Ok(PromptInfo { prompt_ids: ids, image_features: feats, num_image_tokens: total_img_tokens, image_sizes: grid_sizes })
+    Ok((PromptInfo { prompt_ids: ids, image_features: Vec::new(), num_image_tokens: total_img_tokens, image_sizes: grid_sizes }, pending))
+}
+
+fn build_prompt(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) -> Result<PromptInfo, String> {
+    let (mut pinfo, pending) = prepare_prompt(c, tok)?;
+    if !pending.is_empty() {
+        let enc = encoder.ok_or("--image requires --mmproj <path>")?;
+        let mut feats = Vec::new();
+        for (i, vi) in pending.into_iter().enumerate() {
+            let t0 = std::time::Instant::now();
+            let f = enc.encode(&vi).map_err(|e| format!("vision encode: {e}"))?;
+            let path = c.images.get(i).map(|p| p.display().to_string()).unwrap_or_default();
+            if !c.quiet && !c.json {
+                eprintln!(
+                    "[brr] image {}: {}x{} patches ({} tokens) encoded in {:.2}s",
+                    path,
+                    vi.grid_h,
+                    vi.grid_w,
+                    vi.grid_h * vi.grid_w / 4,
+                    t0.elapsed().as_secs_f64()
+                );
+            }
+            feats.extend_from_slice(&f);
+        }
+        pinfo.image_features = feats;
+    }
+    Ok(pinfo)
 }
 
 fn build_embeddings(model: &Model, p: &PromptInfo, tok: &Tokenizer) -> Vec<f32> {
@@ -579,7 +560,7 @@ fn cmd_info(c: &Common, tok: &Tokenizer, model_path: &Path, mmproj: Option<&Path
 }
 
 fn cmd_run(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) -> Result<(), String> {
-    let pinfo = build_prompt(c, tok, encoder)?;
+    let (mut pinfo, pending) = prepare_prompt(c, tok)?;
     if pinfo.prompt_ids.is_empty() {
         return Err("empty prompt".into());
     }
@@ -587,7 +568,41 @@ fn cmd_run(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) -> Resu
     let max_seq = c.ctx.unwrap_or(0).max(need_ctx);
     let lm_path = c.model.clone();
     let load0 = std::time::Instant::now();
-    let mut model = Model::load(&lm_path, max_seq, c.threads)?;
+    // For image requests, overlap target-model loading on spare CPU threads
+    // with vision encoding (which itself uses the CPU pool + optional GPU).
+    let load_threads = c.threads;
+    let overlap = !pending.is_empty() && std::env::var_os("BRR_NO_OVERLAP").is_none();
+    let load_handle = if overlap {
+        let p = lm_path.clone();
+        Some(std::thread::spawn(move || Model::load(&p, max_seq, load_threads)))
+    } else {
+        None
+    };
+    if !pending.is_empty() {
+        let enc = encoder.ok_or("--image requires --mmproj <path>")?;
+        let mut feats = Vec::new();
+        for (i, vi) in pending.into_iter().enumerate() {
+            let t0 = std::time::Instant::now();
+            let f = enc.encode(&vi).map_err(|e| format!("vision encode: {e}"))?;
+            let path = c.images.get(i).map(|p| p.display().to_string()).unwrap_or_default();
+            if !c.quiet && !c.json {
+                eprintln!(
+                    "[brr] image {}: {}x{} patches ({} tokens) encoded in {:.2}s",
+                    path,
+                    vi.grid_h,
+                    vi.grid_w,
+                    vi.grid_h * vi.grid_w / 4,
+                    t0.elapsed().as_secs_f64()
+                );
+            }
+            feats.extend_from_slice(&f);
+        }
+        pinfo.image_features = feats;
+    }
+    let mut model = match load_handle {
+        Some(h) => h.join().map_err(|_| "model load thread panicked".to_string())??,
+        None => Model::load(&lm_path, max_seq, c.threads)?,
+    };
     let load_s = load0.elapsed().as_secs_f64();
     let mut draft_model = load_draft(c, max_seq)?;
     let emb = build_embeddings(&model, &pinfo, tok);
@@ -910,10 +925,13 @@ fn main() {
         if cmd == "info" {
             return cmd_info(&c, &tok, &c.model, c.mmproj.as_deref());
         }
-        let encoder = match &c.mmproj {
+        let mut encoder = match &c.mmproj {
             Some(p) if !c.images.is_empty() => Some(VisionEncoder::load(p)?),
             _ => None,
         };
+        if let Some(enc) = encoder.as_mut() {
+            enc.set_threads(c.threads.max(1));
+        }
         match cmd {
             "run" => {
                 if !c.quiet && !c.json {

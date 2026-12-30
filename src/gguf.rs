@@ -246,7 +246,7 @@ impl Gguf {
                 unsafe {
                     head.set_len(file_len);
                 }
-                let nth = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
+                let nth = crate::pool::physical_cores().min(8).max(1);
                 let chunk = file_len.div_ceil(nth.max(1));
                 let read_res: Result<(), String> = std::thread::scope(|scope| {
                     let fr = &f;

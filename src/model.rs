@@ -289,7 +289,8 @@ impl Model {
             // Scalar dequant+requant of 128k rows took ~0.6s; split rows
             // across threads (each thread owns a contiguous row range and
             // concatenates its packed output in row order).
-            let nch = threads.max(1).min(cfg.vocab.max(1));
+            let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(threads);
+            let nch = logical.min(8).max(1).min(cfg.vocab.max(1));
             let chunk_rows = cfg.vocab.div_ceil(nch);
             let parts: Vec<Vec<u8>> = std::thread::scope(|scope| {
                 let mut handles = Vec::new();

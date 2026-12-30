@@ -8,6 +8,7 @@ pub mod gguf;
 pub mod image;
 pub mod kernels;
 pub mod model;
+pub mod opencl;
 pub mod pool;
 pub mod quant;
 pub mod sampler;

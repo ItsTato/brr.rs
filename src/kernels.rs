@@ -427,7 +427,10 @@ impl Mat {
                     #[cfg(target_arch = "x86_64")]
                     {
                         // Cache-blocked fused kernel: each weight row is unpacked
-                        // once and applied to 8 tokens at a time.
+                        // once and applied to 8 tokens at a time. For tails
+                        // smaller than 8 tokens (e.g. spec verify t=9/10 or
+                        // t=5/6/7) use exact per-token dots instead of a padded
+                        // 8-token tile, which otherwise computes 2-4x wasted rows.
                         let x_tile = 8 * cols;
                         let budget = 176 * 1024usize;
                         let rb_max = ((budget.saturating_sub(x_tile) / stride).max(4) / 4 * 4).min(64);
@@ -436,16 +439,26 @@ impl Mat {
                             let nr = rb_max.min(r1 - rb);
                             let mut tt = 0usize;
                             while tt < t {
-                                let nt = (t - tt).min(8);
-                                for r in rb..rb + nr {
-                                    let row = &w[r * stride..(r + 1) * stride];
-                                    let mut out = [0f32; 8];
-                                    avx2::dot_q6k_row_q8_8t(row, xq, tt, &mut out);
-                                    for k in 0..nt {
-                                        *yp.add((tt + k) * rows + r) = out[k];
+                                let rem = t - tt;
+                                if rem >= 8 {
+                                    for r in rb..rb + nr {
+                                        let row = &w[r * stride..(r + 1) * stride];
+                                        let mut out = [0f32; 8];
+                                        avx2::dot_q6k_row_q8_8t(row, xq, tt, &mut out);
+                                        for k in 0..8 {
+                                            *yp.add((tt + k) * rows + r) = out[k];
+                                        }
                                     }
+                                    tt += 8;
+                                } else {
+                                    for r in rb..rb + nr {
+                                        let row = &w[r * stride..(r + 1) * stride];
+                                        for k in 0..rem {
+                                            *yp.add((tt + k) * rows + r) = dot_q6k_row_q8(row, xq, tt + k);
+                                        }
+                                    }
+                                    tt += rem;
                                 }
-                                tt += 8;
                             }
                             rb += nr;
                         }

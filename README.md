@@ -59,9 +59,9 @@ brr info --model model.gguf --mmproj mmproj.gguf [--json]
 ```
 
 Useful flags: `--system`, `--default-system`, `--think/--no-think` (default `--no-think`), `--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`, `--seed`, `--ctx`, `--stop-ids`, `--stats`, `--json`, `--quiet`, `--dump-tokens`.
-Environment: `BRR_HEAD_FP=1` keeps the tied LM head in Q6_K instead of requantizing it to Q4_K; `BRR_PROFILE=1` prints per-op timings for `bench`; `BRR_VISION_SCALAR=1` forces the scalar vision path; `BRR_DRAFT_N`/`BRR_DRAFT_PMIN` tune speculative rounds (defaults 5/0); `BRR_NO_BLOCKED_ATTN=1` forces the scalar attention loop.
+Environment: `BRR_HEAD_FP=1` keeps the tied LM head in Q6_K instead of requantizing it to Q4_K; `BRR_PROFILE=1` prints per-op timings for `bench`; `BRR_VISION_SCALAR=1` forces the scalar vision path; `BRR_DRAFT_N`/`BRR_DRAFT_PMIN` tune speculative rounds (defaults 5/0); `BRR_NO_BLOCKED_ATTN=1` forces the scalar attention loop; `BRR_GPU=1` (or `BRR_GPU_FRAC=<pct>`) forces the optional runtime-loaded OpenCL GPU offload for vision GEMMs, `BRR_GPU=0`/`BRR_NO_GPU=1` disables it (auto-enabled only for vision with <=2 CPU threads); `BRR_NO_OVERLAP=1` disables image-run model-load/vision-encode overlap.
 
-Recommended defaults: threads default to the physical core count (SMT hurts LM decode/prefill here; the vision encoder still uses all logical threads, whose f32 GEMMs do benefit from SMT); greedy or the model-card sampler (`temp 0.1, top-k 50, top-p 1.0, min-p 0, repeat-penalty 1.1`).
+Recommended defaults: threads default to the physical core count (4 on this 4-core/8-thread laptop). SMT/8 logical threads consistently regress LM prefill/decode and vision encode (~5-18% slower), so all 8 logical threads are used only where they genuinely help: the one-time LM-head Q6_K->Q4_K requantization, parallel vision tensor loading, parallel GGUF read/repack, and overlapping model loading with vision encoding for image requests. Use greedy or the model-card sampler (`temp 0.1, top-k 50, top-p 1.0, min-p 0, repeat-penalty 1.1`).
 
 ## Performance on Laptop Che (measured)
 
@@ -75,6 +75,13 @@ Machine: Intel i5-10310U (4 cores / 8 threads, Comet Lake, AVX2/FMA/F16C, no AVX
 | Long prompt decode | n/a (1 token measured) | 14.99 / 15.04 tok/s |
 
 Our standalone best-case runs (higher CPU clock) reached **~63 tok/s prefill on 512 tokens** and **~15–16.5 tok/s decode**; the 300-image-token cat image ran at **~67 tok/s** LLM prefill (vision encode + load + prefill + answer ≈ 8.0 s total with cold caches, answer correct: two tabby cats sleeping on a pink blanket plus two remote controls).
+
+### Thread / iGPU / algorithmic pass (2026-12-30, later)
+
+- **Threads**: 4 physical cores is optimal for LM and vision compute; 8 logical threads is +2-12% slower prefill, +9-18% slower decode, and ~8% slower vision encode, while selective SMT (5/6) and pinning are neutral/slower. All 8 logical threads are now used for the one-time head requantization (~20% faster phase) and parallel vision tensor loading; GGUF read/Q4_K repack are capped at physical cores. Vision encoder defaults to physical threads. Image runs overlap model loading with vision encoding (~0.2 s wall saved on the 30x40 cat image).
+- **Vision load**: parallel per-layer tensor reads/conversion/packing (379 MB -> packed panels) cut load **1.18 s -> ~0.52 s** with identical outputs.
+- **Q6_K tails**: Q6_K matmul tails `<8` tokens now use exact per-token dots instead of padded 8-token tiles (t=10 Q6_K 2048x7680 ~2.14 ms vs 2.72 ms before; ~20% less spec-verify tail work).
+- **iGPU**: runtime OpenCL/Vulkan investigation found the Intel UHD GT2 usable (OpenCL f32 GEMM ~55-79 GFLOP/s; Vulkan f16 ~107 GFLOP/s) but it shares DRAM bandwidth/TDP with the CPU: under GPU stress CPU clocks drop 3.2 -> 1.7 GHz and a 1.62 s CPU vision encode becomes 2.5-4.8 s. Mixed CPU+GPU vision GEMM therefore does **not** improve default 4-thread latency; an optional runtime-loaded OpenCL offload is present (`BRR_GPU=1`, auto-enabled only for <=2 CPU threads where GPU share is useful; falls back silently without OpenCL).
 
 ### Optimization pass (2026-12-30)
 

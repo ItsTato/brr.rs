@@ -191,6 +191,44 @@ impl Drop for Pool {
     }
 }
 
+
+/// Number of physical CPU cores when detectable (Linux `/proc/cpuinfo`
+/// `physical id` + `core id` pairs), falling back to `available_parallelism`.
+/// Used to keep SMT siblings from oversubscribing compute/memory-bound work
+/// while still allowing targeted phases (e.g. head requantization) to use all
+/// logical threads.
+pub fn physical_cores() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") {
+            let mut seen = std::collections::HashSet::new();
+            let (mut phys, mut core) = (0u32, 0u32);
+            let mut have = false;
+            for line in info.lines() {
+                if line.is_empty() {
+                    if have {
+                        seen.insert((phys, core));
+                    }
+                    have = false;
+                } else if let Some(v) = line.strip_prefix("physical id") {
+                    phys = v.split(':').nth(1).and_then(|x| x.trim().parse().ok()).unwrap_or(0);
+                    have = true;
+                } else if let Some(v) = line.strip_prefix("core id") {
+                    core = v.split(':').nth(1).and_then(|x| x.trim().parse().ok()).unwrap_or(0);
+                    have = true;
+                }
+            }
+            if have {
+                seen.insert((phys, core));
+            }
+            if !seen.is_empty() {
+                return seen.len();
+            }
+        }
+    }
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+}
+
 /// Split `[0, total)` into `n` contiguous ranges.
 #[inline]
 pub fn split_range(total: usize, n: usize, idx: usize) -> (usize, usize) {
