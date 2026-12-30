@@ -58,7 +58,7 @@ pub struct XQuant {
     /// and fall back to per-token tile addressing otherwise.
     pub q32_gm: Vec<i8>,
     /// Blocked activation repack for the 8x8 GEMM kernel (built when
-    /// need32 && t>=4; 4x q32 size).
+    /// need32 && t>=4; 128 B per 4-token tile per 32-value group).
     pub actb: ActB,
     pub s32: Vec<f32>,
     pub sum32: Vec<f32>,
@@ -219,21 +219,13 @@ struct W8 {
     cols: usize,
     nb: usize,   // superblocks per row (cols/256)
     nwt: usize,  // 8-row tiles
+    /// Per tile/superblock/group: 8 chunks of 4 k; each 32-byte chunk holds
+    /// all 8 rows x 4 k values (byte 4*r + j = row r, k=4c+j).
     a: Vec<u8>,          // nwt*nb*8 groups*256 B
-    scale_i16: Vec<i16>, // nwt*nb*8*2 halves*16
+    /// Per tile/superblock/group: 16 i16 = [s(row0),s(row0),...,s(row7),s(row7)].
+    scale_i16: Vec<i16>, // nwt*nb*8 groups*16
     wmin: Vec<f32>,      // nwt*nb*8 groups*8 rows (dmin*min, lane-packed)
     wd: Vec<f32>,        // nwt*nb*8 rows (superblock d, lane-packed)
-}
-
-/// Map an internal half/row (`h` in 0..2, `w` in 0..4) to the tile row
-/// (0..8) whose final dot product lands in that lane after the
-/// `maddubs`/`hadd`/`blend` epilogue. This keeps the 8 output rows of a
-/// tile contiguous in `y` while letting the epilogue pack both 4-row
-/// halves into one full 8-lane accumulator.
-#[inline]
-fn w8_row_map(h: usize, wi: usize) -> usize {
-    const MAP: [[usize; 4]; 2] = [[0, 1, 4, 5], [2, 3, 6, 7]];
-    MAP[h][wi]
 }
 
 #[inline]
@@ -255,6 +247,10 @@ fn scale_min_ints(block: &[u8]) -> ([i32; 8], [i32; 8]) {
 }
 
 fn build_w8(packed: &[u8], rows: usize, cols: usize, nthreads: usize) -> W8 {
+    // 4-k-chunk layout: one 32-byte chunk holds all 8 rows x 4 k values,
+    // so vpmaddubsw(weights, broadcast4k) yields 16 i16 =
+    // [row0p0,row0p1,row1p0,...] and vpmaddwd(e, scale_i16) produces all 8
+    // row sums in row order with no vphaddd.
     let nb = cols / 256;
     let nwt = rows / 8;
     let stride = nb * 144;
@@ -264,7 +260,7 @@ fn build_w8(packed: &[u8], rows: usize, cols: usize, nthreads: usize) -> W8 {
         nb,
         nwt,
         a: vec![0u8; nwt * nb * 8 * 256],
-        scale_i16: vec![0i16; nwt * nb * 8 * 2 * 16],
+        scale_i16: vec![0i16; nwt * nb * 8 * 16],
         wmin: vec![0f32; nwt * nb * 8 * 8],
         wd: vec![0f32; nwt * nb * 8],
     };
@@ -283,44 +279,44 @@ fn build_w8(packed: &[u8], rows: usize, cols: usize, nthreads: usize) -> W8 {
                 let wm = wmp as *mut f32;
                 let wd = wdp as *mut f32;
                 let pk = pp as *const u8;
+                #[cfg(target_arch = "x86_64")]
+                if has_avx2() {
+                    pack_w8_tiles_avx2(pk, a, si, wm, wd, w0, w1, nb, stride);
+                    return;
+                }
+                const M: u32 = 0x0f0f_0f0f;
                 for wt in w0..w1 {
                     for b in 0..nb {
-                        let block_idx = (wt * nb + b) * 8;
-                        for h in 0..2 {
-                            for wi in 0..4 {
-                                let out_row = w8_row_map(h, wi);
-                                let r = wt * 8 + out_row;
-                                let block = std::slice::from_raw_parts(
-                                    pk.add(r * stride + b * 144),
-                                    144,
-                                );
-                                let (sci, _mni) = scale_min_ints(block);
-                                let mnf = crate::quant::q4k_scale_min(block).1;
-                                let dv = crate::quant::read_f16(&block[0..2]);
-                                wd.add((wt * nb + b) * 8 + out_row).write(dv);
-                                for g in 0..8 {
-                                    let abase = (block_idx + g) * 256;
-                                    let sbase = ((block_idx + g) * 2 + h) * 16;
-                                    for kp in 0..4 {
-                                        si.add(sbase + wi * 4 + kp).write(sci[g] as i16);
-                                    }
-                                    wm.add(((wt * nb + b) * 8 + g) * 8 + out_row).write(mnf[g]);
-                                    // Unpack the 16-byte Q4 group (low nibbles =
-                                    // values 0..15, high nibbles = 16..31) into
-                                    // four 8-byte chunks with 64-bit stores.
-                                    let qp = block.as_ptr().add(16 + g * 16);
-                                    let r0 = u64::from_le(std::ptr::read_unaligned(qp as *const u64));
-                                    let r1 = u64::from_le(std::ptr::read_unaligned(qp.add(8) as *const u64));
-                                    const M: u64 = 0x0f0f0f0f0f0f0f0f;
-                                    let lo0 = r0 & M;
-                                    let lo1 = r1 & M;
-                                    let hi0 = (r0 >> 4) & M;
-                                    let hi1 = (r1 >> 4) & M;
-                                    let dst = a.add(abase + h * 32 + wi * 8);
-                                    std::ptr::write_unaligned(dst as *mut u64, lo0.to_le());
-                                    std::ptr::write_unaligned(dst.add(64) as *mut u64, lo1.to_le());
-                                    std::ptr::write_unaligned(dst.add(128) as *mut u64, hi0.to_le());
-                                    std::ptr::write_unaligned(dst.add(192) as *mut u64, hi1.to_le());
+                        let block_base = (wt * nb + b) * 8;
+                        for r in 0..8 {
+                            let actual = wt * 8 + r;
+                            let block = std::slice::from_raw_parts(pk.add(actual * stride + b * 144), 144);
+                            let (sci, mni) = scale_min_ints(block);
+                            let dv = crate::quant::read_f16(&block[0..2]);
+                            let dmin = crate::quant::read_f16(&block[2..4]);
+                            let mnf = core::array::from_fn::<f32, 8, _>(|g| dmin * mni[g] as f32);
+                            wd.add((wt * nb + b) * 8 + r).write(dv);
+                            for g in 0..8 {
+                                let grp = block_base + g;
+                                let sv = sci[g] as i16;
+                                si.add(grp * 16 + 2 * r).write(sv);
+                                si.add(grp * 16 + 2 * r + 1).write(sv);
+                                wm.add(grp * 8 + r).write(mnf[g]);
+                                let qp = block.as_ptr().add(16 + g * 16);
+                                let r0 = u64::from_le(std::ptr::read_unaligned(qp as *const u64));
+                                let r1 = u64::from_le(std::ptr::read_unaligned(qp.add(8) as *const u64));
+                                let l0 = (r0 as u32) & M;
+                                let l1 = ((r0 >> 32) as u32) & M;
+                                let l2 = (r1 as u32) & M;
+                                let l3 = ((r1 >> 32) as u32) & M;
+                                let h0 = ((r0 >> 4) as u32) & M;
+                                let h1 = ((r0 >> 36) as u32) & M;
+                                let h2 = ((r1 >> 4) as u32) & M;
+                                let h3 = ((r1 >> 36) as u32) & M;
+                                let chunks = [l0, l1, l2, l3, h0, h1, h2, h3];
+                                let abase = a.add(grp * 256 + r * 4);
+                                for c in 0..8 {
+                                    std::ptr::write_unaligned(abase.add(c * 32) as *mut u32, chunks[c].to_le());
                                 }
                             }
                         }
@@ -332,45 +328,126 @@ fn build_w8(packed: &[u8], rows: usize, cols: usize, nthreads: usize) -> W8 {
     w
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_w8_tiles_avx2(
+    pk: *const u8,
+    a: *mut u8,
+    si: *mut i16,
+    wm: *mut f32,
+    wd: *mut f32,
+    w0: usize,
+    w1: usize,
+    nb: usize,
+    stride: usize,
+) {
+    let m0f = _mm_set1_epi8(0x0f);
+    for wt in w0..w1 {
+        for b in 0..nb {
+            let block_base = (wt * nb + b) * 8;
+            // Scales/mins/d per row for all 8 groups of this superblock.
+            for r in 0..8 {
+                let actual = wt * 8 + r;
+                let block = std::slice::from_raw_parts(pk.add(actual * stride + b * 144), 144);
+                let (sci, mni) = scale_min_ints(block);
+                let dv = crate::quant::read_f16(&block[0..2]);
+                let dmin = crate::quant::read_f16(&block[2..4]);
+                let mnf = core::array::from_fn::<f32, 8, _>(|g| dmin * mni[g] as f32);
+                wd.add((wt * nb + b) * 8 + r).write(dv);
+                for g in 0..8 {
+                    let grp = block_base + g;
+                    let sv = sci[g] as i16;
+                    si.add(grp * 16 + 2 * r).write(sv);
+                    si.add(grp * 16 + 2 * r + 1).write(sv);
+                    wm.add(grp * 8 + r).write(mnf[g]);
+                }
+            }
+            // Unpack + transpose 8 rows x 8 chunks (u32) per group, 32B stores.
+            for g in 0..8 {
+                let mut rr = [_mm256_setzero_si256(); 8];
+                let qbase = b * 144 + 16 + g * 16;
+                for r in 0..8 {
+                    let actual = wt * 8 + r;
+                    let qp = pk.add(actual * stride + qbase);
+                    let x = _mm_loadu_si128(qp as *const __m128i);
+                    let lo = _mm_and_si128(x, m0f);
+                    let hi = _mm_and_si128(_mm_srli_epi16(x, 4), m0f);
+                    rr[r] = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi);
+                }
+                let t0 = _mm256_unpacklo_epi32(rr[0], rr[1]);
+                let t1 = _mm256_unpackhi_epi32(rr[0], rr[1]);
+                let t2 = _mm256_unpacklo_epi32(rr[2], rr[3]);
+                let t3 = _mm256_unpackhi_epi32(rr[2], rr[3]);
+                let t4 = _mm256_unpacklo_epi32(rr[4], rr[5]);
+                let t5 = _mm256_unpackhi_epi32(rr[4], rr[5]);
+                let t6 = _mm256_unpacklo_epi32(rr[6], rr[7]);
+                let t7 = _mm256_unpackhi_epi32(rr[6], rr[7]);
+                let u0 = _mm256_unpacklo_epi64(t0, t2);
+                let u1 = _mm256_unpackhi_epi64(t0, t2);
+                let u2 = _mm256_unpacklo_epi64(t1, t3);
+                let u3 = _mm256_unpackhi_epi64(t1, t3);
+                let u4 = _mm256_unpacklo_epi64(t4, t6);
+                let u5 = _mm256_unpackhi_epi64(t4, t6);
+                let u6 = _mm256_unpacklo_epi64(t5, t7);
+                let u7 = _mm256_unpackhi_epi64(t5, t7);
+                let base = a.add((block_base + g) * 256);
+                let outs = [
+                    _mm256_permute2x128_si256::<0x20>(u0, u4),
+                    _mm256_permute2x128_si256::<0x20>(u1, u5),
+                    _mm256_permute2x128_si256::<0x20>(u2, u6),
+                    _mm256_permute2x128_si256::<0x20>(u3, u7),
+                    _mm256_permute2x128_si256::<0x31>(u0, u4),
+                    _mm256_permute2x128_si256::<0x31>(u1, u5),
+                    _mm256_permute2x128_si256::<0x31>(u2, u6),
+                    _mm256_permute2x128_si256::<0x31>(u3, u7),
+                ];
+                for c in 0..8 {
+                    _mm256_storeu_si256(base.add(c * 32) as *mut __m256i, outs[c]);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct ActB {
     t: usize,
     cols: usize,
     ng: usize,
     ntt: usize, // 4-token tiles
-    b: Vec<i8>, // [ttile][g][c][tok][32B repeated chunk]
+    /// [ttile][group][chunk c (0..8)][token (0..4)][4 B] = 128 B/group;
+    /// each 4-byte chunk is one 4-k activation slice, broadcast by the kernel.
+    b: Vec<i8>,
 }
 
 fn fill_actb_range(q32: &[i8], t: usize, cols: usize, ng: usize, tt0: usize, tt1: usize, b: *mut i8) {
     unsafe {
-    for tt in tt0..tt1 {
-        for g in 0..ng {
-            for c in 0..4 {
+        for tt in tt0..tt1 {
+            for g in 0..ng {
+                let base = b.add((tt * ng + g) * 128);
                 for tok in 0..4 {
                     let token = tt * 4 + tok;
-                    let dst = (((tt * ng + g) * 4 + c) * 4 + tok) * 32;
                     if token < t {
-                        let src = q32.as_ptr().add(token * cols + g * 32 + c * 8) as *const u64;
-                        let v = std::ptr::read_unaligned(src);
-                        for rep in 0..4 {
-                            std::ptr::write_unaligned(b.add(dst + rep * 8) as *mut u64, v);
+                        let src = q32.as_ptr().add(token * cols + g * 32) as *const u32;
+                        for c in 0..8 {
+                            let v = std::ptr::read_unaligned(src.add(c));
+                            std::ptr::write_unaligned(base.add(c * 16 + tok * 4) as *mut u32, v);
                         }
                     } else {
-                        for j in 0..32 {
-                            *b.add(dst + j) = 0;
+                        for c in 0..8 {
+                            std::ptr::write_unaligned(base.add(c * 16 + tok * 4) as *mut u32, 0u32);
                         }
                     }
                 }
             }
         }
     }
-    }
 }
 
 fn build_actb(xq: &XQuant, t: usize, cols: usize) -> ActB {
     let ng = cols / 32;
     let ntt = (t + 3) / 4;
-    let mut b = vec![0i8; ntt * ng * 4 * 4 * 32];
+    let mut b = vec![0i8; ntt * ng * 128];
     fill_actb_range(&xq.q32, t, cols, ng, 0, ntt, b.as_mut_ptr());
     ActB { t, cols, ng, ntt, b }
 }
@@ -378,7 +455,7 @@ fn build_actb(xq: &XQuant, t: usize, cols: usize) -> ActB {
 fn build_actb_par(q32: &[i8], t: usize, cols: usize, pool: &Pool) -> ActB {
     let ng = cols / 32;
     let ntt = (t + 3) / 4;
-    let mut b = vec![0i8; ntt * ng * 4 * 4 * 32];
+    let mut b = vec![0i8; ntt * ng * 128];
     let nt = pool.threads().min(ntt.max(1));
     if nt <= 1 || ntt < 2 {
         fill_actb_range(q32, t, cols, ng, 0, ntt, b.as_mut_ptr());
@@ -436,8 +513,6 @@ fn quantize_groups_par(x: &[f32], t: usize, tpad: usize, cols: usize, group: usi
     quantize_groups(x, t, tpad, cols, group, q, s, sum);
 }
 
-// ---------------------------------------------------------------- kernel
-
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn tile_8x4(
@@ -449,57 +524,44 @@ unsafe fn tile_8x4(
     token0: usize,
 ) {
     // token0 is 4-aligned w.r.t. the ActB token tile.
+    // One 8-lane accumulator per token: lanes are rows 0..8 in order.
     let rows = w.rows;
     let nb = w.nb;
     let ng = act.ng;
     let tt = token0 / 4;
-    // One 8-lane accumulator per token: lanes are tile rows 0..8 in order,
-    // packed from both 4-row halves by the hadd/blend epilogue below.
     let mut acc = [_mm256_setzero_ps(); 4];
     let a_wt = w.a.as_ptr().add(wt * nb * 8 * 256);
-    let si_wt = w.scale_i16.as_ptr().add(wt * nb * 8 * 2 * 16);
+    let si_wt = w.scale_i16.as_ptr().add(wt * nb * 8 * 16);
     let wm_wt = w.wmin.as_ptr().add(wt * nb * 8 * 8);
     let wd_wt = w.wd.as_ptr().add(wt * nb * 8);
     let b_base_all = act.b.as_ptr();
 
     for b in 0..nb {
-        // Per-row block scale d for all 8 tile rows in output order.
+        // Per-row superblock scale d for all 8 tile rows in output order.
         let wsv = _mm256_loadu_ps(wd_wt.add(b * 8));
         for g in 0..8 {
-            let grp = b * 8 + g; // 32-group index
+            let grp = b * 8 + g;
             let a_grp = a_wt.add(grp * 256);
-            let mut e = [_mm256_setzero_si256(); 8];
-            for c in 0..4 {
-                let alo = _mm256_loadu_si256(a_grp.add(c * 64) as *const __m256i);
-                let ahi = _mm256_loadu_si256(a_grp.add(c * 64 + 32) as *const __m256i);
+            let b_grp = b_base_all.add((tt * ng + grp) * 128);
+            // e[i] holds 16 i16 = [row0p0,row0p1,row1p0,...,row7p0,row7p1].
+            let mut e = [_mm256_setzero_si256(); 4];
+            for c in 0..8 {
+                let aw = _mm256_loadu_si256(a_grp.add(c * 32) as *const __m256i);
+                let bp = b_grp.add(c * 16);
                 for i in 0..4 {
-                    let bv = _mm256_loadu_si256(
-                        b_base_all.add(((tt * ng + grp) * 512) + i * 32 + c * 128) as *const __m256i
-                    );
-                    let p0 = _mm256_maddubs_epi16(alo, bv);
-                    let p1 = _mm256_maddubs_epi16(ahi, bv);
+                    let bv = _mm256_set1_epi32(std::ptr::read_unaligned(bp.add(i * 4) as *const i32));
+                    let p = _mm256_maddubs_epi16(aw, bv);
                     if c == 0 {
-                        e[i * 2] = p0;
-                        e[i * 2 + 1] = p1;
+                        e[i] = p;
                     } else {
-                        e[i * 2] = _mm256_add_epi16(e[i * 2], p0);
-                        e[i * 2 + 1] = _mm256_add_epi16(e[i * 2 + 1], p1);
+                        e[i] = _mm256_add_epi16(e[i], p);
                     }
                 }
             }
-            let si0 = _mm256_loadu_si256(si_wt.add((grp * 2) * 16) as *const __m256i);
-            let si1 = _mm256_loadu_si256(si_wt.add((grp * 2 + 1) * 16) as *const __m256i);
+            let si = _mm256_loadu_si256(si_wt.add(grp * 16) as *const __m256i);
             let wmv = _mm256_loadu_ps(wm_wt.add(grp * 8));
             for i in 0..4 {
-                let m0 = _mm256_madd_epi16(e[i * 2], si0);
-                let m1 = _mm256_madd_epi16(e[i * 2 + 1], si1);
-                // hadd reduces each row's two i32 partials:
-                // h0 = [r0,r1,r0,r1,r2,r3,r2,r3],
-                // h1 = [r4,r5,r4,r5,r6,r7,r6,r7].
-                let h0 = _mm256_hadd_epi32(m0, m0);
-                let h1 = _mm256_hadd_epi32(m1, m1);
-                // Take lanes 2,3,6,7 from h1 -> [r0..r7] in tile order.
-                let s = _mm256_blend_epi32::<0xCC>(h0, h1);
+                let s = _mm256_madd_epi16(e[i], si);
                 let xs = *xq.s32.get_unchecked((token0 + i) * ng + grp);
                 let xsum = *xq.sum32.get_unchecked((token0 + i) * ng + grp);
                 acc[i] = _mm256_fmadd_ps(
@@ -1033,7 +1095,7 @@ impl Mat {
                 let MatData::Q4K(packed) = &self.data else {
                     return None;
                 };
-                let bytes = (self.rows / 8) * (self.cols / 256) * (8 * 256 + 8 * 2 * 16 * 2 + 8 * 2 * 8 * 4 + 2 * 8 * 4);
+                let bytes = (self.rows / 8) * (self.cols / 256) * (8 * 256 + 8 * 16 * 2 + 8 * 8 * 4 + 8 * 4);
                 if !extra_budget_claim(bytes) {
                     return None;
                 }
@@ -3359,6 +3421,13 @@ mod tests {
             let pool = Pool::new(4);
             let mut y = vec![0f32; t * rows];
             mat.matmul(&x, t, &mut y, &pool);
+            // Also always exercise the 8x8-kernel entry point directly
+            // (mat.matmul only selects it above BRR_GEMM8X8_MIN_T).
+            let xq_g = XQuant::new_gemm8x8(&x, t, cols, &pool);
+            let mut yg = vec![0f32; t * rows];
+            unsafe {
+                matmul_q4k_gemm8x8(&pool, mat.w8().expect("w8"), &xq_g.actb, &xq_g, t, &mut yg);
+            }
             // Reference via single-token int8 dots (same quantized
             // activations as the 8x8 kernel).
             let xq = XQuant::new(&x, t, cols, true, false);
@@ -3372,6 +3441,11 @@ mod tests {
                     assert!(
                         (got - want).abs() <= 1e-3 + 1e-4 * want.abs(),
                         "gemm8x8 rows={rows} cols={cols} t={t} r={r} tt={tt} got {got} want {want}"
+                    );
+                    let got8 = yg[tt * rows + r];
+                    assert!(
+                        (got8 - want).abs() <= 1e-3 + 1e-4 * want.abs(),
+                        "gemm8x8-direct rows={rows} cols={cols} t={t} r={r} tt={tt} got {got8} want {want}"
                     );
                 }
             }
