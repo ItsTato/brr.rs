@@ -976,35 +976,105 @@ impl Model {
                     let gated: &mut [f32] = &mut gated_v[..d];
                     ensure_len(&mut conv_out_v, d);
                     let conv_out: &mut [f32] = &mut conv_out_v[..d];
-                    for ti in 0..t {
-                        let row = &bcx[ti * 3 * d..(ti + 1) * 3 * d];
-                        let b = &row[0..d];
-                        let c = &row[d..2 * d];
-                        let x = &row[2 * d..3 * d];
-                        for j in 0..d {
-                            gated[j] = b[j] * x[j];
+                    let nthreads = self.pool.threads();
+                    if t >= 16 && nthreads > 1 {
+                        // Prefill: split the short-conv elementwise work by
+                        // channel instead of running all tokens serially on the
+                        // main thread. Channels are fully independent; each
+                        // worker runs the same per-token recurrence on its slice
+                        // (identical arithmetic, bit-identical outputs).
+                        let nt = nthreads.min(d);
+                        let hist_addr = state.hist.as_mut_ptr() as usize;
+                        let bcx_addr = bcx.as_ptr() as usize;
+                        let y_addr = y.as_mut_ptr() as usize;
+                        let snap_addr = conv_snap.as_mut().map_or(0usize, |s| s.gated.as_mut_ptr() as usize);
+                        let cw_ref: &[f32] = &cw.conv_w;
+                        let pool = &self.pool;
+                        pool.run(|idx| {
+                            if idx >= nt {
+                                return;
+                            }
+                            let (j0, j1) = crate::pool::split_range(d, nt, idx);
+                            let chunk = j1 - j0;
+                            if chunk == 0 {
+                                return;
+                            }
+                            let mut gated = vec![0f32; chunk];
+                            for ti in 0..t {
+                                unsafe {
+                                    let row = (bcx_addr as *const f32).add(ti * 3 * d);
+                                    for jj in 0..chunk {
+                                        let j = j0 + jj;
+                                        gated[jj] = *row.add(j) * *row.add(2 * d + j);
+                                    }
+                                    if snap_addr != 0 {
+                                        let base = (conv_idx * t + ti) * d + j0;
+                                        std::slice::from_raw_parts_mut((snap_addr as *mut f32).add(base), chunk)
+                                            .copy_from_slice(&gated);
+                                    }
+                                    let hist = hist_addr as *mut f32;
+                                    let out = std::slice::from_raw_parts_mut((y_addr as *mut f32).add(ti * d + j0), chunk);
+                                    for x in out.iter_mut() {
+                                        *x = 0.0;
+                                    }
+                                    for k in 0..km1 {
+                                        let x = std::slice::from_raw_parts((hist as *const f32).add(k * d + j0), chunk);
+                                        let w = &cw_ref[k * d + j0..k * d + j1];
+                                        for jj in 0..chunk {
+                                            out[jj] += x[jj] * w[jj];
+                                        }
+                                    }
+                                    {
+                                        let w = &cw_ref[km1 * d + j0..km1 * d + j1];
+                                        for jj in 0..chunk {
+                                            out[jj] += gated[jj] * w[jj];
+                                        }
+                                    }
+                                    for jj in 0..chunk {
+                                        out[jj] = *row.add(d + j0 + jj) * out[jj];
+                                    }
+                                    for k in 0..km1 - 1 {
+                                        std::ptr::copy(
+                                            (hist as *const f32).add((k + 1) * d + j0),
+                                            hist.add(k * d + j0),
+                                            chunk,
+                                        );
+                                    }
+                                    std::ptr::copy(gated.as_ptr(), hist.add((km1 - 1) * d + j0), chunk);
+                                }
+                            }
+                        });
+                    } else {
+                        for ti in 0..t {
+                            let row = &bcx[ti * 3 * d..(ti + 1) * 3 * d];
+                            let b = &row[0..d];
+                            let c = &row[d..2 * d];
+                            let x = &row[2 * d..3 * d];
+                            for j in 0..d {
+                                gated[j] = b[j] * x[j];
+                            }
+                            if let Some(snap) = conv_snap.as_mut() {
+                                let base = (conv_idx * t + ti) * d;
+                                snap.gated[base..base + d].copy_from_slice(&gated);
+                            }
+                            // causal depthwise conv width K over [hist..., gated]
+                            // window: hist[0..km1] then gated
+                            conv_depthwise(
+                                &state.hist,
+                                &gated,
+                                &cw.conv_w,
+                                d,
+                                ksize,
+                                &mut *conv_out,
+                            );
+                            let ydst = &mut y[ti * d..(ti + 1) * d];
+                            for j in 0..d {
+                                ydst[j] = c[j] * conv_out[j];
+                            }
+                            // shift history: drop oldest row, append gated
+                            state.hist.copy_within(d..km1 * d, 0);
+                            state.hist[(km1 - 1) * d..].copy_from_slice(&gated);
                         }
-                        if let Some(snap) = conv_snap.as_mut() {
-                            let base = (conv_idx * t + ti) * d;
-                            snap.gated[base..base + d].copy_from_slice(&gated);
-                        }
-                        // causal depthwise conv width K over [hist..., gated]
-                        // window: hist[0..km1] then gated
-                        conv_depthwise(
-                            &state.hist,
-                            &gated,
-                            &cw.conv_w,
-                            d,
-                            ksize,
-                            &mut *conv_out,
-                        );
-                        let ydst = &mut y[ti * d..(ti + 1) * d];
-                        for j in 0..d {
-                            ydst[j] = c[j] * conv_out[j];
-                        }
-                        // shift history: drop oldest row, append gated
-                        state.hist.copy_within(d..km1 * d, 0);
-                        state.hist[(km1 - 1) * d..].copy_from_slice(&gated);
                     }
                     let tp = std::time::Instant::now();
                     cw.out_proj.matmul(&y, t, &mut *op_out, &self.pool);
@@ -1044,7 +1114,70 @@ impl Model {
                     let mut cos = [0f32; 64];
                     let mut sin = [0f32; 64];
                     // Pass 1: Q/K RMSNorm + RoPE, append K/V to the cache.
-                    {
+                    let pass1_par = t >= 8 && self.pool.threads() > 1;
+                    if pass1_par {
+                        let cache = self.kv[li].as_mut().unwrap();
+                        let cap = cache.cap;
+                        let nheads = self.config.n_head;
+                        let nkv_heads = self.config.n_head_kv;
+                        let eps = self.config.eps;
+                        let qaddr = q.as_mut_ptr() as usize;
+                        let kaddr = k.as_mut_ptr() as usize;
+                        let vaddr = v.as_ptr() as usize;
+                        let ckaddr = cache.k.as_mut_ptr() as usize;
+                        let cvaddr = cache.v.as_mut_ptr() as usize;
+                        let qn = aw.q_norm.as_slice();
+                        let kn = aw.k_norm.as_slice();
+                        // With a ring cache and t > cap, only the last cap
+                        // tokens survive; write only those distinct slots so
+                        // the parallel writes cannot race and the final cache
+                        // matches the sequential overwrite order.
+                        let first_write = if sliding && t > cap { t - cap } else { 0 };
+                        let nt = self.pool.threads().min(t);
+                        let pool = &self.pool;
+                        pool.run(|wid| {
+                            if wid >= nt {
+                                return;
+                            }
+                            let (a, b) = crate::pool::split_range(t, nt, wid);
+                            let mut cos = [0f32; 64];
+                            let mut sin = [0f32; 64];
+                            for ti in a..b {
+                                let p = start + ti;
+                                for i in 0..nrot {
+                                    let x = p as f32 * inv[i];
+                                    cos[i] = x.cos();
+                                    sin[i] = x.sin();
+                                }
+                                unsafe {
+                                    let qbase = (qaddr as *mut f32).add(ti * nq);
+                                    for hh in 0..nheads {
+                                        let qh = std::slice::from_raw_parts_mut(qbase.add(hh * hd), hd);
+                                        rmsnorm_vec_inplace(qh, qn, eps);
+                                        apply_rope(qh, &cos, &sin, nrot, hd);
+                                    }
+                                    if ti >= first_write {
+                                        let kbase = (kaddr as *mut f32).add(ti * nkv);
+                                        let slot = if sliding { p % cap } else { p };
+                                        for hh in 0..nkv_heads {
+                                            let kh = std::slice::from_raw_parts_mut(kbase.add(hh * hd), hd);
+                                            rmsnorm_vec_inplace(kh, kn, eps);
+                                            apply_rope(kh, &cos, &sin, nrot, hd);
+                                            let kdst = (hh * cap + slot) * hd;
+                                            std::slice::from_raw_parts_mut((ckaddr as *mut f32).add(kdst), hd)
+                                                .copy_from_slice(kh);
+                                            let vsrc = std::slice::from_raw_parts(
+                                                (vaddr as *const f32).add(ti * nkv + hh * hd),
+                                                hd,
+                                            );
+                                            std::slice::from_raw_parts_mut((cvaddr as *mut f32).add(kdst), hd)
+                                                .copy_from_slice(vsrc);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    } else {
                         let cache = self.kv[li].as_mut().unwrap();
                         let cap = cache.cap;
                         for ti in 0..t {
@@ -1082,41 +1215,44 @@ impl Model {
                         let max_npos = if sliding { win.min(max_pos) } else { max_pos };
                         let out_addr = attn_out.as_mut_ptr() as usize;
                         let use_blocked = std::env::var_os("BRR_NO_BLOCKED_ATTN").is_none() && crate::kernels::has_avx2() && hd % 8 == 0;
+                        let scalar_one = |ti: usize, scores: &mut [f32]| {
+                            let p = start + ti;
+                            let j0 = if sliding { (p + 1).saturating_sub(win) } else { 0 };
+                            let npos = p + 1 - j0;
+                            for hh in 0..nheads {
+                                let kvh = hh / nrep;
+                                let qh = &q[ti * nq + hh * hd..ti * nq + (hh + 1) * hd];
+                                let kbase = kvh * cap * hd;
+                                let vbase = kbase;
+                                let sc = &mut scores[..npos];
+                                for (idx, j) in (j0..=p).enumerate() {
+                                    let kslot = if sliding { j % cap } else { j };
+                                    let kj = &cache.k[kbase + kslot * hd..kbase + (kslot + 1) * hd];
+                                    sc[idx] = dot_f32(qh, kj) * scale;
+                                }
+                                crate::kernels::softmax_inplace(sc);
+                                let outh = unsafe {
+                                    std::slice::from_raw_parts_mut((out_addr as *mut f32).add(ti * d + hh * hd), hd)
+                                };
+                                for x in outh.iter_mut() {
+                                    *x = 0.0;
+                                }
+                                for (idx, j) in (j0..=p).enumerate() {
+                                    let w = sc[idx];
+                                    let vslot = if sliding { j % cap } else { j };
+                                    let vj = &cache.v[vbase + vslot * hd..vbase + (vslot + 1) * hd];
+                                    axpy_f32(outh, vj, w);
+                                }
+                                let g = sigmoid(gate[ti * nheads + hh]);
+                                for x in outh.iter_mut() {
+                                    *x *= g;
+                                }
+                            }
+                        };
                         let worker_scalar = |t0: usize, t1: usize| {
                             with_score_scratch(&ATTN_SCORES, max_npos, |scores| {
                                 for ti in t0..t1 {
-                                    let p = start + ti;
-                                    let j0 = if sliding { (p + 1).saturating_sub(win) } else { 0 };
-                                    let npos = p + 1 - j0;
-                                    for hh in 0..nheads {
-                                        let kvh = hh / nrep;
-                                        let qh = &q[ti * nq + hh * hd..ti * nq + (hh + 1) * hd];
-                                        let kbase = kvh * cap * hd;
-                                        let vbase = kbase;
-                                        let sc = &mut scores[..npos];
-                                        for (idx, j) in (j0..=p).enumerate() {
-                                            let kslot = if sliding { j % cap } else { j };
-                                            let kj = &cache.k[kbase + kslot * hd..kbase + (kslot + 1) * hd];
-                                            sc[idx] = dot_f32(qh, kj) * scale;
-                                        }
-                                        crate::kernels::softmax_inplace(sc);
-                                        let outh = unsafe {
-                                            std::slice::from_raw_parts_mut((out_addr as *mut f32).add(ti * d + hh * hd), hd)
-                                        };
-                                        for x in outh.iter_mut() {
-                                            *x = 0.0;
-                                        }
-                                        for (idx, j) in (j0..=p).enumerate() {
-                                            let w = sc[idx];
-                                            let vslot = if sliding { j % cap } else { j };
-                                            let vj = &cache.v[vbase + vslot * hd..vbase + (vslot + 1) * hd];
-                                            axpy_f32(outh, vj, w);
-                                        }
-                                        let g = sigmoid(gate[ti * nheads + hh]);
-                                        for x in outh.iter_mut() {
-                                            *x *= g;
-                                        }
-                                    }
+                                    scalar_one(ti, scores);
                                 }
                             });
                         };
@@ -1124,69 +1260,73 @@ impl Model {
                         // load (and each V row is streamed once per block instead
                         // of once per query), which dominates at long context.
                         // Falls back to the scalar per-query loop for the tail.
+                        let block_one = |tb: usize, scores8: &mut [f32]| {
+                            let mut poses = [0usize; 8];
+                            let mut j_lo_b = [0usize; 8];
+                            for b in 0..8 {
+                                poses[b] = start + tb + b;
+                                j_lo_b[b] = if sliding { (poses[b] + 1).saturating_sub(win) } else { 0 };
+                            }
+                            let j_lo = j_lo_b[0];
+                            let j_hi = poses[7];
+                            let sstride = max_npos + 8;
+                            for hh in 0..nheads {
+                                let kvh = hh / nrep;
+                                let kbase = kvh * cap * hd;
+                                unsafe {
+                                    crate::kernels::avx2::attn_scores_8q(
+                                        q.as_ptr().add(tb * nq),
+                                        nq,
+                                        hh * hd,
+                                        cache.k.as_ptr().add(kbase),
+                                        cap,
+                                        sliding,
+                                        hd,
+                                        j_lo,
+                                        &poses,
+                                        &j_lo_b,
+                                        scale,
+                                        scores8.as_mut_ptr(),
+                                        sstride,
+                                    );
+                                }
+                                for b in 0..8 {
+                                    let lo = b * sstride + (j_lo_b[b] - j_lo);
+                                    let hi = b * sstride + (poses[b] - j_lo);
+                                    crate::kernels::softmax_inplace(&mut scores8[lo..=hi]);
+                                }
+                                unsafe {
+                                    crate::kernels::avx2::attn_values_8q(
+                                        cache.v.as_ptr().add(kbase),
+                                        cap,
+                                        sliding,
+                                        hd,
+                                        j_lo,
+                                        j_hi,
+                                        scores8.as_ptr(),
+                                        sstride,
+                                        (out_addr as *mut f32).add(tb * d),
+                                        d,
+                                        hh * hd,
+                                    );
+                                }
+                                for b in 0..8 {
+                                    let outh = unsafe {
+                                        std::slice::from_raw_parts_mut((out_addr as *mut f32).add((tb + b) * d + hh * hd), hd)
+                                    };
+                                    let g = sigmoid(gate[(tb + b) * nheads + hh]);
+                                    for x in outh.iter_mut() {
+                                        *x *= g;
+                                    }
+                                }
+                            }
+                        };
                         let worker_blocked = |t0: usize, t1: usize| {
                             let sstride = max_npos + 8;
                             with_score_scratch(&ATTN_SCORES8, 8 * sstride, |scores8| {
                                 let mut tb = t0;
                                 while tb + 8 <= t1 {
-                                    let mut poses = [0usize; 8];
-                                    let mut j_lo_b = [0usize; 8];
-                                    for b in 0..8 {
-                                        poses[b] = start + tb + b;
-                                        j_lo_b[b] = if sliding { (poses[b] + 1).saturating_sub(win) } else { 0 };
-                                    }
-                                    let j_lo = j_lo_b[0];
-                                    let j_hi = poses[7];
-                                    for hh in 0..nheads {
-                                        let kvh = hh / nrep;
-                                        let kbase = kvh * cap * hd;
-                                        unsafe {
-                                            crate::kernels::avx2::attn_scores_8q(
-                                                q.as_ptr().add(tb * nq),
-                                                nq,
-                                                hh * hd,
-                                                cache.k.as_ptr().add(kbase),
-                                                cap,
-                                                sliding,
-                                                hd,
-                                                j_lo,
-                                                &poses,
-                                                &j_lo_b,
-                                                scale,
-                                                scores8.as_mut_ptr(),
-                                                sstride,
-                                            );
-                                        }
-                                        for b in 0..8 {
-                                            let lo = b * sstride + (j_lo_b[b] - j_lo);
-                                            let hi = b * sstride + (poses[b] - j_lo);
-                                            crate::kernels::softmax_inplace(&mut scores8[lo..=hi]);
-                                        }
-                                        unsafe {
-                                            crate::kernels::avx2::attn_values_8q(
-                                                cache.v.as_ptr().add(kbase),
-                                                cap,
-                                                sliding,
-                                                hd,
-                                                j_lo,
-                                                j_hi,
-                                                scores8.as_ptr(),
-                                                sstride,
-                                                (out_addr as *mut f32).add(tb * d),
-                                                d,
-                                                hh * hd,
-                                            );
-                                        }
-                                        for b in 0..8 {
-                                            let outh = unsafe {
-                                                std::slice::from_raw_parts_mut((out_addr as *mut f32).add((tb + b) * d + hh * hd), hd)
-                                            };
-                                            let g = sigmoid(gate[(tb + b) * nheads + hh]);
-                                            for x in outh.iter_mut() {
-                                                *x *= g;
-                                            }
-                                        }
-                                    }
+                                    block_one(tb, scores8);
                                     tb += 8;
                                 }
                                 if tb < t1 {
@@ -1396,6 +1536,75 @@ impl Model {
                                 }
                                 });
                             });
+                        } else if t >= 32 && self.pool.threads() > 1 {
+                            // Prefill: workload-balance the 8-query blocks and
+                            // scalar tails across workers. The task partition
+                            // preserves the per-worker block grouping of the old
+                            // contiguous split (bit-identical outputs); full
+                            // attention causal cost grows with query position, so
+                            // contiguous splits left the last worker ~1.75x over
+                            // the ideal share.
+                            let nt = self.pool.threads();
+                            let mut tasks: Vec<(usize, usize, u64)> = Vec::new();
+                            for wid in 0..nt {
+                                let (a, b) = crate::pool::split_range(t, nt, wid);
+                                if use_blocked {
+                                    let mut tb = a;
+                                    while tb + 8 <= b {
+                                        let p0 = start + tb;
+                                        let p7 = p0 + 7;
+                                        let j_lo = if sliding { (p0 + 1).saturating_sub(win) } else { 0 };
+                                        let cnt = (p7 - j_lo + 1) as u64;
+                                        tasks.push((tb, 8, cnt * 8));
+                                        tb += 8;
+                                    }
+                                    for ti in tb..b {
+                                        let p = start + ti;
+                                        let j0 = if sliding { (p + 1).saturating_sub(win) } else { 0 };
+                                        let npos = (p + 1 - j0) as u64;
+                                        tasks.push((ti, 1, npos * 2));
+                                    }
+                                } else {
+                                    for ti in a..b {
+                                        let p = start + ti;
+                                        let j0 = if sliding { (p + 1).saturating_sub(win) } else { 0 };
+                                        let npos = (p + 1 - j0) as u64;
+                                        tasks.push((ti, 1, npos * 2));
+                                    }
+                                }
+                            }
+                            let mut order: Vec<usize> = (0..tasks.len()).collect();
+                            order.sort_by(|&i, &j| tasks[j].2.cmp(&tasks[i].2));
+                            let mut loads = vec![0u64; nt];
+                            let mut assigns: Vec<Vec<(usize, usize)>> = vec![Vec::new(); nt];
+                            for &i in &order {
+                                let mut best = 0usize;
+                                for w in 1..nt {
+                                    if loads[w] < loads[best] {
+                                        best = w;
+                                    }
+                                }
+                                loads[best] += tasks[i].2;
+                                assigns[best].push((tasks[i].0, tasks[i].1));
+                            }
+                            let pool = &self.pool;
+                            pool.run(|wid| {
+                                if wid >= nt {
+                                    return;
+                                }
+                                let sstride = max_npos + 8;
+                                with_score_scratch(&ATTN_SCORES8, 8 * sstride, |scores8| {
+                                    with_score_scratch(&ATTN_SCORES, max_npos, |scores| {
+                                        for &(st, len) in &assigns[wid] {
+                                            if len == 8 {
+                                                block_one(st, scores8);
+                                            } else {
+                                                scalar_one(st, scores);
+                                            }
+                                        }
+                                    });
+                                });
+                            });
                         } else if t >= 4 && self.pool.threads() > 1 {
                             let nt = self.pool.threads().min(t);
                             let pool = &self.pool;
@@ -1426,7 +1635,7 @@ impl Model {
             ensure_len(&mut tmp_v, t * d);
             let tmp: &mut [f32] = &mut tmp_v[..t * d];
             rmsnorm_rows_par(&op_out, t, d, &layer.post_attn_norm, self.config.eps, &mut *tmp, &self.pool);
-            add_inplace(&mut *cur, &tmp);
+            add_inplace_par(&mut *cur, &tmp, &self.pool);
 
             // ---- FFN ----
             ensure_len(&mut h2_v, t * d);
@@ -1455,7 +1664,7 @@ impl Model {
             ensure_len(&mut tmp2_v, t * d);
             let tmp2: &mut [f32] = &mut tmp2_v[..t * d];
             rmsnorm_rows_par(&down, t, d, &layer.post_ffn_norm, self.config.eps, &mut *tmp2, &self.pool);
-            add_inplace(&mut *cur, &tmp2);
+            add_inplace_par(&mut *cur, &tmp2, &self.pool);
         }
         self.pos += t;
 
@@ -1739,12 +1948,12 @@ impl Model {
                             cache.v[kdst..kdst + hd].copy_from_slice(vsrc);
                         }
                     }
-                    // Pass 2: attention parallel over (seq, kv-head) tasks.
-                    // Each task computes the nrep query heads of one KV
-                    // head, streaming each K/V row once for the whole GQA
-                    // group (was: once per query head). Per-head dot /
-                    // softmax / axpy element order is unchanged, so the
-                    // result is bit-identical; only KV traffic drops.
+                    // Pass 2: attention parallel over (seq, kv-head) tasks,
+                    // strided across workers so sequences with different
+                    // context lengths are balanced. Each task computes the nrep
+                    // query heads of one KV head, streaming each K/V row once
+                    // for the whole GQA group; per-head dot / softmax / axpy
+                    // order is unchanged, so results are bit-identical.
                     ensure_len(&mut attn_out_v, bsz * d);
                     let attn_out: &mut [f32] = &mut attn_out_v[..bsz * d];
                     {
@@ -1767,9 +1976,9 @@ impl Model {
                             if wid >= nt {
                                 return;
                             }
-                            let (t0, t1) = crate::pool::split_range(ntasks, nt, wid);
                             with_score_scratch(&ATTN_SCORES, nrep * max_npos, |scores| {
-                            for task in t0..t1 {
+                                let mut task = wid;
+                                while task < ntasks {
                                 let b = task / nkv_heads;
                                 let kvh = task % nkv_heads;
                                 let p = positions[b];
@@ -1810,6 +2019,7 @@ impl Model {
                                         *x *= g;
                                     }
                                 }
+                                task += nt;
                             }
                             });
                         });
@@ -2038,6 +2248,29 @@ fn add_inplace(a: &mut [f32], b: &[f32]) {
     for (x, y) in a.iter_mut().zip(b) {
         *x += *y;
     }
+}
+
+fn add_inplace_par(a: &mut [f32], b: &[f32], pool: &Pool) {
+    debug_assert_eq!(a.len(), b.len());
+    let n = a.len();
+    let nt = pool.threads();
+    if nt <= 1 || n < 65536 {
+        add_inplace(a, b);
+        return;
+    }
+    let aaddr = a.as_mut_ptr() as usize;
+    let baddr = b.as_ptr() as usize;
+    pool.run(|idx| {
+        if idx >= nt {
+            return;
+        }
+        let (s, e) = crate::pool::split_range(n, nt, idx);
+        unsafe {
+            let dst = std::slice::from_raw_parts_mut((aaddr as *mut f32).add(s), e - s);
+            let src = std::slice::from_raw_parts((baddr as *const f32).add(s), e - s);
+            add_inplace(dst, src);
+        }
+    });
 }
 
 fn apply_rope(v: &mut [f32], cos: &[f32; 64], sin: &[f32; 64], nrot: usize, head_dim: usize) {

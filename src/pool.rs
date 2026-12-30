@@ -21,15 +21,26 @@ use std::thread::{self, JoinHandle};
 /// Lake at ~2.8GHz; the exact budget is not critical, only boundedness).
 const SPIN: usize = 2000;
 
+/// Cache-line padding for atomics touched by different participants in the
+/// barrier (workers spin on `generation` while finishing workers update
+/// `done`, and `start_waiters` is shared between sleeping helpers and the
+/// caller).
+#[repr(align(64))]
+struct Padded<T>(T);
+
 struct State {
-    func: (usize, usize), // fat pointer to dyn Fn(usize) + Sync, split into words
-    shutdown: bool,
+    waiting_done: bool,
 }
 
 struct Inner {
     n_helpers: usize,
-    generation: AtomicU64,
-    done: AtomicUsize,
+    spin: usize,
+    generation: Padded<AtomicU64>,
+    done: Padded<AtomicUsize>,
+    func_data: AtomicUsize,
+    func_vtable: AtomicUsize,
+    start_waiters: Padded<AtomicUsize>,
+    shutdown: AtomicBool,
     state: Mutex<State>,
     start_cv: Condvar,
     done_cv: Condvar,
@@ -63,13 +74,25 @@ fn join_fat<T: ?Sized>(data: usize, vtable: usize) -> *const T {
 
 impl Pool {
     pub fn new(n: usize) -> Self {
+        Self::new_with_spin(n, SPIN)
+    }
+
+    /// Like [`Pool::new`] with an explicit worker spin budget (PAUSE
+    /// iterations before sleeping), useful for tests or auxiliary pools whose
+    /// helpers should go to sleep immediately.
+    pub fn new_with_spin(n: usize, spin: usize) -> Self {
         let n = n.max(1);
         let n_helpers = n - 1;
         let inner = Arc::new(Inner {
             n_helpers,
-            generation: AtomicU64::new(0),
-            done: AtomicUsize::new(0),
-            state: Mutex::new(State { func: (0, 0), shutdown: false }),
+            spin,
+            generation: Padded(AtomicU64::new(0)),
+            done: Padded(AtomicUsize::new(0)),
+            func_data: AtomicUsize::new(0),
+            func_vtable: AtomicUsize::new(0),
+            start_waiters: Padded(AtomicUsize::new(0)),
+            shutdown: AtomicBool::new(false),
+            state: Mutex::new(State { waiting_done: false }),
             start_cv: Condvar::new(),
             done_cv: Condvar::new(),
         });
@@ -98,29 +121,40 @@ impl Pool {
             f(0);
             return;
         }
-        {
-            let mut st = self.inner.state.lock().unwrap();
+        let notify_start = {
+            let _st = self.inner.state.lock().unwrap();
             let fp: *const (dyn Fn(usize) + Sync) = &f;
-            st.func = split_fat(fp);
-            self.inner.done.store(0, Ordering::Relaxed);
-            // Release the new generation only after the func pointer is
-            // published under the mutex; workers lock the mutex before
-            // reading it, which orders the accesses.
-            self.inner.generation.fetch_add(1, Ordering::AcqRel);
+            let (data, vtable) = split_fat(fp);
+            self.inner.func_data.store(data, Ordering::Relaxed);
+            self.inner.func_vtable.store(vtable, Ordering::Relaxed);
+            self.inner.done.0.store(0, Ordering::Relaxed);
+            // Release-publish the generation after the func words; helpers
+            // that are spinning acquire the generation and read the words
+            // without taking the mutex. Sleeping helpers synchronize through
+            // the mutex + condvar handshake below.
+            self.inner.generation.0.fetch_add(1, Ordering::Release);
+            self.inner.start_waiters.0.load(Ordering::Relaxed) > 0
+        };
+        if notify_start {
+            self.inner.start_cv.notify_all();
         }
-        self.inner.start_cv.notify_all();
         f(0);
-        // Spin briefly for helpers to finish, then condvar-wait.
+        // Spin briefly for helpers to finish, then condvar-wait. Helpers
+        // waiting for the next start on the spin path never take the mutex,
+        // and start/done condvar notifications are issued only when the other
+        // side is actually parked (no futex wake on the normal active path).
         for _ in 0..SPIN {
-            if self.inner.done.load(Ordering::Acquire) >= self.inner.n_helpers {
+            if self.inner.done.0.load(Ordering::Acquire) >= self.inner.n_helpers {
                 return;
             }
             std::hint::spin_loop();
         }
         let mut st = self.inner.state.lock().unwrap();
-        while self.inner.done.load(Ordering::Acquire) < self.inner.n_helpers {
+        while self.inner.done.0.load(Ordering::Acquire) < self.inner.n_helpers {
+            st.waiting_done = true;
             st = self.inner.done_cv.wait(st).unwrap();
         }
+        st.waiting_done = false;
     }
 
     /// Disable parallelism for debugging (all work runs on the caller thread).
@@ -131,25 +165,27 @@ impl Pool {
 
 /// Wait until the generation differs from `my_gen`. Returns true on shutdown.
 fn wait_new_gen(inner: &Inner, my_gen: u64) -> bool {
-    // Spin phase: catch back-to-back runs without sleeping.
-    for _ in 0..SPIN {
-        if inner.generation.load(Ordering::Acquire) != my_gen {
+    // Spin phase: catch back-to-back runs without taking the mutex.
+    for _ in 0..inner.spin {
+        if inner.generation.0.load(Ordering::Acquire) != my_gen {
             return false;
         }
         std::hint::spin_loop();
     }
     // Sleep phase: condvar, rechecking the atomic generation under the lock
-    // (the caller bumps the generation while holding the lock, then
-    // notifies, so no wakeup can be missed).
+    // (the caller bumps the generation while holding the lock, then notifies
+    // if `start_waiters` is non-zero, so no wakeup can be missed).
     let mut st = inner.state.lock().unwrap();
     loop {
-        if st.shutdown {
+        if inner.shutdown.load(Ordering::Acquire) {
             return true;
         }
-        if inner.generation.load(Ordering::Acquire) != my_gen {
+        if inner.generation.0.load(Ordering::Acquire) != my_gen {
             return false;
         }
+        inner.start_waiters.0.fetch_add(1, Ordering::Relaxed);
         st = inner.start_cv.wait(st).unwrap();
+        inner.start_waiters.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -159,20 +195,21 @@ fn worker_loop(inner: Arc<Inner>, worker_idx: usize) {
         if wait_new_gen(&inner, my_gen) {
             return;
         }
-        my_gen = inner.generation.load(Ordering::Acquire);
-        let (data, vtable) = {
-            let st = inner.state.lock().unwrap();
-            if st.shutdown {
-                return;
-            }
-            (st.func.0, st.func.1)
-        };
+        if inner.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        my_gen = inner.generation.0.load(Ordering::Acquire);
+        let data = inner.func_data.load(Ordering::Relaxed);
+        let vtable = inner.func_vtable.load(Ordering::Relaxed);
         let fp = join_fat::<dyn Fn(usize) + Sync>(data, vtable);
         unsafe { (*fp)(worker_idx) };
-        let done = inner.done.fetch_add(1, Ordering::AcqRel) + 1;
+        let done = inner.done.0.fetch_add(1, Ordering::AcqRel) + 1;
         if done == inner.n_helpers {
-            let _st = inner.state.lock().unwrap();
-            inner.done_cv.notify_all();
+            let mut st = inner.state.lock().unwrap();
+            if st.waiting_done {
+                inner.done_cv.notify_all();
+                st.waiting_done = false;
+            }
         }
     }
 }
@@ -180,9 +217,9 @@ fn worker_loop(inner: Arc<Inner>, worker_idx: usize) {
 impl Drop for Pool {
     fn drop(&mut self) {
         {
-            let mut st = self.inner.state.lock().unwrap();
-            st.shutdown = true;
-            self.inner.generation.fetch_add(1, Ordering::AcqRel);
+            let _st = self.inner.state.lock().unwrap();
+            self.inner.shutdown.store(true, Ordering::Release);
+            self.inner.generation.0.fetch_add(1, Ordering::Release);
             self.inner.start_cv.notify_all();
         }
         for h in self.handles.drain(..) {
@@ -280,5 +317,34 @@ mod tests {
             count.fetch_add(1, Ordering::SeqCst);
         });
         assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn run_sleeping_workers_wake() {
+        // spin=0 forces every helper through the condvar sleep/wake path.
+        let pool = Pool::new_with_spin(4, 0);
+        for i in 0..50 {
+            let count = AtomicUsize::new(0);
+            pool.run(|_| {
+                count.fetch_add(1, Ordering::SeqCst);
+            });
+            assert_eq!(count.load(Ordering::SeqCst), 4, "iter {i}");
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+
+    #[test]
+    fn caller_waits_for_slow_helper() {
+        let pool = Pool::new(2);
+        for i in 0..5 {
+            let count = AtomicUsize::new(0);
+            pool.run(|idx| {
+                if idx == 1 {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+            });
+            assert_eq!(count.load(Ordering::SeqCst), 2, "iter {i}");
+        }
     }
 }

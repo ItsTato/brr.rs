@@ -977,20 +977,31 @@ pub unsafe fn matmul_q4k_gemm8x8_multi(pool: &Pool, ws: &[&W8], yaddrs: &[usize]
         return;
     }
     let nt = pool.threads().min(npanels);
+    // Balance by tiles, not panel count: the last panel of a matrix can be
+    // partial (e.g. 16-row attention gate = 2 tiles), and splitting panel
+    // count evenly can leave one worker with a full extra panel.
+    let mut loads = vec![0usize; nt];
+    let mut assigns: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); nt];
+    for &(mi, ps, pe) in &panels {
+        let mut best = 0usize;
+        for w in 1..nt {
+            if loads[w] < loads[best] {
+                best = w;
+            }
+        }
+        loads[best] += pe - ps;
+        assigns[best].push((mi, ps, pe));
+    }
     let wptrs: Vec<*const W8> = ws.iter().map(|w| *w as *const W8).collect();
-    let paddr = panels.as_ptr() as usize;
     let waddr = wptrs.as_ptr() as usize;
     let yaddr = yaddrs.as_ptr() as usize;
     pool.run(|idx| {
         if idx >= nt {
             return;
         }
-        let (a, b) = split_range(npanels, nt, idx);
-        let pbase = paddr as *const (usize, usize, usize);
         let wp = waddr as *const *const W8;
         let yp = yaddr as *const usize;
-        for pi in a..b {
-            let (mi, ps, pe) = *pbase.add(pi);
+        for &(mi, ps, pe) in &assigns[idx] {
             let w = &**wp.add(mi);
             let y = *yp.add(mi) as *mut f32;
             for tt in 0..act.ntt {
