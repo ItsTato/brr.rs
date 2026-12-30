@@ -180,4 +180,34 @@ fn main() {
         let wts = rows as f64 * 2048.0 * t as f64 * iters as f64;
         println!("BIG q4k matmul 7680x2048 t={} 4T: {:.1} ms/call, {:.1} Gweights-tokens/s, {:.1} GFLOP/s", t, dt / iters as f64 * 1e3, wts / dt / 1e9, 2.0 * wts / dt / 1e9);
     }
+
+    // Large Q6_K matmul (token_embd rows), fused 8-token kernel
+    for &t in &[8usize, 64, 512] {
+        let rows = 2048usize;
+        let mat = Mat::from_q6k_raw(rows, 2048, &raw6[..rows * (2048 / 256 * 210)]);
+        let mut xm = vec![0f32; t * 2048];
+        let mut s2: u64 = 11;
+        for v in xm.iter_mut() {
+            s2 = s2.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *v = ((s2 >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0;
+        }
+        let pool = brr::pool::Pool::new(4);
+        let mut ym = vec![0f32; t * rows];
+        mat.matmul(&xm, t, &mut ym, &pool);
+        // Cross-check batched output against per-token matvec rows.
+        let mut y1 = vec![0f32; rows];
+        mat.matvec(&xm[..2048], &mut y1, &pool);
+        let maxd = (0..rows).map(|r| (ym[r] - y1[r]).abs()).fold(0f32, f32::max);
+        let iters = if t == 512 { 2 } else { 4 };
+        let t0 = std::time::Instant::now();
+        let mut sink = 0f32;
+        for _ in 0..iters {
+            mat.matmul(&xm, t, &mut ym, &pool);
+            sink += std::hint::black_box(ym[0]);
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        std::hint::black_box(sink);
+        let wts = rows as f64 * 2048.0 * t as f64 * iters as f64;
+        println!("BIG q6k matmul {}x2048 t={} 4T: {:.1} ms/call, {:.1} Gweights-tokens/s, {:.1} GFLOP/s (matmul-vs-matvec maxdiff {:.2e})", rows, t, dt / iters as f64 * 1e3, wts / dt / 1e9, 2.0 * wts / dt / 1e9, maxd);
+    }
 }

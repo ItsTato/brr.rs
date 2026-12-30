@@ -398,6 +398,35 @@ impl Mat {
             MatData::Q6K(w) => {
                 let stride = cols / QK_K * Q6_K_BLOCK_BYTES;
                 let xq = _xq.expect("quantized activations required");
+                if cfg!(target_arch = "x86_64") && has_avx2() && t > 1 {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        // Cache-blocked fused kernel: each weight row is unpacked
+                        // once and applied to 8 tokens at a time.
+                        let x_tile = 8 * cols;
+                        let budget = 176 * 1024usize;
+                        let rb_max = ((budget.saturating_sub(x_tile) / stride).max(4) / 4 * 4).min(64);
+                        let mut rb = r0;
+                        while rb < r1 {
+                            let nr = rb_max.min(r1 - rb);
+                            let mut tt = 0usize;
+                            while tt < t {
+                                let nt = (t - tt).min(8);
+                                for r in rb..rb + nr {
+                                    let row = &w[r * stride..(r + 1) * stride];
+                                    let mut out = [0f32; 8];
+                                    avx2::dot_q6k_row_q8_8t(row, xq, tt, &mut out);
+                                    for k in 0..nt {
+                                        *yp.add((tt + k) * rows + r) = out[k];
+                                    }
+                                }
+                                tt += 8;
+                            }
+                            rb += nr;
+                        }
+                        return;
+                    }
+                }
                 let x_tile = 8 * cols;
                 let budget = 176 * 1024usize;
                 let rb_max = ((budget.saturating_sub(x_tile) / stride).max(4) / 4 * 4).min(64);
@@ -1205,6 +1234,212 @@ pub mod avx2 {
             }
         }
         hsum256(_mm256_add_ps(vacc0, vacc1)) - 32.0 * hsum128(minacc)
+    }
+
+    /// Fused Q6_K dot for 8 tokens (padded XQuant rows). Each weight group is
+    /// unpacked once and multiplied against 8 quantized activation vectors;
+    /// per-token scale/min terms are folded into one ymm each (lanes = tokens
+    /// for the min accumulator, sub-chunk partials for the main accumulators).
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_q6k_row_q8_8t(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 8]) {
+        let cols = row.len() / Q6_K_BLOCK_BYTES * QK_K;
+        let nblk = row.len() / Q6_K_BLOCK_BYTES;
+        let tpad = xq.tpad;
+        let m0f = _mm256_set1_epi8(0x0f);
+        let m3 = _mm256_set1_epi8(0x03);
+        let ones16 = _mm256_set1_epi16(1);
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
+        let mut a2 = _mm256_setzero_ps();
+        let mut a3 = _mm256_setzero_ps();
+        let mut a4 = _mm256_setzero_ps();
+        let mut a5 = _mm256_setzero_ps();
+        let mut a6 = _mm256_setzero_ps();
+        let mut a7 = _mm256_setzero_ps();
+        let mut minv = _mm256_setzero_ps();
+        let xq_base = xq.q16.as_ptr();
+        let s_g = xq.s16_g.as_ptr();
+        let sum_g = xq.sum16_g.as_ptr();
+        let mut boff = 0usize;
+        for b in 0..nblk {
+            let block = row.as_ptr().add(boff);
+            boff += Q6_K_BLOCK_BYTES;
+            let d = read_f16(std::slice::from_raw_parts(block.add(208), 2));
+            let sc = block.add(192);
+            // Per-group combined scales d * sc_i8[g].
+            let mut dsc = [0f32; 16];
+            for g in 0..16 {
+                dsc[g] = d * (*sc.add(g) as i8 as f32);
+            }
+            for half in 0..2 {
+                let gbase = b * 16 + half * 8;
+                let ql = block.add(half * 64);
+                let qh = block.add(128 + half * 32);
+                // Unpack the four 32-weight registers once for all 8 tokens:
+                // q1 = groups +0,+1; q2 = +2,+3; q3 = +4,+5; q4 = +6,+7.
+                let ql0 = _mm256_loadu_si256(ql as *const __m256i);
+                let ql1 = _mm256_loadu_si256(ql.add(32) as *const __m256i);
+                let qhb = _mm256_loadu_si256(qh as *const __m256i);
+                let q1 = _mm256_or_si256(_mm256_and_si256(ql0, m0f), _mm256_slli_epi16(_mm256_and_si256(qhb, m3), 4));
+                let q2 = _mm256_or_si256(
+                    _mm256_and_si256(ql1, m0f),
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhb, 2), m3), 4),
+                );
+                let q3 = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16(ql0, 4), m0f),
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhb, 4), m3), 4),
+                );
+                let q4 = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16(ql1, 4), m0f),
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhb, 6), m3), 4),
+                );
+                // Combined scale per (group, token): dsc[g] * xs[g][t], and the
+                // min accumulator update -32 * dsc[g] * xsum[g][t].
+                let mut comb = [0f32; 64];
+                for gg in 0..8 {
+                    let g = gbase + gg;
+                    let xs8 = _mm256_loadu_ps(s_g.add(g * tpad + t0));
+                    let dscg = *dsc.get_unchecked(half * 8 + gg);
+                    _mm256_storeu_ps(comb.as_mut_ptr().add(gg * 8), _mm256_mul_ps(xs8, _mm256_set1_ps(dscg)));
+                    let xsum8 = _mm256_loadu_ps(sum_g.add(g * tpad + t0));
+                    minv = _mm256_fnmadd_ps(_mm256_set1_ps(32.0 * dscg), xsum8, minv);
+                }
+                macro_rules! tok {
+                    ($k:expr, $acc:ident) => {{
+                        let xb = xq_base.add((t0 + $k) * cols);
+                        let x1 = _mm256_loadu_si256(xb.add(gbase * 16) as *const __m256i);
+                        let p1 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q1, x1), ones16));
+                        let sv1 = _mm256_insertf128_ps(
+                            _mm256_castps128_ps256(_mm_set1_ps(*comb.get_unchecked($k))),
+                            _mm_set1_ps(*comb.get_unchecked(8 + $k)),
+                            1,
+                        );
+                        $acc = _mm256_fmadd_ps(p1, sv1, $acc);
+                        let x2 = _mm256_loadu_si256(xb.add((gbase + 2) * 16) as *const __m256i);
+                        let p2 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q2, x2), ones16));
+                        let sv2 = _mm256_insertf128_ps(
+                            _mm256_castps128_ps256(_mm_set1_ps(*comb.get_unchecked(16 + $k))),
+                            _mm_set1_ps(*comb.get_unchecked(24 + $k)),
+                            1,
+                        );
+                        $acc = _mm256_fmadd_ps(p2, sv2, $acc);
+                        let x3 = _mm256_loadu_si256(xb.add((gbase + 4) * 16) as *const __m256i);
+                        let p3 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q3, x3), ones16));
+                        let sv3 = _mm256_insertf128_ps(
+                            _mm256_castps128_ps256(_mm_set1_ps(*comb.get_unchecked(32 + $k))),
+                            _mm_set1_ps(*comb.get_unchecked(40 + $k)),
+                            1,
+                        );
+                        $acc = _mm256_fmadd_ps(p3, sv3, $acc);
+                        let x4 = _mm256_loadu_si256(xb.add((gbase + 6) * 16) as *const __m256i);
+                        let p4 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q4, x4), ones16));
+                        let sv4 = _mm256_insertf128_ps(
+                            _mm256_castps128_ps256(_mm_set1_ps(*comb.get_unchecked(48 + $k))),
+                            _mm_set1_ps(*comb.get_unchecked(56 + $k)),
+                            1,
+                        );
+                        $acc = _mm256_fmadd_ps(p4, sv4, $acc);
+                    }};
+                }
+                tok!(0, a0);
+                tok!(1, a1);
+                tok!(2, a2);
+                tok!(3, a3);
+                tok!(4, a4);
+                tok!(5, a5);
+                tok!(6, a6);
+                tok!(7, a7);
+            }
+        }
+        let mut mn = [0f32; 8];
+        _mm256_storeu_ps(mn.as_mut_ptr(), minv);
+        out[0] = hsum256(a0) + mn[0];
+        out[1] = hsum256(a1) + mn[1];
+        out[2] = hsum256(a2) + mn[2];
+        out[3] = hsum256(a3) + mn[3];
+        out[4] = hsum256(a4) + mn[4];
+        out[5] = hsum256(a5) + mn[5];
+        out[6] = hsum256(a6) + mn[6];
+        out[7] = hsum256(a7) + mn[7];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lcg(state: &mut u64) -> u64 {
+        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *state >> 33
+    }
+
+    #[test]
+    fn fused_q6k_8t_matches_single_token() {
+        if !has_avx2() {
+            return;
+        }
+        let mut s = 0x12345678u64;
+        let cols = 2048usize;
+        let nblk = cols / QK_K;
+        // Fabricate a Q6_K row: random quant bytes, finite scale d = 0.5.
+        let mut row = vec![0u8; nblk * Q6_K_BLOCK_BYTES];
+        for b in row.iter_mut() {
+            *b = (lcg(&mut s) & 0xff) as u8;
+        }
+        for blk in 0..nblk {
+            row[blk * Q6_K_BLOCK_BYTES + 208..blk * Q6_K_BLOCK_BYTES + 210].copy_from_slice(&0x3800u16.to_le_bytes());
+        }
+        let mut x = vec![0f32; 8 * cols];
+        for v in x.iter_mut() {
+            *v = ((lcg(&mut s) as f32) / (1u64 << 31) as f32) * 2.0 - 1.0;
+        }
+        let xq = XQuant::new(&x, 8, cols, false, true);
+        let mut out = [0f32; 8];
+        unsafe { avx2::dot_q6k_row_q8_8t(&row, &xq, 0, &mut out) };
+        let mut maxref = 0f32;
+        let mut maxdiff = 0f32;
+        for k in 0..8 {
+            let r = dot_q6k_row_q8(&row, &xq, k);
+            maxref = maxref.max(r.abs());
+            maxdiff = maxdiff.max((out[k] - r).abs());
+        }
+        assert!(maxdiff <= 1e-3 + 1e-4 * maxref, "q6k 8t maxdiff {maxdiff} vs maxref {maxref}");
+    }
+
+    #[test]
+    fn fused_q4k_8t_matches_single_token() {
+        if !has_avx2() {
+            return;
+        }
+        let mut s = 0x87654321u64;
+        let cols = 2048usize;
+        let nblk = cols / QK_K;
+        // Fabricate native Q4_K blocks with finite d/dmin, then repack.
+        let mut raw = vec![0u8; nblk * Q4_K_BLOCK_BYTES];
+        for b in raw.iter_mut() {
+            *b = (lcg(&mut s) & 0xff) as u8;
+        }
+        for blk in 0..nblk {
+            let o = blk * Q4_K_BLOCK_BYTES;
+            raw[o..o + 2].copy_from_slice(&0x3800u16.to_le_bytes());
+            raw[o + 2..o + 4].copy_from_slice(&0x3400u16.to_le_bytes());
+        }
+        let row = repack_q4k(&raw);
+        let mut x = vec![0f32; 8 * cols];
+        for v in x.iter_mut() {
+            *v = ((lcg(&mut s) as f32) / (1u64 << 31) as f32) * 2.0 - 1.0;
+        }
+        let xq = XQuant::new(&x, 8, cols, true, false);
+        let mut out = [0f32; 8];
+        unsafe { avx2::dot_q4k_row_q8_8t(&row, &xq, 0, &mut out) };
+        let mut maxref = 0f32;
+        let mut maxdiff = 0f32;
+        for k in 0..8 {
+            let r = dot_q4k_row_q8(&row, &xq, k);
+            maxref = maxref.max(r.abs());
+            maxdiff = maxdiff.max((out[k] - r).abs());
+        }
+        assert!(maxdiff <= 1e-3 + 1e-4 * maxref, "q4k 8t maxdiff {maxdiff} vs maxref {maxref}");
     }
 }
 

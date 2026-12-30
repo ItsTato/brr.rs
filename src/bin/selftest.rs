@@ -14,7 +14,7 @@ fn main() {
     }
     // Q4_K
     let raw = g.tensor_bytes("blk.0.ffn_gate.weight").unwrap();
-    let rep = repack_q4k(&raw[..2048 / 256 * 144]);
+    let rep = repack_q4k(&raw[..4 * 2048 / 256 * 144]);
     let nbad = 0usize;
     let mut a = [0f32; 256];
     let mut b = [0f32; 256];
@@ -30,7 +30,7 @@ fn main() {
     let _ = nbad;
     println!("q4k packed vs native max abs dequant diff: {maxrel}");
     let xq4 = XQuant::new(&x, 1, 2048, true, false);
-    let got4 = dot_q4k_row_q8(&rep, &xq4, 0);
+    let got4 = dot_q4k_row_q8(&rep[..2048 / 256 * 144], &xq4, 0);
     let mut exact4 = 0f32;
     let mut wb = [0f32; 256];
     for blk in 0..8 {
