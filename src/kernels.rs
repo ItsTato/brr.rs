@@ -45,6 +45,18 @@ pub struct XQuant {
     pub cols: usize,
     /// Per-32-group int8 activations (Q4_K), row-major `[t, cols]`.
     pub q32: Vec<i8>,
+    /// Blocked group-major copy of `q32` for multi-token kernels:
+    /// `[token-tile][g][k][32]` with 8-token tiles (`k = t % 8`, t padded
+    /// to `tpad`). Lets an 8-token tile load its 8 activation vectors for
+    /// one group from one sequential 256-byte run inside a single
+    /// contiguous 16 KB (cols=2048) tile, instead of 8 lines strided by
+    /// `cols` bytes. Blocking by token-tile keeps the tile TLB/L1-local
+    /// for large t (a plain `[g][t][32]` layout strides groups by
+    /// `tpad*32` bytes and measured slower at t=512). Built only when
+    /// `t > 1`; the multi-token kernels use displacement addressing on
+    /// this layout when `t0 % 8 == 0` (always true from `matmul_rows`)
+    /// and fall back to per-token tile addressing otherwise.
+    pub q32_gm: Vec<i8>,
     pub s32: Vec<f32>,
     pub sum32: Vec<f32>,
     /// Per-16-group int8 activations (Q6_K), row-major `[t, cols]`.
@@ -117,12 +129,35 @@ fn group_major(v: &[f32], ng: usize, t: usize, tpad: usize) -> Vec<f32> {
     out
 }
 
+/// Transpose token-major q32 `[tpad][cols]` into blocked group-major
+/// `[tile][g][k][32]` (8 tokens per tile) in cache-blocked tiles
+/// (8 groups x 32 tokens).
+fn group_major_q32(q: &[i8], t: usize, tpad: usize, cols: usize) -> Vec<i8> {
+    let ng = cols / 32;
+    let mut gm = vec![0i8; ng * tpad * 32];
+    for gb in (0..ng).step_by(8) {
+        let ge = ng.min(gb + 8);
+        for tb in (0..t).step_by(32) {
+            let te = t.min(tb + 32);
+            for g in gb..ge {
+                for tk in tb..te {
+                    let src = tk * cols + g * 32;
+                    let dst = ((tk >> 3) * ng + g) * 256 + (tk & 7) * 32;
+                    gm[dst..dst + 32].copy_from_slice(&q[src..src + 32]);
+                }
+            }
+        }
+    }
+    gm
+}
+
 impl XQuant {
     pub fn new(x: &[f32], t: usize, cols: usize, need32: bool, need16: bool) -> Self {
         let mut out = XQuant {
             t,
             cols,
             q32: Vec::new(),
+            q32_gm: Vec::new(),
             s32: Vec::new(),
             sum32: Vec::new(),
             q16: Vec::new(),
@@ -138,6 +173,9 @@ impl XQuant {
         };
         if need32 {
             quantize_groups(x, t, out.tpad, cols, 32, &mut out.q32, &mut out.s32, &mut out.sum32);
+            if t > 1 {
+                out.q32_gm = group_major_q32(&out.q32, t, out.tpad, cols);
+            }
             if t > 1 {
                 out.s32_g = group_major(&out.s32, cols / 32, t, out.tpad);
                 out.sum32_g = group_major(&out.sum32, cols / 32, t, out.tpad);
@@ -1066,7 +1104,6 @@ pub mod avx2 {
     ) {
         let row0 = base;
         let row1 = base.add(stride);
-        let cols = stride / Q4_K_PACKED_BYTES * QK_K;
         let nblk = stride / Q4_K_PACKED_BYTES;
         let tpad = xq.tpad;
         let mask0f = _mm_set1_epi8(0x0f);
@@ -1081,7 +1118,10 @@ pub mod avx2 {
         let mut a13 = _mm256_setzero_ps();
         let mut m0 = _mm_setzero_ps();
         let mut m1 = _mm_setzero_ps();
-        let xq_base = xq.q32.as_ptr();
+        let xq_base = xq.q32_gm.as_ptr();
+        debug_assert!(!xq.q32_gm.is_empty(), "multi-token kernels require t>1 XQuant");
+        debug_assert_eq!(t0 % 8, 0, "2rows/4rows bench kernels assume 8-aligned t0");
+        let ng = nblk * 8;
         let s_g = xq.s32_g.as_ptr();
         let sum_g = xq.sum32_g.as_ptr();
         for b in 0..nblk {
@@ -1099,7 +1139,6 @@ pub mod avx2 {
             _mm256_storeu_ps(mn1.as_mut_ptr(), m1v);
             for j in 0..8 {
                 let g = b * 8 + j;
-                let xg = g * 32;
                 let mut xs = [0f32; 4];
                 _mm_storeu_ps(xs.as_mut_ptr(), _mm_loadu_ps(s_g.add(g * tpad + t0)));
                 let xsum4 = _mm_loadu_ps(sum_g.add(g * tpad + t0));
@@ -1116,7 +1155,7 @@ pub mod avx2 {
                 let scj = *sc0.get_unchecked(j);
                 macro_rules! tok {
                     ($qv:expr, $sc:expr, $k:expr, $acc:ident) => {{
-                        let xk = _mm256_loadu_si256(xq_base.add((t0 + $k) * cols + xg) as *const __m256i);
+                        let xk = _mm256_loadu_si256(xq_base.add(((t0 >> 3) * ng + g) * 256 + $k * 32) as *const __m256i);
                         let pk = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16($qv, xk), ones16));
                         $acc = _mm256_fmadd_ps(pk, _mm256_set1_ps($sc * xs[$k]), $acc);
                     }};
@@ -1167,7 +1206,6 @@ pub mod avx2 {
         let row2 = base.add(stride * 2);
         let row3 = base.add(stride * 3);
         let rlen = stride;
-        let cols = rlen / Q4_K_PACKED_BYTES * QK_K;
         let nblk = rlen / Q4_K_PACKED_BYTES;
         let tpad = xq.tpad;
         let mask0f = _mm_set1_epi8(0x0f);
@@ -1188,7 +1226,10 @@ pub mod avx2 {
         let mut m21 = 0f32;
         let mut m30 = 0f32;
         let mut m31 = 0f32;
-        let xq_base = xq.q32.as_ptr();
+        let xq_base = xq.q32_gm.as_ptr();
+        debug_assert!(!xq.q32_gm.is_empty(), "multi-token kernels require t>1 XQuant");
+        debug_assert_eq!(t0 % 8, 0, "2rows/4rows bench kernels assume 8-aligned t0");
+        let ng = nblk * 8;
         let s_g = xq.s32_g.as_ptr();
         let sum_g = xq.sum32_g.as_ptr();
         for b in 0..nblk {
@@ -1214,9 +1255,8 @@ pub mod avx2 {
             _mm256_storeu_ps(mn3.as_mut_ptr(), q4k_header_f32(b3).1);
             for j in 0..8 {
                 let g = b * 8 + j;
-                let xg = g * 32;
-                let x0 = _mm256_loadu_si256(xq_base.add(t0 * cols + xg) as *const __m256i);
-                let x1 = _mm256_loadu_si256(xq_base.add((t0 + 1) * cols + xg) as *const __m256i);
+                let x0 = _mm256_loadu_si256(xq_base.add(((t0 >> 3) * ng + g) * 256) as *const __m256i);
+                let x1 = _mm256_loadu_si256(xq_base.add(((t0 >> 3) * ng + g) * 256 + 32) as *const __m256i);
                 let xs0 = *s_g.add(g * tpad + t0);
                 let xs1 = *s_g.add(g * tpad + t0 + 1);
                 let xsum0 = *sum_g.add(g * tpad + t0);
@@ -1256,7 +1296,15 @@ pub mod avx2 {
     /// unpacked once and multiplied against 8 quantized activation vectors.
     #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_q4k_row_q8_8t(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 8]) {
-        let cols = row.len() / Q4_K_PACKED_BYTES * QK_K;
+        if t0 % 8 == 0 {
+            dot_q4k_row_q8_8t_impl::<true>(row, xq, t0, out)
+        } else {
+            dot_q4k_row_q8_8t_impl::<false>(row, xq, t0, out)
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn dot_q4k_row_q8_8t_impl<const ALIGNED: bool>(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 8]) {
         let nblk = row.len() / Q4_K_PACKED_BYTES;
         let tpad = xq.tpad;
         let mask0f = _mm_set1_epi8(0x0f);
@@ -1270,7 +1318,9 @@ pub mod avx2 {
         let mut a6 = _mm256_setzero_ps();
         let mut a7 = _mm256_setzero_ps();
         let mut minv = _mm256_setzero_ps();
-        let xq_base = xq.q32.as_ptr();
+        let xq_base = xq.q32_gm.as_ptr();
+        debug_assert!(!xq.q32_gm.is_empty(), "multi-token kernels require t>1 XQuant");
+        let ng = nblk * 8;
         let s_g = xq.s32_g.as_ptr();
         let sum_g = xq.sum32_g.as_ptr();
         let mut boff = 0usize;
@@ -1284,7 +1334,6 @@ pub mod avx2 {
             _mm256_storeu_ps(mn_blk.as_mut_ptr(), mins);
             for j in 0..8 {
                 let g = b * 8 + j;
-                let xg = g * 32;
                 let bytes = _mm_loadu_si128(block.add(16 + j * 16) as *const __m128i);
                 let q = _mm256_set_m128i(
                     _mm_and_si128(_mm_srli_epi16(bytes, 4), mask0f),
@@ -1297,7 +1346,12 @@ pub mod avx2 {
                 _mm256_storeu_ps(sc_arr.as_mut_ptr(), _mm256_mul_ps(xs8, _mm256_set1_ps(*sc_blk.get_unchecked(j))));
                 macro_rules! tok {
                     ($k:expr, $acc:ident) => {{
-                        let xk = _mm256_loadu_si256(xq_base.add((t0 + $k) * cols + xg) as *const __m256i);
+                        let xk = if ALIGNED {
+                            _mm256_loadu_si256(xq_base.add(((t0 >> 3) * ng + g) * 256 + $k * 32) as *const __m256i)
+                        } else {
+                            let tk = t0 + $k;
+                            _mm256_loadu_si256(xq_base.add(((tk >> 3) * ng + g) * 256 + (tk & 7) * 32) as *const __m256i)
+                        };
                         let pk = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q, xk), ones16));
                         $acc = _mm256_fmadd_ps(pk, _mm256_broadcast_ss(sc_arr.get_unchecked($k)), $acc);
                     }};
@@ -1331,15 +1385,25 @@ pub mod avx2 {
     /// weight rows over multiple 4t/2t/1t passes. Only `out[..NT]` is written.
     #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_q4k_row_q8_nt<const NT: usize>(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 8]) {
+        if t0 % 8 == 0 {
+            dot_q4k_row_q8_nt_impl::<NT, true>(row, xq, t0, out)
+        } else {
+            dot_q4k_row_q8_nt_impl::<NT, false>(row, xq, t0, out)
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn dot_q4k_row_q8_nt_impl<const NT: usize, const ALIGNED: bool>(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 8]) {
         debug_assert!((2..=7).contains(&NT));
-        let cols = row.len() / Q4_K_PACKED_BYTES * QK_K;
         let nblk = row.len() / Q4_K_PACKED_BYTES;
         let tpad = xq.tpad;
         let mask0f = _mm_set1_epi8(0x0f);
         let ones16 = _mm256_set1_epi16(1);
         let mut acc = [_mm256_setzero_ps(); 8];
         let mut minv = _mm256_setzero_ps();
-        let xq_base = xq.q32.as_ptr();
+        let xq_base = xq.q32_gm.as_ptr();
+        debug_assert!(!xq.q32_gm.is_empty(), "multi-token kernels require t>1 XQuant");
+        let ng = nblk * 8;
         let s_g = xq.s32_g.as_ptr();
         let sum_g = xq.sum32_g.as_ptr();
         let mut boff = 0usize;
@@ -1353,7 +1417,6 @@ pub mod avx2 {
             _mm256_storeu_ps(mn_blk.as_mut_ptr(), mins);
             for j in 0..8 {
                 let g = b * 8 + j;
-                let xg = g * 32;
                 let bytes = _mm_loadu_si128(block.add(16 + j * 16) as *const __m128i);
                 let q = _mm256_set_m128i(
                     _mm_and_si128(_mm_srli_epi16(bytes, 4), mask0f),
@@ -1365,7 +1428,12 @@ pub mod avx2 {
                 let mut sc_arr = [0f32; 8];
                 _mm256_storeu_ps(sc_arr.as_mut_ptr(), _mm256_mul_ps(xs8, _mm256_set1_ps(*sc_blk.get_unchecked(j))));
                 for k in 0..NT {
-                    let xk = _mm256_loadu_si256(xq_base.add((t0 + k) * cols + xg) as *const __m256i);
+                    let xk = if ALIGNED {
+                        _mm256_loadu_si256(xq_base.add(((t0 >> 3) * ng + g) * 256 + k * 32) as *const __m256i)
+                    } else {
+                        let tk = t0 + k;
+                        _mm256_loadu_si256(xq_base.add(((tk >> 3) * ng + g) * 256 + (tk & 7) * 32) as *const __m256i)
+                    };
                     let pk = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q, xk), ones16));
                     let a = acc.get_unchecked_mut(k);
                     *a = _mm256_fmadd_ps(pk, _mm256_broadcast_ss(sc_arr.get_unchecked(k)), *a);
@@ -1384,7 +1452,15 @@ pub mod avx2 {
     /// padded-row compute in the 8-token kernel.
     #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_q4k_row_q8_4t(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 4]) {
-        let cols = row.len() / Q4_K_PACKED_BYTES * QK_K;
+        if t0 % 8 == 0 {
+            dot_q4k_row_q8_4t_impl::<true>(row, xq, t0, out)
+        } else {
+            dot_q4k_row_q8_4t_impl::<false>(row, xq, t0, out)
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn dot_q4k_row_q8_4t_impl<const ALIGNED: bool>(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 4]) {
         let nblk = row.len() / Q4_K_PACKED_BYTES;
         let tpad = xq.tpad;
         let mask0f = _mm_set1_epi8(0x0f);
@@ -1394,7 +1470,9 @@ pub mod avx2 {
         let mut a2 = _mm256_setzero_ps();
         let mut a3 = _mm256_setzero_ps();
         let mut minv = _mm_setzero_ps();
-        let xq_base = xq.q32.as_ptr();
+        let xq_base = xq.q32_gm.as_ptr();
+        debug_assert!(!xq.q32_gm.is_empty(), "multi-token kernels require t>1 XQuant");
+        let ng = nblk * 8;
         let s_g = xq.s32_g.as_ptr();
         let sum_g = xq.sum32_g.as_ptr();
         let mut boff = 0usize;
@@ -1408,7 +1486,6 @@ pub mod avx2 {
             _mm256_storeu_ps(mn_blk.as_mut_ptr(), mins);
             for j in 0..8 {
                 let g = b * 8 + j;
-                let xg = g * 32;
                 let bytes = _mm_loadu_si128(block.add(16 + j * 16) as *const __m128i);
                 let q = _mm256_set_m128i(
                     _mm_and_si128(_mm_srli_epi16(bytes, 4), mask0f),
@@ -1421,7 +1498,12 @@ pub mod avx2 {
                 _mm_storeu_ps(sc_arr.as_mut_ptr(), _mm_mul_ps(xs4, _mm_set1_ps(*sc_blk.get_unchecked(j))));
                 macro_rules! tok {
                     ($k:expr, $acc:ident) => {{
-                        let xk = _mm256_loadu_si256(xq_base.add((t0 + $k) * cols + xg) as *const __m256i);
+                        let xk = if ALIGNED {
+                            _mm256_loadu_si256(xq_base.add(((t0 >> 3) * ng + g) * 256 + $k * 32) as *const __m256i)
+                        } else {
+                            let tk = t0 + $k;
+                            _mm256_loadu_si256(xq_base.add(((tk >> 3) * ng + g) * 256 + (tk & 7) * 32) as *const __m256i)
+                        };
                         let pk = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q, xk), ones16));
                         $acc = _mm256_fmadd_ps(pk, _mm256_broadcast_ss(sc_arr.get_unchecked($k)), $acc);
                     }};
@@ -1443,7 +1525,15 @@ pub mod avx2 {
     /// Fused Q4_K dot for 2 tokens. See `dot_q4k_row_q8_4t`.
     #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_q4k_row_q8_2t(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 2]) {
-        let cols = row.len() / Q4_K_PACKED_BYTES * QK_K;
+        if t0 % 8 == 0 {
+            dot_q4k_row_q8_2t_impl::<true>(row, xq, t0, out)
+        } else {
+            dot_q4k_row_q8_2t_impl::<false>(row, xq, t0, out)
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn dot_q4k_row_q8_2t_impl<const ALIGNED: bool>(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 2]) {
         let nblk = row.len() / Q4_K_PACKED_BYTES;
         let tpad = xq.tpad;
         let mask0f = _mm_set1_epi8(0x0f);
@@ -1451,7 +1541,9 @@ pub mod avx2 {
         let mut a0 = _mm256_setzero_ps();
         let mut a1 = _mm256_setzero_ps();
         let mut minv = _mm_setzero_ps();
-        let xq_base = xq.q32.as_ptr();
+        let xq_base = xq.q32_gm.as_ptr();
+        debug_assert!(!xq.q32_gm.is_empty(), "multi-token kernels require t>1 XQuant");
+        let ng = nblk * 8;
         let s_g = xq.s32_g.as_ptr();
         let sum_g = xq.sum32_g.as_ptr();
         let mut boff = 0usize;
@@ -1465,7 +1557,6 @@ pub mod avx2 {
             _mm256_storeu_ps(mn_blk.as_mut_ptr(), mins);
             for j in 0..8 {
                 let g = b * 8 + j;
-                let xg = g * 32;
                 let bytes = _mm_loadu_si128(block.add(16 + j * 16) as *const __m128i);
                 let q = _mm256_set_m128i(
                     _mm_and_si128(_mm_srli_epi16(bytes, 4), mask0f),
@@ -1479,7 +1570,12 @@ pub mod avx2 {
                 _mm_storeu_ps(sc_arr.as_mut_ptr(), _mm_mul_ps(xs2, _mm_set1_ps(*sc_blk.get_unchecked(j))));
                 macro_rules! tok {
                     ($k:expr, $acc:ident) => {{
-                        let xk = _mm256_loadu_si256(xq_base.add((t0 + $k) * cols + xg) as *const __m256i);
+                        let xk = if ALIGNED {
+                            _mm256_loadu_si256(xq_base.add(((t0 >> 3) * ng + g) * 256 + $k * 32) as *const __m256i)
+                        } else {
+                            let tk = t0 + $k;
+                            _mm256_loadu_si256(xq_base.add(((tk >> 3) * ng + g) * 256 + (tk & 7) * 32) as *const __m256i)
+                        };
                         let pk = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q, xk), ones16));
                         $acc = _mm256_fmadd_ps(pk, _mm256_broadcast_ss(sc_arr.get_unchecked($k)), $acc);
                     }};
