@@ -61,6 +61,10 @@ pub struct XQuant {
     pub sum32: Vec<f32>,
     /// Per-16-group int8 activations (Q6_K), row-major `[t, cols]`.
     pub q16: Vec<i8>,
+    /// Blocked group-major copy of `q16` for multi-token kernels:
+    /// `[token-tile][8-group block][k][128]` with 8-token tiles (see
+    /// `q32_gm`); one token's 8 groups are contiguous (128 B).
+    pub q16_gm: Vec<i8>,
     pub s16: Vec<f32>,
     pub sum16: Vec<f32>,
     /// Group-major copies for multi-token kernels: `[group][t]`, zero padded to
@@ -151,6 +155,31 @@ fn group_major_q32(q: &[i8], t: usize, tpad: usize, cols: usize) -> Vec<i8> {
     gm
 }
 
+/// Transpose token-major q16 `[tpad][cols]` into blocked group-major
+/// `[tile][g16][k][16]` (8 tokens per tile) in cache-blocked tiles.
+fn group_major_q16(q: &[i8], t: usize, tpad: usize, cols: usize) -> Vec<i8> {
+    // Layout: [token-tile][8-group block][k][128] - one token's 8 groups
+    // (128 bytes) are contiguous so the Q6 kernel's four 32-byte loads
+    // (group pairs) are sequential within one 128-byte run.
+    let ng = cols / 16;
+    let ngb = ng / 8;
+    let mut gm = vec![0i8; ng * tpad * 16];
+    for gb in (0..ng).step_by(8) {
+        let ge = ng.min(gb + 8);
+        for tb in (0..t).step_by(32) {
+            let te = t.min(tb + 32);
+            for g in gb..ge {
+                for tk in tb..te {
+                    let src = tk * cols + g * 16;
+                    let dst = (((tk >> 3) * ngb + (g >> 3)) * 8 + (tk & 7)) * 128 + (g & 7) * 16;
+                    gm[dst..dst + 16].copy_from_slice(&q[src..src + 16]);
+                }
+            }
+        }
+    }
+    gm
+}
+
 impl XQuant {
     pub fn new(x: &[f32], t: usize, cols: usize, need32: bool, need16: bool) -> Self {
         let mut out = XQuant {
@@ -161,6 +190,7 @@ impl XQuant {
             s32: Vec::new(),
             sum32: Vec::new(),
             q16: Vec::new(),
+            q16_gm: Vec::new(),
             s16: Vec::new(),
             sum16: Vec::new(),
             s32_g: Vec::new(),
@@ -183,6 +213,9 @@ impl XQuant {
         }
         if need16 {
             quantize_groups(x, t, out.tpad, cols, 16, &mut out.q16, &mut out.s16, &mut out.sum16);
+            if t > 1 {
+                out.q16_gm = group_major_q16(&out.q16, t, out.tpad, cols);
+            }
             if t > 1 {
                 out.s16_g = group_major(&out.s16, cols / 16, t, out.tpad);
                 out.sum16_g = group_major(&out.sum16, cols / 16, t, out.tpad);
@@ -1689,7 +1722,15 @@ pub mod avx2 {
     /// for the min accumulator, sub-chunk partials for the main accumulators).
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn dot_q6k_row_q8_8t(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 8]) {
-        let cols = row.len() / Q6_K_BLOCK_BYTES * QK_K;
+        if t0 % 8 == 0 {
+            dot_q6k_row_q8_8t_impl::<true>(row, xq, t0, out)
+        } else {
+            dot_q6k_row_q8_8t_impl::<false>(row, xq, t0, out)
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn dot_q6k_row_q8_8t_impl<const ALIGNED: bool>(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 8]) {
         let nblk = row.len() / Q6_K_BLOCK_BYTES;
         let tpad = xq.tpad;
         let m0f = _mm256_set1_epi8(0x0f);
@@ -1704,7 +1745,9 @@ pub mod avx2 {
         let mut a6 = _mm256_setzero_ps();
         let mut a7 = _mm256_setzero_ps();
         let mut minv = _mm256_setzero_ps();
-        let xq_base = xq.q16.as_ptr();
+        let xq_base = xq.q16_gm.as_ptr();
+        debug_assert!(!xq.q16_gm.is_empty(), "multi-token kernels require t>1 XQuant");
+        let ngb = nblk * 2;
         let s_g = xq.s16_g.as_ptr();
         let sum_g = xq.sum16_g.as_ptr();
         let mut boff = 0usize;
@@ -1753,8 +1796,13 @@ pub mod avx2 {
                 }
                 macro_rules! tok {
                     ($k:expr, $acc:ident) => {{
-                        let xb = xq_base.add((t0 + $k) * cols);
-                        let x1 = _mm256_loadu_si256(xb.add(gbase * 16) as *const __m256i);
+                        let abase = if ALIGNED {
+                            xq_base.add((((t0 >> 3) * ngb + (gbase >> 3)) * 8 + $k) * 128)
+                        } else {
+                            let tk = t0 + $k;
+                            xq_base.add((((tk >> 3) * ngb + (gbase >> 3)) * 8 + (tk & 7)) * 128)
+                        };
+                        let x1 = _mm256_loadu_si256(abase as *const __m256i);
                         let p1 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q1, x1), ones16));
                         let sv1 = _mm256_insertf128_ps(
                             _mm256_castps128_ps256(_mm_set1_ps(*comb.get_unchecked($k))),
@@ -1762,7 +1810,7 @@ pub mod avx2 {
                             1,
                         );
                         $acc = _mm256_fmadd_ps(p1, sv1, $acc);
-                        let x2 = _mm256_loadu_si256(xb.add((gbase + 2) * 16) as *const __m256i);
+                        let x2 = _mm256_loadu_si256(abase.add(32) as *const __m256i);
                         let p2 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q2, x2), ones16));
                         let sv2 = _mm256_insertf128_ps(
                             _mm256_castps128_ps256(_mm_set1_ps(*comb.get_unchecked(16 + $k))),
@@ -1770,7 +1818,7 @@ pub mod avx2 {
                             1,
                         );
                         $acc = _mm256_fmadd_ps(p2, sv2, $acc);
-                        let x3 = _mm256_loadu_si256(xb.add((gbase + 4) * 16) as *const __m256i);
+                        let x3 = _mm256_loadu_si256(abase.add(64) as *const __m256i);
                         let p3 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q3, x3), ones16));
                         let sv3 = _mm256_insertf128_ps(
                             _mm256_castps128_ps256(_mm_set1_ps(*comb.get_unchecked(32 + $k))),
@@ -1778,7 +1826,7 @@ pub mod avx2 {
                             1,
                         );
                         $acc = _mm256_fmadd_ps(p3, sv3, $acc);
-                        let x4 = _mm256_loadu_si256(xb.add((gbase + 6) * 16) as *const __m256i);
+                        let x4 = _mm256_loadu_si256(abase.add(96) as *const __m256i);
                         let p4 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q4, x4), ones16));
                         let sv4 = _mm256_insertf128_ps(
                             _mm256_castps128_ps256(_mm_set1_ps(*comb.get_unchecked(48 + $k))),
@@ -1817,8 +1865,16 @@ pub mod avx2 {
     /// `out[..NT]` is written.
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn dot_q6k_row_q8_nt<const NT: usize>(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 8]) {
+        if t0 % 8 == 0 {
+            dot_q6k_row_q8_nt_impl::<NT, true>(row, xq, t0, out)
+        } else {
+            dot_q6k_row_q8_nt_impl::<NT, false>(row, xq, t0, out)
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn dot_q6k_row_q8_nt_impl<const NT: usize, const ALIGNED: bool>(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 8]) {
         debug_assert!((1..=7).contains(&NT));
-        let cols = row.len() / Q6_K_BLOCK_BYTES * QK_K;
         let nblk = row.len() / Q6_K_BLOCK_BYTES;
         let tpad = xq.tpad;
         let m0f = _mm256_set1_epi8(0x0f);
@@ -1826,7 +1882,9 @@ pub mod avx2 {
         let ones16 = _mm256_set1_epi16(1);
         let mut acc = [_mm256_setzero_ps(); 8];
         let mut minv = _mm256_setzero_ps();
-        let xq_base = xq.q16.as_ptr();
+        let xq_base = xq.q16_gm.as_ptr();
+        debug_assert!(!xq.q16_gm.is_empty(), "multi-token kernels require t>1 XQuant");
+        let ngb = nblk * 2;
         let s_g = xq.s16_g.as_ptr();
         let sum_g = xq.sum16_g.as_ptr();
         let mut boff = 0usize;
@@ -1869,9 +1927,14 @@ pub mod avx2 {
                     minv = _mm256_fnmadd_ps(_mm256_set1_ps(32.0 * dscg), xsum8, minv);
                 }
                 for k in 0..NT {
-                    let xb = xq_base.add((t0 + k) * cols);
+                    let abase = if ALIGNED {
+                        xq_base.add((((t0 >> 3) * ngb + (gbase >> 3)) * 8 + k) * 128)
+                    } else {
+                        let tk = t0 + k;
+                        xq_base.add((((tk >> 3) * ngb + (gbase >> 3)) * 8 + (tk & 7)) * 128)
+                    };
                     let a = acc.get_unchecked_mut(k);
-                    let x1 = _mm256_loadu_si256(xb.add(gbase * 16) as *const __m256i);
+                    let x1 = _mm256_loadu_si256(abase as *const __m256i);
                     let p1 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q1, x1), ones16));
                     let sv1 = _mm256_insertf128_ps(
                         _mm256_castps128_ps256(_mm_set1_ps(*comb.get_unchecked(k))),
@@ -1879,7 +1942,7 @@ pub mod avx2 {
                         1,
                     );
                     *a = _mm256_fmadd_ps(p1, sv1, *a);
-                    let x2 = _mm256_loadu_si256(xb.add((gbase + 2) * 16) as *const __m256i);
+                    let x2 = _mm256_loadu_si256(abase.add(32) as *const __m256i);
                     let p2 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q2, x2), ones16));
                     let sv2 = _mm256_insertf128_ps(
                         _mm256_castps128_ps256(_mm_set1_ps(*comb.get_unchecked(16 + k))),
@@ -1887,7 +1950,7 @@ pub mod avx2 {
                         1,
                     );
                     *a = _mm256_fmadd_ps(p2, sv2, *a);
-                    let x3 = _mm256_loadu_si256(xb.add((gbase + 4) * 16) as *const __m256i);
+                    let x3 = _mm256_loadu_si256(abase.add(64) as *const __m256i);
                     let p3 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q3, x3), ones16));
                     let sv3 = _mm256_insertf128_ps(
                         _mm256_castps128_ps256(_mm_set1_ps(*comb.get_unchecked(32 + k))),
@@ -1895,7 +1958,7 @@ pub mod avx2 {
                         1,
                     );
                     *a = _mm256_fmadd_ps(p3, sv3, *a);
-                    let x4 = _mm256_loadu_si256(xb.add((gbase + 6) * 16) as *const __m256i);
+                    let x4 = _mm256_loadu_si256(abase.add(96) as *const __m256i);
                     let p4 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q4, x4), ones16));
                     let sv4 = _mm256_insertf128_ps(
                         _mm256_castps128_ps256(_mm_set1_ps(*comb.get_unchecked(48 + k))),
