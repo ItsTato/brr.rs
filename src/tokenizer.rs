@@ -837,32 +837,67 @@ impl Tokenizer {
             out.extend_from_slice(&syms);
             return;
         }
-        loop {
-            // Find the adjacent pair with the lowest merge rank (leftmost on
-            // ties; ranks are unique per pair) and merge that one occurrence.
-            let mut best_rank = u32::MAX;
-            let mut best_pos = usize::MAX;
-            let mut best_merged = 0u32;
-            for k in 0..syms.len() - 1 {
-                let key = ((syms[k] as u64) << 32) | syms[k + 1] as u64;
-                if let Some(&(rank, merged)) = self.merges.get(&key) {
-                    if rank < best_rank {
-                        best_rank = rank;
-                        best_pos = k;
-                        best_merged = merged;
-                    }
-                }
-            }
-            if best_pos == usize::MAX {
-                break;
-            }
-            syms[best_pos] = best_merged;
-            syms.remove(best_pos + 1);
-            if syms.len() <= 1 {
-                break;
+        // Exact leftmost-lowest-rank one-at-a-time merging (the reference
+        // BPE semantics for this merge table, whose ranks are not in
+        // creation order, so merging all occurrences of a pair per pass
+        // would change the result), implemented with a lazy priority queue
+        // over a doubly-linked list: O((n + merges) log n) instead of the
+        // previous O(n) rescan + O(n) remove per merge (O(n^2) per
+        // pretoken; seconds on a 20k-char single word). Heap order is
+        // (rank, left index), matching the old left-to-right scan's
+        // lowest-rank, leftmost-on-ties choice; stale entries are skipped
+        // by revalidating the pair at pop time.
+        let n = syms.len();
+        const NONE: usize = usize::MAX;
+        let mut ids = syms;
+        let mut prev: Vec<usize> = (0..n).map(|i| if i == 0 { NONE } else { i - 1 }).collect();
+        let mut next: Vec<usize> = (0..n).map(|i| if i + 1 < n { i + 1 } else { NONE }).collect();
+        let mut alive = vec![true; n];
+        let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(u32, usize)>> = std::collections::BinaryHeap::new();
+        let pair_key = |a: u32, b: u32| -> u64 { ((a as u64) << 32) | b as u64 };
+        for k in 0..n - 1 {
+            if let Some(&(rank, _)) = self.merges.get(&pair_key(ids[k], ids[k + 1])) {
+                heap.push(std::cmp::Reverse((rank, k)));
             }
         }
-        out.extend_from_slice(&syms);
+        while let Some(std::cmp::Reverse((rank, k))) = heap.pop() {
+            if !alive[k] {
+                continue;
+            }
+            let r = next[k];
+            if r == NONE {
+                continue;
+            }
+            let merged = match self.merges.get(&pair_key(ids[k], ids[r])) {
+                Some(&(r2, merged)) if r2 == rank => merged,
+                _ => continue,
+            };
+            // Merge r into k and relink.
+            ids[k] = merged;
+            alive[r] = false;
+            let rr = next[r];
+            next[k] = rr;
+            if rr != NONE {
+                prev[rr] = k;
+            }
+            let p = prev[k];
+            if p != NONE {
+                if let Some(&(rk, _)) = self.merges.get(&pair_key(ids[p], ids[k])) {
+                    heap.push(std::cmp::Reverse((rk, p)));
+                }
+            }
+            if rr != NONE {
+                if let Some(&(rk, _)) = self.merges.get(&pair_key(ids[k], ids[rr])) {
+                    heap.push(std::cmp::Reverse((rk, k)));
+                }
+            }
+        }
+        // Node 0 is always the head: the leftmost node is never unlinked.
+        let mut cur = 0usize;
+        while cur != NONE {
+            out.push(ids[cur]);
+            cur = next[cur];
+        }
     }
 }
 
