@@ -183,6 +183,11 @@ pub struct PrefixSnap {
     /// (layer, whole ring k, whole ring v) for Sliding layers.
     ring: Vec<(usize, Vec<f32>, Vec<f32>)>,
     conv: Vec<Option<ConvState>>,
+    /// LM-head logits of the last prompt token, set only for snapshots
+    /// taken at a prompt's final position. Lets an exact repeat of that
+    /// prompt skip prefill entirely and sample its first token from the
+    /// stored logits (byte-identical to recomputing them).
+    pub logits: Option<Vec<f32>>,
 }
 
 impl PrefixSnap {
@@ -213,7 +218,19 @@ impl PrefixSnap {
                 LayerKind::Conv => {}
             }
         }
-        Self { pos, full, ring, conv: model.conv_states.clone() }
+        Self { pos, full, ring, conv: model.conv_states.clone(), logits: None }
+    }
+
+    /// Approximate resident bytes (KV + ring + conv histories + logits).
+    pub fn approx_bytes(&self) -> usize {
+        let mut n: usize = self.logits.as_ref().map_or(0, |l| l.len());
+        for (_, k, v) in self.full.iter().chain(self.ring.iter()) {
+            n += k.len() + v.len();
+        }
+        for c in self.conv.iter().flatten() {
+            n += c.hist.len();
+        }
+        n * 4
     }
 
     /// Restore into `model`: KV/conv buffers are fully overwritten for
@@ -1661,12 +1678,18 @@ impl Model {
                             cache.v[kdst..kdst + hd].copy_from_slice(vsrc);
                         }
                     }
-                    // Pass 2: attention parallel over (seq, head) tasks.
+                    // Pass 2: attention parallel over (seq, kv-head) tasks.
+                    // Each task computes the nrep query heads of one KV
+                    // head, streaming each K/V row once for the whole GQA
+                    // group (was: once per query head). Per-head dot /
+                    // softmax / axpy element order is unchanged, so the
+                    // result is bit-identical; only KV traffic drops.
                     ensure_len(&mut attn_out_v, bsz * d);
                     let attn_out: &mut [f32] = &mut attn_out_v[..bsz * d];
                     {
                         let nheads = self.config.n_head;
-                        let nrep = nheads / self.config.n_head_kv;
+                        let nkv_heads = self.config.n_head_kv;
+                        let nrep = nheads / nkv_heads;
                         let scale = 1.0f32 / (hd as f32).sqrt();
                         let max_npos = positions
                             .iter()
@@ -1676,7 +1699,7 @@ impl Model {
                         let out_addr = attn_out.as_mut_ptr() as usize;
                         let q_ref: &[f32] = q;
                         let gate_ref: &[f32] = gate;
-                        let ntasks = bsz * nheads;
+                        let ntasks = bsz * nkv_heads;
                         let nt = self.pool.threads().min(ntasks).max(1);
                         let pool = &self.pool;
                         pool.run(|wid| {
@@ -1684,40 +1707,47 @@ impl Model {
                                 return;
                             }
                             let (t0, t1) = crate::pool::split_range(ntasks, nt, wid);
-                            let mut scores = vec![0f32; max_npos];
+                            let mut scores = vec![0f32; nrep * max_npos];
                             for task in t0..t1 {
-                                let b = task / nheads;
-                                let hh = task % nheads;
-                                let kvh = hh / nrep;
+                                let b = task / nkv_heads;
+                                let kvh = task % nkv_heads;
                                 let p = positions[b];
                                 let j0 = if sliding { (p + 1).saturating_sub(win) } else { 0 };
                                 let npos = p + 1 - j0;
                                 let cache = seqs[b].kv[li].as_ref().unwrap();
                                 let cap = cache.cap;
                                 let kbase = kvh * cap * hd;
-                                let qh = &q_ref[b * nq + hh * hd..b * nq + (hh + 1) * hd];
-                                let sc = &mut scores[..npos];
+                                let sc_all = &mut scores[..nrep * npos];
                                 for (idx, j) in (j0..=p).enumerate() {
                                     let kslot = if sliding { j % cap } else { j };
                                     let kj = &cache.k[kbase + kslot * hd..kbase + (kslot + 1) * hd];
-                                    sc[idx] = dot_f32(qh, kj) * scale;
+                                    for gi in 0..nrep {
+                                        let hh = kvh * nrep + gi;
+                                        let qh = &q_ref[b * nq + hh * hd..b * nq + (hh + 1) * hd];
+                                        sc_all[gi * npos + idx] = dot_f32(qh, kj) * scale;
+                                    }
                                 }
-                                crate::kernels::softmax_inplace(sc);
-                                let outh = unsafe {
-                                    std::slice::from_raw_parts_mut((out_addr as *mut f32).add(b * d + hh * hd), hd)
-                                };
-                                for x in outh.iter_mut() {
-                                    *x = 0.0;
+                                for gi in 0..nrep {
+                                    crate::kernels::softmax_inplace(&mut sc_all[gi * npos..(gi + 1) * npos]);
                                 }
-                                for (idx, j) in (j0..=p).enumerate() {
-                                    let w = sc[idx];
-                                    let vslot = if sliding { j % cap } else { j };
-                                    let vj = &cache.v[kbase + vslot * hd..kbase + (vslot + 1) * hd];
-                                    axpy_f32(outh, vj, w);
-                                }
-                                let g = sigmoid(gate_ref[b * nheads + hh]);
-                                for x in outh.iter_mut() {
-                                    *x *= g;
+                                for gi in 0..nrep {
+                                    let hh = kvh * nrep + gi;
+                                    let outh = unsafe {
+                                        std::slice::from_raw_parts_mut((out_addr as *mut f32).add(b * d + hh * hd), hd)
+                                    };
+                                    for x in outh.iter_mut() {
+                                        *x = 0.0;
+                                    }
+                                    for (idx, j) in (j0..=p).enumerate() {
+                                        let w = sc_all[gi * npos + idx];
+                                        let vslot = if sliding { j % cap } else { j };
+                                        let vj = &cache.v[kbase + vslot * hd..kbase + (vslot + 1) * hd];
+                                        axpy_f32(outh, vj, w);
+                                    }
+                                    let g = sigmoid(gate_ref[b * nheads + hh]);
+                                    for x in outh.iter_mut() {
+                                        *x *= g;
+                                    }
                                 }
                             }
                         });

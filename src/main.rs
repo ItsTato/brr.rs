@@ -1289,12 +1289,17 @@ fn cmd_bench(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
 // Design: one scheduler thread owns the model and all sequence states;
 // connection threads only parse HTTP/JSON, enqueue a request, and wait for
 // the scheduler's reply. New requests enter a pending queue and are
-// prefilled in chunks (default 128 tokens per scheduler step, env
-// BRR_PREFILL_CHUNK) interleaved with batched decode steps for active
-// sequences, so a long admission no longer stalls the batch for its
-// whole prefill; KV/conv state is cloned into a SeqState only when the
-// final chunk completes. Requests beyond --seqs (actives + pendings)
-// queue in the channel.
+// prefilled in chunks (adaptive: 256 tokens per scheduler step, 64
+// while inside a prefix shared with a queued admission; env
+// BRR_PREFILL_CHUNK fixes the size) interleaved with batched decode
+// steps for active sequences, so a long admission no longer stalls the
+// batch for its whole prefill; KV/conv state is cloned into a SeqState
+// only when the final chunk completes. A prefix KV cache (LRU,
+// BRR_PREFIX_CACHE_MB / BRR_PREFIX_MAX) is consulted when an admission
+// reaches the head of the pending queue, and snapshots are taken every
+// 64 prefilled tokens plus at each prompt's end (with final logits, so
+// exact repeats skip prefill entirely). Requests beyond --seqs
+// (actives + pendings) queue in the channel.
 struct ServeReq {
     prompt: String,
     max_tokens: usize,
@@ -1326,8 +1331,10 @@ struct PendingPrefill {
     prompt_ids: Vec<u32>,
     emb: Vec<f32>,
     offset: usize,
-    /// Planned prefix-cache restore point (0 = none; reset at first chunk).
-    restore_pos: usize,
+    /// Prefix-cache lookup+restore happens lazily when this admission
+    /// reaches the head of the pending queue (not at ingest), so
+    /// snapshots captured while earlier admissions prefilled — e.g. a
+    /// shared system prompt from concurrent clients — are usable.
     restored: bool,
     max_tokens: usize,
     temperature: f32,
@@ -1335,6 +1342,11 @@ struct PendingPrefill {
     repeat_penalty: f32,
     seed: u64,
     reply: std::sync::mpsc::Sender<Result<(String, usize, String), String>>,
+}
+
+/// Length of the common token prefix of two prompts.
+fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
 fn json_extract_string(body: &str, key: &str) -> Option<String> {
@@ -1531,7 +1543,7 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
         };
         model.init_cache(max_seq);
         // No eager fp32-panel build: serve matmuls run at t=B<=seqs
-        // (decode) and t=prefill_chunk (default 128), far below the
+        // (decode) and t=prefill_chunk (default 256), far below the
         // resident-panel thresholds (Q6 t>=512, Q4 t>=2048), so eager
         // panels (~4 B/weight, measured 3.9 GB RSS, 0.6 s) were never
         // read. Mat::matmul still builds a panel lazily (identical
@@ -1579,20 +1591,28 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
         // model.kv/pos/conv_states, so decode steps between chunks cannot
         // disturb it. The state is cloned into a SeqState only when the
         // final chunk completes (matching the previous whole-prefill admit).
-        // BRR_PREFILL_CHUNK overrides the chunk size (default 128).
-        let prefill_chunk: usize = std::env::var("BRR_PREFILL_CHUNK")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(128)
-            .max(1);
+        // BRR_PREFILL_CHUNK overrides the chunk size. Without it the
+        // chunk adapts (see the admission block): 256 tokens normally
+        // (t=256 reaches the fast 8x8 Q4 GEMM path; measured mixed-16
+        // wall 52.6s at chunk=128 vs 35.7s at 256), refined to 64-token
+        // snapshot boundaries while prefilling a prefix shared with a
+        // queued admission, so followers can restore it finely.
+        let prefill_chunk_env: Option<usize> = std::env::var("BRR_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).map(|v: usize| v.max(1));
         let prefill_log = std::env::var_os("BRR_PREFILL_LOG").is_some();
         let serve_t0 = std::time::Instant::now();
         let embd = model.config.n_embd;
         let prefix_cache_on = std::env::var("BRR_PREFIX_CACHE").map(|v| v != "0").unwrap_or(true);
         let prefix_log = std::env::var_os("BRR_PREFIX_LOG").is_some();
+        // LRU-ordered (oldest first) prefix snapshots: (token prefix,
+        // cache state at its end). Lookup is non-destructive — entries
+        // for other branches stay cached — and hits move to the back.
+        // Budgeted by entry count and approximate bytes (a snapshot at
+        // pos P costs ~24KB*P of full-attn KV + sliding rings).
         let mut prefix_snaps: Vec<(Vec<u32>, PrefixSnap)> = Vec::new();
+        let prefix_max_entries: usize = std::env::var("BRR_PREFIX_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+        let prefix_budget_bytes: usize = std::env::var("BRR_PREFIX_CACHE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(384usize) * 1024 * 1024;
         let mut pending: std::collections::VecDeque<PendingPrefill> = std::collections::VecDeque::new();
-        eprintln!("[brr] serve: chunked prefill enabled (chunk_tokens={prefill_chunk})");
+        eprintln!("[brr] serve: chunked prefill enabled{} (prefix_cache={})", prefill_chunk_env.map(|n| format!(" (chunk_tokens={n})")).unwrap_or_default(), prefix_cache_on);
 
         // Ingest one request into the pending queue (tokenize + embed once;
         // no forward yet). embed_ids takes &model and touches no cache
@@ -1608,26 +1628,16 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                 if prompt_ids.is_empty() || prompt_ids.len() >= max_seq {
                     let _ = req.reply.send(Err(format!("prompt too long or empty ({} tokens, ctx {})", prompt_ids.len(), max_seq)));
                 } else {
-                    // Prefix-cache lookup: longest cached prefix matching
-                    // this prompt (nonempty suffix required for logits).
-                    let mut restore_pos = 0usize;
-                    if prefix_cache_on {
-                        prefix_snaps.retain(|(pre, _)| prompt_ids.len() >= pre.len() && prompt_ids[..pre.len()] == pre[..]);
-                        for (pre, snap) in &prefix_snaps {
-                            if snap.pos > restore_pos && snap.pos < prompt_ids.len() && prompt_ids[..snap.pos] == pre[..] {
-                                restore_pos = snap.pos;
-                            }
-                        }
-                        if restore_pos > 0 && prefix_log {
-                            eprintln!("[prefix] hit {} tok for prompt {} tok", restore_pos, prompt_ids.len());
-                        }
-                    }
+                    // No prefix lookup here: it runs when this admission
+                    // reaches the head of the pending queue, where it can
+                    // also use snapshots taken during earlier admissions'
+                    // prefills (concurrent clients sharing a system
+                    // prompt all pass through ingest before any prefill).
                     let emb = model.embed_ids(&prompt_ids);
                     pending.push_back(PendingPrefill {
                         prompt_ids,
                         emb,
-                        offset: restore_pos,
-                        restore_pos,
+                        offset: 0,
                         restored: false,
                         max_tokens: req.max_tokens,
                         temperature: req.temperature,
@@ -1663,43 +1673,99 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
             // slices of the precomputed embedding matrix; forward appends
             // them at model.pos (== offset) and advances pos by the chunk.
             if !pending.is_empty() {
+                // Lazy prefix-cache lookup at admission start (not at
+                // ingest): longest snapshot whose token prefix matches
+                // this prompt; an exact-length snapshot is usable only
+                // when it stored final-token logits. Hits are touched
+                // (LRU back); other branches' entries are left alone.
+                // This lets concurrent clients that were all ingested
+                // before any prefill still share a system prompt: only
+                // the first pays for the shared prefix.
+                let mut exact_logits: Option<Vec<f32>> = None;
                 if !pending[0].restored {
                     pending[0].restored = true;
-                    if pending[0].restore_pos > 0 {
-                        let want = pending[0].restore_pos;
-                        let snap = prefix_snaps.iter().find(|(pre, snap)| snap.pos == want && pending[0].prompt_ids.len() > want && &pending[0].prompt_ids[..want] == &pre[..]);
-                        match snap {
-                            Some((_, snap)) => {
-                                snap.restore(&mut model);
-                                if prefix_log {
-                                    eprintln!("[prefix] restored {} tok", want);
-                                }
+                    let plen = pending[0].prompt_ids.len();
+                    let mut best: Option<usize> = None;
+                    if prefix_cache_on {
+                        for (idx, (pre, snap)) in prefix_snaps.iter().enumerate() {
+                            if snap.pos > plen || snap.pos == 0 || pending[0].prompt_ids[..snap.pos] != pre[..] {
+                                continue;
                             }
-                            None => {
-                                model.reset();
-                                pending[0].offset = 0;
-                                pending[0].restore_pos = 0;
+                            if snap.pos == plen && snap.logits.is_none() {
+                                continue;
+                            }
+                            let better = match best {
+                                Some(b) => snap.pos > prefix_snaps[b].1.pos,
+                                None => true,
+                            };
+                            if better {
+                                best = Some(idx);
                             }
                         }
-                    } else {
-                        model.reset();
+                    }
+                    match best {
+                        Some(idx) => {
+                            let (pre, snap) = prefix_snaps.remove(idx);
+                            let pos = snap.pos;
+                            if pos == plen {
+                                exact_logits = snap.logits.clone();
+                            }
+                            snap.restore(&mut model);
+                            prefix_snaps.push((pre, snap));
+                            pending[0].offset = pos;
+                            if prefix_log {
+                                eprintln!("[prefix] {}hit {} tok for prompt {} tok", if exact_logits.is_some() { "exact " } else { "" }, pos, plen);
+                            }
+                        }
+                        None => model.reset(),
                     }
                 }
                 assert_eq!(model.pos, pending[0].offset, "chunked prefill: model.pos drifted from pending offset");
                 let start = pending[0].offset;
-                let end = (start + prefill_chunk).min(pending[0].prompt_ids.len());
-                let mut logits = model.forward_embeddings(&pending[0].emb[start * embd..end * embd], end - start);
+                let plen = pending[0].prompt_ids.len();
+                let was_exact = exact_logits.is_some();
+                let (end, mut logits) = if let Some(l) = exact_logits {
+                    // Exact repeat: state restored, first token sampled
+                    // from the snapshot's stored logits below.
+                    (plen, l)
+                } else {
+                    let chunk_tokens = match prefill_chunk_env {
+                        Some(n) => n,
+                        None => {
+                            // While this admission is still inside a
+                            // prefix shared with a queued admission, use
+                            // 64-token chunks so snapshots land on a fine
+                            // grid for followers; elsewhere 256-token
+                            // chunks reach the fast GEMM paths.
+                            let mut shared = 0usize;
+                            for other in pending.iter().skip(1) {
+                                shared = shared.max(common_prefix_len(&pending[0].prompt_ids, &other.prompt_ids));
+                            }
+                            if shared >= 64 && start < shared { 64 } else { 256 }
+                        }
+                    };
+                    let end = (start + chunk_tokens).min(plen);
+                    let logits = model.forward_embeddings(&pending[0].emb[start * embd..end * embd], end - start);
+                    (end, logits)
+                };
                 pending[0].offset = end;
-                if prefix_cache_on && end >= 128 && end <= 1024 && end % 128 == 0 {
+                if prefix_cache_on && !was_exact && ((end >= 64 && end % 64 == 0) || end == plen) {
                     let prefix: Vec<u32> = pending[0].prompt_ids[..end].to_vec();
-                    if !prefix_snaps.iter().any(|(pre, snap)| snap.pos == end && *pre == prefix) {
-                        prefix_snaps.push((prefix, PrefixSnap::capture(&model)));
-                        while prefix_snaps.len() > 8 {
-                            prefix_snaps.remove(0);
-                        }
-                        if prefix_log {
-                            eprintln!("[prefix] snapshot at {} tok ({} cached)", end, prefix_snaps.len());
-                        }
+                    let mut snap = PrefixSnap::capture(&model);
+                    if end == plen {
+                        snap.logits = Some(logits.clone());
+                    }
+                    if let Some(idx) = prefix_snaps.iter().position(|(pre, s)| s.pos == end && *pre == prefix) {
+                        prefix_snaps.remove(idx);
+                    }
+                    prefix_snaps.push((prefix, snap));
+                    while prefix_snaps.len() > prefix_max_entries.max(1)
+                        || (prefix_budget_bytes > 0 && prefix_snaps.iter().map(|(_, s)| s.approx_bytes()).sum::<usize>() > prefix_budget_bytes)
+                    {
+                        prefix_snaps.remove(0);
+                    }
+                    if prefix_log {
+                        eprintln!("[prefix] snapshot at {} tok ({} cached)", end, prefix_snaps.len());
                     }
                 }
                 if prefill_log {
