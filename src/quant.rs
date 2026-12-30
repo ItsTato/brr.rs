@@ -244,6 +244,55 @@ pub fn repack_q4k_nt(src: &[u8], nthreads_req: usize) -> Vec<u8> {
 pub fn dequant_q4k_block_opt(block: &[u8], out: &mut [f32]) {
     debug_assert_eq!(block.len(), Q4_K_BLOCK_BYTES);
     debug_assert!(out.len() >= QK_K);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("sse4.1") {
+            unsafe { dequant4_avx2::dequant_q4k_block_avx2(block, out) };
+            return;
+        }
+    }
+    dequant_q4k_block_opt_scalar(block, out)
+}
+
+#[cfg(target_arch = "x86_64")]
+mod dequant4_avx2 {
+    use super::*;
+    use std::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "avx2,sse4.1")]
+    unsafe fn store8_deq(ptr: *mut f32, bytes: __m128i, sc: f32, mn: f32) {
+        // 8 nibble values (bytes < 16) -> sc*v - mn with separate mul/sub
+        // (matches scalar rounding exactly).
+        let v = _mm256_cvtepu8_epi32(bytes);
+        let f = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(v), _mm256_set1_ps(sc)), _mm256_set1_ps(mn));
+        _mm256_storeu_ps(ptr, f);
+    }
+
+    #[target_feature(enable = "avx2,sse4.1")]
+    pub unsafe fn dequant_q4k_block_avx2(block: &[u8], out: &mut [f32]) {
+        let (scales, mins) = q4k_scale_min(block);
+        let qs = block.as_ptr().add(16);
+        let m0f = _mm_set1_epi8(0x0f);
+        let hi_idx = _mm_setr_epi8(8, 9, 10, 11, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1);
+        for j in 0..8 {
+            let sc = scales[j];
+            let mn = mins[j];
+            let g = _mm_loadu_si128(qs.add(j * 16) as *const __m128i);
+            let lo = _mm_and_si128(g, m0f);
+            let hi = _mm_and_si128(_mm_srli_epi16(g, 4), m0f);
+            let op = out.as_mut_ptr().add(j * 32);
+            store8_deq(op, lo, sc, mn);
+            store8_deq(op.add(8), _mm_shuffle_epi8(lo, hi_idx), sc, mn);
+            store8_deq(op.add(16), hi, sc, mn);
+            store8_deq(op.add(24), _mm_shuffle_epi8(hi, hi_idx), sc, mn);
+        }
+    }
+}
+
+pub fn dequant_q4k_block_opt_scalar(block: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(block.len(), Q4_K_BLOCK_BYTES);
+    debug_assert!(out.len() >= QK_K);
     let (scales, mins) = q4k_scale_min(block);
     let qs = &block[16..144];
     for j in 0..8 {
@@ -786,6 +835,38 @@ mod tests {
         assert_eq!(a, b);
         // repack_q4k_nt single-threaded must match too.
         assert_eq!(repack_q4k_nt(&src, 1), a);
+    }
+
+    #[test]
+    fn dequant_q4k_avx_matches_scalar() {
+        let mut st = 0x51ab3c9du64;
+        let mut next = move || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (st >> 33) as u8
+        };
+        for trial in 0..2000 {
+            let mut blk = [0u8; Q4_K_BLOCK_BYTES];
+            if trial % 2 == 0 {
+                // Valid packed block from quantizer (finite scales).
+                let mut x = [0f32; QK_K];
+                for v in x.iter_mut() {
+                    *v = ((next() as f32) - 128.0) * 0.01;
+                }
+                let packed = quantize_q4k_row(&x);
+                blk.copy_from_slice(&packed[..Q4_K_BLOCK_BYTES]);
+            } else {
+                for b in blk.iter_mut() {
+                    *b = next();
+                }
+            }
+            let mut a = [0f32; QK_K];
+            let mut b = [0f32; QK_K];
+            dequant_q4k_block_opt_scalar(&blk, &mut a);
+            dequant_q4k_block_opt(&blk, &mut b);
+            for i in 0..QK_K {
+                assert_eq!(a[i].to_bits(), b[i].to_bits(), "q4 dequant trial {trial} idx {i}");
+            }
+        }
     }
 
     #[test]

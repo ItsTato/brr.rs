@@ -180,6 +180,13 @@ fn group_major_q16(q: &[i8], t: usize, tpad: usize, cols: usize) -> Vec<i8> {
     gm
 }
 
+
+thread_local! {
+    /// Per-thread f32 weight panel scratch for `matmul_f32_panel`
+    /// (64 rows x cols), reused across calls.
+    static F32_PANEL: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl XQuant {
     pub fn new(x: &[f32], t: usize, cols: usize, need32: bool, need16: bool) -> Self {
         let mut out = XQuant {
@@ -250,6 +257,20 @@ pub struct Mat {
     pub rows: usize,
     pub cols: usize,
     pub data: MatData,
+}
+
+
+/// Large-t fp32-panel GEMM gate: enabled for t >= BRR_F32GEMM_MIN_T
+/// (default 256) on Q4/Q6 mats with AVX2, unless BRR_NO_F32GEMM is set.
+fn f32_gemm_enabled(t: usize, quantized: bool) -> bool {
+    if !quantized || std::env::var_os("BRR_NO_F32GEMM").is_some() {
+        return false;
+    }
+    let min_t: usize = std::env::var("BRR_F32GEMM_MIN_T")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256);
+    t >= min_t && has_avx2()
 }
 
 impl Mat {
@@ -387,6 +408,137 @@ impl Mat {
         }
     }
 
+    /// Large-t GEMM via per-block dequantized f32 panels: for each block
+    /// of 64 weight rows, dequantize once into a thread-local panel
+    /// `[4 panels][k][16]` and run the fp32 FMA 6x16 kernel over all
+    /// tokens. Avoids activation quantization entirely (exact f32
+    /// activations and dequantized weights); wins at large t because
+    /// dequantization amortizes over tokens and the FMA kernel has no
+    /// cvt/permute port bottleneck. Numerics differ slightly from the
+    /// int8-activation path (closer to true f32 W.x).
+    pub fn matmul_f32_panel(&self, x: &[f32], t: usize, y: &mut [f32], pool: &Pool) {
+        assert_eq!(x.len(), t * self.cols);
+        assert_eq!(y.len(), t * self.rows);
+        let rows = self.rows;
+        let cols = self.cols;
+        let nblocks = rows.div_ceil(64).max(1);
+        let nt = pool.threads().min(nblocks.max(1));
+        let yaddr = y.as_mut_ptr() as usize;
+        let xaddr = x.as_ptr() as usize;
+        pool.run(|idx| {
+            if idx >= nt {
+                return;
+            }
+            let (b0, b1) = split_range(nblocks, nt, idx);
+            F32_PANEL.with(|cell| {
+                let mut panel = cell.borrow_mut();
+                let need = 64 * cols;
+                if panel.len() < need {
+                    panel.resize(need, 0.0);
+                }
+                let mut tmp = [0f32; 256];
+                for blk in b0..b1 {
+                    let r0 = blk * 64;
+                    let nr = (r0 + 64).min(rows) - r0;
+                    // Dequantize up to 64 rows into 4 local panels.
+                    for p in 0..4 {
+                        let pr0 = r0 + p * 16;
+                        if pr0 >= r0 + nr {
+                            break;
+                        }
+                        let pn = 16usize.min(r0 + nr - pr0);
+                        let pptr = unsafe { panel.as_mut_ptr().add(p * cols * 16) };
+                        for j in 0..pn {
+                            let r = pr0 + j;
+                            match &self.data {
+                                MatData::Q4K(w) => {
+                                    let stride = cols / QK_K * Q4_K_PACKED_BYTES;
+                                    let row = &w[r * stride..(r + 1) * stride];
+                                    for bi in 0..cols / QK_K {
+                                        crate::quant::dequant_q4k_block_opt(&row[bi * Q4_K_PACKED_BYTES..(bi + 1) * Q4_K_PACKED_BYTES], &mut tmp);
+                                        for kk in 0..256 {
+                                            unsafe { *pptr.add((bi * 256 + kk) * 16 + j) = tmp[kk]; }
+                                        }
+                                    }
+                                }
+                                MatData::Q6K(w) => {
+                                    let stride = cols / QK_K * Q6_K_BLOCK_BYTES;
+                                    let row = &w[r * stride..(r + 1) * stride];
+                                    for bi in 0..cols / QK_K {
+                                        crate::quant::dequant_q6k_block(&row[bi * Q6_K_BLOCK_BYTES..(bi + 1) * Q6_K_BLOCK_BYTES], &mut tmp);
+                                        for kk in 0..256 {
+                                            unsafe { *pptr.add((bi * 256 + kk) * 16 + j) = tmp[kk]; }
+                                        }
+                                    }
+                                }
+                                MatData::F32(_) => unreachable!("f32 panel path is for quantized mats"),
+                            }
+                        }
+                        if pn < 16 {
+                            // Zero lanes for rows beyond `rows` in the last
+                            // partial panel (kernel writes all 16 columns;
+                            // masked by caller via cn below for in-range
+                            // panels, but stores must not touch y beyond
+                            // `rows` in the last token row... stores for
+                            // cols >= rows in row-major [t][rows] would
+                            // corrupt the next token's row. The tile call
+                            // below uses cn=pn via separate panel calls?
+                            // We instead zero-fill here and rely on the
+                            // tile's cn parameter: see GEMM loop bounds.
+                            for kk in 0..cols {
+                                for j in pn..16 {
+                                    unsafe { *pptr.add(kk * 16 + j) = 0.0; }
+                                }
+                            }
+                        }
+                    }
+                    // GEMM: one 16-col panel at a time.
+                    for p in 0..4 {
+                        let pr0 = r0 + p * 16;
+                        if pr0 >= rows {
+                            break;
+                        }
+                        let cn = 16usize.min(rows - pr0);
+                        let wp = unsafe { panel.as_ptr().add(p * cols * 16) };
+                        // Tile with bounded column count: reuse panel tile
+                        // fn but only store cn columns by processing the
+                        // full 16-wide kernel into a scratch row when
+                        // cn < 16 is NOT safe for the last token row...
+                        // Instead: when cn==16 use the fast tile; else use
+                        // per-token dot_f32 over the dequantized panel row.
+                        if cn == 16 {
+                            unsafe {
+                                avx2::gemm_tile_f32_panel(
+                                    xaddr as *const f32,
+                                    cols,
+                                    wp,
+                                    rows,
+                                    yaddr as *mut f32,
+                                    0,
+                                    t,
+                                    pr0,
+                                );
+                            }
+                        } else {
+                            for tt in 0..t {
+                                for j in 0..cn {
+                                    let acc: f32;
+                                    let xr = unsafe { std::slice::from_raw_parts((xaddr as *const f32).add(tt * cols), cols) };
+                                    let mut prow = vec![0f32; cols];
+                                    for kk in 0..cols {
+                                        prow[kk] = unsafe { *wp.add(kk * 16 + j) };
+                                    }
+                                    acc = dot_f32(&prow, xr);
+                                    unsafe { *((yaddr as *mut f32).add(tt * rows + pr0 + j)) = acc; }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        });
+    }
+
     /// Batched matrix multiply: x is `[t, cols]`, y is `[t, rows]` row-major.
     /// y is overwritten.
     pub fn matmul(&self, x: &[f32], t: usize, y: &mut [f32], pool: &Pool) {
@@ -394,6 +546,12 @@ impl Mat {
         assert_eq!(y.len(), t * self.rows);
         if t == 1 {
             self.matvec(x, y, pool);
+            return;
+        }
+        // Large-t prefill/verify batches: dequantized-panel fp32 GEMM
+        // (no activation quantization; dequant amortizes over tokens).
+        if f32_gemm_enabled(t, matches!(self.data, MatData::Q4K(_) | MatData::Q6K(_))) {
+            self.matmul_f32_panel(x, t, y, pool);
             return;
         }
         let rows = self.rows;
@@ -430,6 +588,12 @@ impl Mat {
             assert_eq!(y.len(), t * m.rows);
         }
         assert_eq!(x.len(), t * cols);
+        if f32_gemm_enabled(t, mats.iter().all(|m| matches!(m.data, MatData::Q4K(_) | MatData::Q6K(_)))) {
+            for (m, yy) in mats.iter().zip(ys.iter_mut()) {
+                m.matmul_f32_panel(x, t, yy, pool);
+            }
+            return;
+        }
         let need32 = mats.iter().any(|m| m.need32());
         let need16 = mats.iter().any(|m| m.need16());
         let xq = if need32 || need16 {
@@ -1976,6 +2140,153 @@ pub mod avx2 {
         }
     }
 
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn f32_kernel_6x16(
+    x: *const f32,
+    ldx: usize,
+    wp: *const f32,
+    kc: usize,
+    y: *mut f32,
+    ldy: usize,
+    add: bool,
+) {
+    let x0 = x;
+    let x1 = x.add(ldx);
+    let x2 = x.add(2 * ldx);
+    let x3 = x.add(3 * ldx);
+    let x4 = x.add(4 * ldx);
+    let x5 = x.add(5 * ldx);
+
+    let mut c00 = _mm256_setzero_ps();
+    let mut c01 = _mm256_setzero_ps();
+    let mut c10 = _mm256_setzero_ps();
+    let mut c11 = _mm256_setzero_ps();
+    let mut c20 = _mm256_setzero_ps();
+    let mut c21 = _mm256_setzero_ps();
+    let mut c30 = _mm256_setzero_ps();
+    let mut c31 = _mm256_setzero_ps();
+    let mut c40 = _mm256_setzero_ps();
+    let mut c41 = _mm256_setzero_ps();
+    let mut c50 = _mm256_setzero_ps();
+    let mut c51 = _mm256_setzero_ps();
+    if add {
+        let mut yp = y;
+        c00 = _mm256_loadu_ps(yp);
+        c01 = _mm256_loadu_ps(yp.add(8));
+        yp = yp.add(ldy);
+        c10 = _mm256_loadu_ps(yp);
+        c11 = _mm256_loadu_ps(yp.add(8));
+        yp = yp.add(ldy);
+        c20 = _mm256_loadu_ps(yp);
+        c21 = _mm256_loadu_ps(yp.add(8));
+        yp = yp.add(ldy);
+        c30 = _mm256_loadu_ps(yp);
+        c31 = _mm256_loadu_ps(yp.add(8));
+        yp = yp.add(ldy);
+        c40 = _mm256_loadu_ps(yp);
+        c41 = _mm256_loadu_ps(yp.add(8));
+        yp = yp.add(ldy);
+        c50 = _mm256_loadu_ps(yp);
+        c51 = _mm256_loadu_ps(yp.add(8));
+    }
+
+    let mut p = wp;
+    let mut kk = 0usize;
+    while kk < kc {
+        let w0 = _mm256_loadu_ps(p);
+        let w1 = _mm256_loadu_ps(p.add(8));
+        let b = _mm256_broadcast_ss(&*x0.add(kk));
+        c00 = _mm256_fmadd_ps(b, w0, c00);
+        c01 = _mm256_fmadd_ps(b, w1, c01);
+        let b = _mm256_broadcast_ss(&*x1.add(kk));
+        c10 = _mm256_fmadd_ps(b, w0, c10);
+        c11 = _mm256_fmadd_ps(b, w1, c11);
+        let b = _mm256_broadcast_ss(&*x2.add(kk));
+        c20 = _mm256_fmadd_ps(b, w0, c20);
+        c21 = _mm256_fmadd_ps(b, w1, c21);
+        let b = _mm256_broadcast_ss(&*x3.add(kk));
+        c30 = _mm256_fmadd_ps(b, w0, c30);
+        c31 = _mm256_fmadd_ps(b, w1, c31);
+        let b = _mm256_broadcast_ss(&*x4.add(kk));
+        c40 = _mm256_fmadd_ps(b, w0, c40);
+        c41 = _mm256_fmadd_ps(b, w1, c41);
+        let b = _mm256_broadcast_ss(&*x5.add(kk));
+        c50 = _mm256_fmadd_ps(b, w0, c50);
+        c51 = _mm256_fmadd_ps(b, w1, c51);
+        p = p.add(16);
+        kk += 1;
+    }
+
+    let mut yp = y;
+    _mm256_storeu_ps(yp, c00);
+    _mm256_storeu_ps(yp.add(8), c01);
+    yp = yp.add(ldy);
+    _mm256_storeu_ps(yp, c10);
+    _mm256_storeu_ps(yp.add(8), c11);
+    yp = yp.add(ldy);
+    _mm256_storeu_ps(yp, c20);
+    _mm256_storeu_ps(yp.add(8), c21);
+    yp = yp.add(ldy);
+    _mm256_storeu_ps(yp, c30);
+    _mm256_storeu_ps(yp.add(8), c31);
+    yp = yp.add(ldy);
+    _mm256_storeu_ps(yp, c40);
+    _mm256_storeu_ps(yp.add(8), c41);
+    yp = yp.add(ldy);
+    _mm256_storeu_ps(yp, c50);
+    _mm256_storeu_ps(yp.add(8), c51);
+}
+
+/// 1 token row x 16 output columns (tail rows, or entire small-M GEMMs).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn f32_kernel_1x16(x: *const f32, wp: *const f32, kc: usize, y: *mut f32, add: bool) {
+    let mut c0 = _mm256_setzero_ps();
+    let mut c1 = _mm256_setzero_ps();
+    if add {
+        c0 = _mm256_loadu_ps(y);
+        c1 = _mm256_loadu_ps(y.add(8));
+    }
+    let mut p = wp;
+    let mut kk = 0usize;
+    while kk < kc {
+        let b = _mm256_broadcast_ss(&*x.add(kk));
+        c0 = _mm256_fmadd_ps(b, _mm256_loadu_ps(p), c0);
+        c1 = _mm256_fmadd_ps(b, _mm256_loadu_ps(p.add(8)), c1);
+        p = p.add(16);
+        kk += 1;
+    }
+    _mm256_storeu_ps(y, c0);
+    _mm256_storeu_ps(y.add(8), c1);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+
+
+    /// One 16-column panel tile: tokens `[r0, r0+rm)` x cols `[c0, c0+16)`,
+    /// weights panel-packed `[k][16]` for this panel only.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn gemm_tile_f32_panel(x: *const f32, k: usize, wp: *const f32, n: usize, y: *mut f32, r0: usize, rm: usize, c0: usize) {
+        const KC: usize = 256;
+        let mut kb = 0usize;
+        while kb < k {
+            let kc = KC.min(k - kb);
+            let add = kb > 0;
+            let chunk = wp.add(kb * 16);
+            let mut rr = 0usize;
+            while rr + 6 <= rm {
+                f32_kernel_6x16(x.add((r0 + rr) * k + kb), k, chunk, kc, y.add((r0 + rr) * n + c0), n, add);
+                rr += 6;
+            }
+            while rr < rm {
+                f32_kernel_1x16(x.add((r0 + rr) * k + kb), chunk, kc, y.add((r0 + rr) * n + c0), add);
+                rr += 1;
+            }
+            kb += KC;
+        }
+    }
+
     /// Blocked attention scores: 8 consecutive query rows (same head) share
     /// every K row load. Query b's head slice starts at
     /// `q + b*q_stride + head_off`; K row for position j is at
@@ -2147,6 +2458,58 @@ mod tests {
         assert!(maxdiff <= 1e-3 + 1e-4 * maxref, "q6k 8t maxdiff {maxdiff} vs maxref {maxref}");
     }
 
+
+
+    #[test]
+    fn f32_panel_matmul_matches_dequant_dot() {
+        if !has_avx2() {
+            return;
+        }
+        let mut st = 0xc0ffeeu64;
+        let mut rnd = move || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((st >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        };
+        // Q4_K mat 48x512 (not multiple of 64 rows: exercises partial panel)
+        let (rows, cols, t) = (48usize, 512usize, 256usize);
+        let mut x = vec![0f32; t * cols];
+        for v in x.iter_mut() {
+            *v = rnd();
+        }
+        let mut frow = vec![0f32; cols];
+        for v in frow.iter_mut() {
+            *v = rnd() * 0.1;
+        }
+        let packed = crate::quant::quantize_q4k_row(&frow);
+        let mut data = Vec::new();
+        for _ in 0..rows {
+            let mut fr = vec![0f32; cols];
+            for v in fr.iter_mut() {
+                *v = rnd() * 0.1;
+            }
+            data.extend_from_slice(&crate::quant::quantize_q4k_row(&fr));
+        }
+        let mat = Mat::from_q4k_quantized(rows, cols, data.clone());
+        let pool = Pool::new(4);
+        let mut y = vec![0f32; t * rows];
+        mat.matmul(&x, t, &mut y, &pool);
+        // Reference: dequantized f32 dots.
+        let mut wr = vec![0f32; cols];
+        for r in 0..rows {
+            // dequant row r from packed data via Mat::dequant_row (model.rs impl is on Mat in model.rs; use quantize inverse here via dequant blocks)
+            let stride = cols / QK_K * Q4_K_PACKED_BYTES;
+            let row = &data[r * stride..(r + 1) * stride];
+            for (bi, blk) in row.chunks_exact(Q4_K_PACKED_BYTES).enumerate() {
+                crate::quant::dequant_q4k_block_opt(blk, &mut wr[bi * QK_K..(bi + 1) * QK_K]);
+            }
+            for tt in 0..t {
+                let want = dot_f32(&wr, &x[tt * cols..(tt + 1) * cols]);
+                let got = y[tt * rows + r];
+                assert!((got - want).abs() <= 1e-3 + 1e-4 * want.abs(), "f32panel q4 r={r} tt={tt} got {got} want {want}");
+            }
+        }
+        let _ = packed;
+    }
 
     #[test]
     fn fused_nt_matches_single_token() {

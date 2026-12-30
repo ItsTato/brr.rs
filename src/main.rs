@@ -1012,7 +1012,7 @@ fn cmd_bench_batch(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokeni
     let mut decode_s = 0f64;
     while gen_per_seq < c.max_tokens {
         let td = std::time::Instant::now();
-        let mut logits_all = model.forward_batch_step(&mut seqs, &tokens_b);
+        let logits_all = model.forward_batch_step(&mut seqs, &tokens_b);
         decode_s += td.elapsed().as_secs_f64();
         for (b, row) in logits_all.chunks_exact(vocab).enumerate() {
             tokens_b[b] = brr::sampler::argmax(row);
