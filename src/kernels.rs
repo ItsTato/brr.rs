@@ -60,6 +60,9 @@ pub struct XQuant {
     /// Blocked activation repack for the 8x8 GEMM kernel (built when
     /// need32 && t>=4; 128 B per 4-token tile per 32-value group).
     pub actb: ActB,
+    /// Blocked activation repack for the 8x4 Q6_K GEMM kernel (built by
+    /// `new_gemm6`; per-16-group, 2 chunks of 8 repeated to 32 B).
+    pub actb6: ActB,
     pub s32: Vec<f32>,
     pub sum32: Vec<f32>,
     /// Per-16-group int8 activations (Q6_K), row-major `[t, cols]`.
@@ -409,6 +412,115 @@ unsafe fn pack_w8_tiles_avx2(
     }
 }
 
+/// Row-pair mapping used by the W6 Q6_K tile's hadd/blend epilogue: internal
+/// half/row `(h, wi)` holds actual tile row `MAP[h][wi]`.
+#[inline]
+fn w8_row_map(h: usize, wi: usize) -> usize {
+    const MAP: [[usize; 4]; 2] = [[0, 1, 4, 5], [2, 3, 6, 7]];
+    MAP[h][wi]
+}
+
+/// 8-row x 4-token repacked Q6_K weights (analogue of `W8` for Q4_K).
+/// `a`: unsigned 6-bit values (0..63, i.e. dequantized value + 32) as u8,
+/// laid out `[wt][b][g16][h][c][wi][8]` (h/wi map via `w8_row_map`).
+/// `scale_i16`: per (wt,b,g16,h) the signed Q6 scale byte replicated for
+/// the tile rows; `wcorr`: per (wt,b,g16) the 8-lane f32 coefficient
+/// `32 * (d * sc)` in output-row order; `wd`: per (wt,b) the 8-lane block
+/// scale `d` in output-row order.
+struct W6 {
+    rows: usize,
+    cols: usize,
+    nb: usize,
+    nwt: usize,
+    a: Vec<u8>,
+    scale_i16: Vec<i16>,
+    wcorr: Vec<f32>,
+    wd: Vec<f32>,
+}
+
+fn build_w6(packed: &[u8], rows: usize, cols: usize, nthreads: usize) -> W6 {
+    let nb = cols / 256;
+    let nwt = rows / 8;
+    let stride = nb * Q6_K_BLOCK_BYTES;
+    let mut w = W6 {
+        rows,
+        cols,
+        nb,
+        nwt,
+        a: vec![0u8; nwt * nb * 16 * 128],
+        scale_i16: vec![0i16; nwt * nb * 16 * 2 * 16],
+        wcorr: vec![0f32; nwt * nb * 16 * 8],
+        wd: vec![0f32; nwt * nb * 8],
+    };
+    let ap = w.a.as_mut_ptr() as usize;
+    let sp = w.scale_i16.as_mut_ptr() as usize;
+    let wcp = w.wcorr.as_mut_ptr() as usize;
+    let wdp = w.wd.as_mut_ptr() as usize;
+    let pp = packed.as_ptr() as usize;
+    let nt = nthreads.min(nwt.max(1));
+    std::thread::scope(|scope| {
+        for tid in 0..nt {
+            let (w0, w1) = split_range(nwt, nt, tid);
+            scope.spawn(move || unsafe {
+                let a = ap as *mut u8;
+                let si = sp as *mut i16;
+                let wc = wcp as *mut f32;
+                let wd = wdp as *mut f32;
+                let pk = pp as *const u8;
+                for wt in w0..w1 {
+                    for b in 0..nb {
+                        let block_idx = (wt * nb + b) * 16;
+                        for h in 0..2 {
+                            for wi in 0..4 {
+                                let out_row = w8_row_map(h, wi);
+                                let r = wt * 8 + out_row;
+                                let block = pk.add(r * stride + b * Q6_K_BLOCK_BYTES);
+                                let d = crate::quant::read_f16(std::slice::from_raw_parts(block.add(208), 2));
+                                if h == 0 && wi == 0 {
+                                    for orow in 0..8 {
+                                        let rr = wt * 8 + orow;
+                                        let bb = pk.add(rr * stride + b * Q6_K_BLOCK_BYTES);
+                                        wd.add((wt * nb + b) * 8 + orow).write(crate::quant::read_f16(std::slice::from_raw_parts(bb.add(208), 2)));
+                                    }
+                                }
+                                for g16 in 0..16 {
+                                    let sci = (*block.add(192 + g16) as i8) as i16;
+                                    let sbase = (block_idx + g16) * 2 * 16 + h * 16;
+                                    for kp in 0..4 {
+                                        si.add(sbase + wi * 4 + kp).write(sci);
+                                    }
+                                    let dsc = d * (sci as f32);
+                                    wc.add((block_idx + g16) * 8 + out_row).write(32.0 * dsc);
+                                    // Unpack this row's 16 unsigned 6-bit values.
+                                    let half = g16 >> 3;
+                                    let gg = g16 & 7;
+                                    let sub = gg >> 1;
+                                    let within = gg & 1;
+                                    let ql_base = block.add(half * 64 + (sub & 1) * 32);
+                                    let qh_base = block.add(128 + half * 32);
+                                    let shift = (sub * 2) as u32;
+                                    let abase = (block_idx + g16) * 128 + h * 32 + wi * 8;
+                                    // SWAR unpack of 8 values at a time: byte p of
+                                    // the u64 holds value p's unsigned 6-bit quant.
+                                    for chunk in 0..2usize {
+                                        let l0 = within * 16 + chunk * 8;
+                                        let ql64 = u64::from_le(std::ptr::read_unaligned(ql_base.add(l0) as *const u64));
+                                        let qh64 = u64::from_le(std::ptr::read_unaligned(qh_base.add(l0) as *const u64));
+                                        let lo = if sub < 2 { ql64 & 0x0f0f0f0f0f0f0f0f } else { (ql64 >> 4) & 0x0f0f0f0f0f0f0f0f };
+                                        let hi = ((qh64 >> shift) & 0x0303030303030303) << 4;
+                                        std::ptr::write_unaligned(a.add(abase + chunk * 64) as *mut u64, (lo | hi).to_le());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    w
+}
+
 #[derive(Default)]
 struct ActB {
     t: usize,
@@ -449,6 +561,56 @@ fn build_actb(xq: &XQuant, t: usize, cols: usize) -> ActB {
     let ntt = (t + 3) / 4;
     let mut b = vec![0i8; ntt * ng * 128];
     fill_actb_range(&xq.q32, t, cols, ng, 0, ntt, b.as_mut_ptr());
+    ActB { t, cols, ng, ntt, b }
+}
+
+fn fill_actb6_range(q16: &[i8], t: usize, cols: usize, ng: usize, tt0: usize, tt1: usize, b: *mut i8) {
+    unsafe {
+        for tt in tt0..tt1 {
+            for g in 0..ng {
+                for c in 0..2 {
+                    for tok in 0..4 {
+                        let token = tt * 4 + tok;
+                        let dst = (((tt * ng + g) * 2 + c) * 4 + tok) * 32;
+                        if token < t {
+                            let src = q16.as_ptr().add(token * cols + g * 16 + c * 8) as *const u64;
+                            let v = std::ptr::read_unaligned(src);
+                            for rep in 0..4 {
+                                std::ptr::write_unaligned(b.add(dst + rep * 8) as *mut u64, v);
+                            }
+                        } else {
+                            for j in 0..32 {
+                                *b.add(dst + j) = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn build_actb6_par(q16: &[i8], t: usize, cols: usize, pool: &Pool) -> ActB {
+    let ng = cols / 16;
+    let ntt = (t + 3) / 4;
+    let mut b = vec![0i8; ntt * ng * 2 * 4 * 32];
+    let nt = pool.threads().min(ntt.max(1));
+    if nt <= 1 || ntt < 2 {
+        fill_actb6_range(q16, t, cols, ng, 0, ntt, b.as_mut_ptr());
+    } else {
+        let baddr = b.as_mut_ptr() as usize;
+        let qaddr = q16.as_ptr() as usize;
+        pool.run(|idx| {
+            if idx >= nt {
+                return;
+            }
+            let (a, e) = split_range(ntt, nt, idx);
+            unsafe {
+                let q = std::slice::from_raw_parts(qaddr as *const i8, q16.len());
+                fill_actb6_range(q, t, cols, ng, a, e, baddr as *mut i8);
+            }
+        });
+    }
     ActB { t, cols, ng, ntt, b }
 }
 
@@ -579,6 +741,98 @@ unsafe fn tile_8x4(
 }
 
 
+/// 8-row x 4-token Q6_K tile on the `W6` repack. Integer math mirrors
+/// `tile_8x4`: per 16-group, `e` epi16 accumulates the two 8-wide chunks
+/// (pair sums |u*q| <= 2*63*127, two chunks <= 32004 < i16::MAX, so no
+/// saturation/wrap), then `madd_epi16` by the signed scale byte and the
+/// hadd/blend epilogue pack the 8 rows. The `-32` weight offset is applied
+/// in f32 as `fnmadd(wcorr, xsum)` with `wcorr = 32*d*sc` per row.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn tile_8x4_q6(w: &W6, act: &ActB, xq: &XQuant, y: *mut f32, wt: usize, token0: usize) {
+    let rows = w.rows;
+    let nb = w.nb;
+    let ng = act.ng;
+    let tt = token0 / 4;
+    let mut acc = [_mm256_setzero_ps(); 4];
+    let a_wt = w.a.as_ptr().add(wt * nb * 16 * 128);
+    let si_wt = w.scale_i16.as_ptr().add(wt * nb * 16 * 2 * 16);
+    let wc_wt = w.wcorr.as_ptr().add(wt * nb * 16 * 8);
+    let wd_wt = w.wd.as_ptr().add(wt * nb * 8);
+    let b_base_all = act.b.as_ptr();
+    for b in 0..nb {
+        let wsv = _mm256_loadu_ps(wd_wt.add(b * 8));
+        for g in 0..16 {
+            let grp = b * 16 + g;
+            let a_grp = a_wt.add(grp * 128);
+            let mut e = [_mm256_setzero_si256(); 8];
+            for c in 0..2 {
+                let alo = _mm256_loadu_si256(a_grp.add(c * 64) as *const __m256i);
+                let ahi = _mm256_loadu_si256(a_grp.add(c * 64 + 32) as *const __m256i);
+                for i in 0..4 {
+                    let bv = _mm256_loadu_si256(b_base_all.add(((tt * ng + grp) * 256) + i * 32 + c * 128) as *const __m256i);
+                    let p0 = _mm256_maddubs_epi16(alo, bv);
+                    let p1 = _mm256_maddubs_epi16(ahi, bv);
+                    if c == 0 {
+                        e[i * 2] = p0;
+                        e[i * 2 + 1] = p1;
+                    } else {
+                        e[i * 2] = _mm256_add_epi16(e[i * 2], p0);
+                        e[i * 2 + 1] = _mm256_add_epi16(e[i * 2 + 1], p1);
+                    }
+                }
+            }
+            let si0 = _mm256_loadu_si256(si_wt.add((grp * 2) * 16) as *const __m256i);
+            let si1 = _mm256_loadu_si256(si_wt.add((grp * 2 + 1) * 16) as *const __m256i);
+            let wcv = _mm256_loadu_ps(wc_wt.add(grp * 8));
+            for i in 0..4 {
+                let m0 = _mm256_madd_epi16(e[i * 2], si0);
+                let m1 = _mm256_madd_epi16(e[i * 2 + 1], si1);
+                let h0 = _mm256_hadd_epi32(m0, m0);
+                let h1 = _mm256_hadd_epi32(m1, m1);
+                let s = _mm256_blend_epi32::<0xCC>(h0, h1);
+                let xs = *xq.s16.get_unchecked((token0 + i) * ng + grp);
+                let xsum = *xq.sum16.get_unchecked((token0 + i) * ng + grp);
+                acc[i] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s), _mm256_mul_ps(wsv, _mm256_set1_ps(xs)), acc[i]);
+                acc[i] = _mm256_fnmadd_ps(wcv, _mm256_set1_ps(xsum), acc[i]);
+            }
+        }
+    }
+    for i in 0..4 {
+        _mm256_storeu_ps(y.add((token0 + i) * rows + wt * 8), acc[i]);
+    }
+}
+
+/// Batched Q6_K GEMM dispatch on the W6 repack. Requires t % 4 == 0,
+/// rows % 8 == 0, cols % 256 == 0 (gate in caller). The caller passes
+/// exactly `t` tokens with `xq` built by `XQuant::new_gemm6`.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn matmul_q6k_gemm8x4(pool: &Pool, w: &W6, act: &ActB, xq: &XQuant, _t: usize, y: &mut [f32]) {
+    let nt = pool.threads().min(w.nwt.max(1));
+    let yaddr = y.as_mut_ptr() as usize;
+    let waddr = w as *const W6 as usize;
+    let actaddr = act as *const ActB as usize;
+    let xaddr = xq as *const XQuant as usize;
+    pool.run(|idx| {
+        if idx >= nt { return; }
+        let (w0, w1) = split_range(w.nwt, nt, idx);
+        let w = &*(waddr as *const W6);
+        let act = &*(actaddr as *const ActB);
+        let xq = &*(xaddr as *const XQuant);
+        let yp = yaddr as *mut f32;
+        let mut pstart = w0;
+        while pstart < w1 {
+            let pend = (pstart + 8).min(w1);
+            for tt in 0..act.ntt {
+                for wt in pstart..pend {
+                    tile_8x4_q6(w, act, xq, yp, wt, tt * 4);
+                }
+            }
+            pstart = pend;
+        }
+    });
+}
+
 /// Batched GEMM dispatch (NT=4 instantiation measured fastest).
 /// Requires t % 4 == 0, rows % 8 == 0, cols % 256 == 0 (gate in caller).
 #[target_feature(enable = "avx2,fma,f16c")]
@@ -662,6 +916,7 @@ impl XQuant {
             q32: Vec::new(),
             q32_gm: Vec::new(),
             actb: ActB::default(),
+            actb6: ActB::default(),
             s32: Vec::new(),
             sum32: Vec::new(),
             q16: Vec::new(),
@@ -714,6 +969,7 @@ impl XQuant {
             q32: Vec::new(),
             q32_gm: Vec::new(),
             actb: ActB::default(),
+            actb6: ActB::default(),
             s32: Vec::new(),
             sum32: Vec::new(),
             q16: Vec::new(),
@@ -730,6 +986,34 @@ impl XQuant {
         };
         quantize_groups_par(x, t, out.tpad, cols, 32, &mut out.q32, &mut out.s32, &mut out.sum32, pool);
         out.actb = build_actb_par(&out.q32, t, cols, pool);
+        out
+    }
+
+    /// XQuant for the 8x4-repacked Q6_K GEMM only (see `new_gemm8x8`).
+    pub fn new_gemm6(x: &[f32], t: usize, cols: usize, pool: &Pool) -> Self {
+        let mut out = XQuant {
+            t,
+            cols,
+            q32: Vec::new(),
+            q32_gm: Vec::new(),
+            actb: ActB::default(),
+            actb6: ActB::default(),
+            s32: Vec::new(),
+            sum32: Vec::new(),
+            q16: Vec::new(),
+            q16_gm: Vec::new(),
+            s16: Vec::new(),
+            sum16: Vec::new(),
+            s32_g: Vec::new(),
+            sum32_g: Vec::new(),
+            s16_g: Vec::new(),
+            sum16_g: Vec::new(),
+            ng32: cols / 32,
+            ng16: cols / 16,
+            tpad: (t + 7) / 8 * 8 + 8,
+        };
+        quantize_groups_par(x, t, out.tpad, cols, 16, &mut out.q16, &mut out.s16, &mut out.sum16, pool);
+        out.actb6 = build_actb6_par(&out.q16, t, cols, pool);
         out
     }
 }
@@ -912,6 +1196,8 @@ pub struct Mat {
     panel: std::sync::OnceLock<Option<Vec<f32>>>,
     /// Lazily-built 8x8-blocked int8 weight repack for the GEMM kernel.
     w8: std::sync::OnceLock<Option<W8>>,
+    /// Lazily-built 8x4-repacked Q6_K weights for the W6 GEMM kernel.
+    w6: std::sync::OnceLock<Option<W6>>,
 }
 
 
@@ -923,6 +1209,25 @@ fn gemm8x8_min_t() -> usize {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(256)
+}
+
+/// Minimum batch size for the W6 Q6_K GEMM path (`BRR_W6_MIN_T`,
+/// default 4); the repack is built lazily and amortizes over tokens.
+/// W6 path is used for t < BRR_W6_MAX_T (default 512): at larger t the
+/// resident fp32-panel kernel matches/beats it on wide mats (measured
+/// ffn_down 2048x7680 t=512: panel ~193 GFLOP/s vs W6 ~182).
+fn gemm6_max_t() -> usize {
+    std::env::var("BRR_W6_MAX_T")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512)
+}
+
+fn gemm6_min_t() -> usize {
+    std::env::var("BRR_W6_MIN_T")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4)
 }
 
 /// Large-t fp32-panel GEMM gate: enabled for t >= BRR_F32GEMM_MIN_T
@@ -942,7 +1247,7 @@ impl Mat {
     pub fn from_f32(rows: usize, cols: usize, data: Vec<f32>) -> Self {
         assert_eq!(rows * cols, data.len());
         hugepage_hint(data.as_ptr() as *const u8, data.len() * 4);
-        Self { rows, cols, data: MatData::F32(data) , panel: std::sync::OnceLock::new(), w8: std::sync::OnceLock::new() }
+        Self { rows, cols, data: MatData::F32(data) , panel: std::sync::OnceLock::new(), w8: std::sync::OnceLock::new(), w6: std::sync::OnceLock::new() }
     }
     /// `raw` is native GGUF Q4_K bytes; repacked to the interleaved layout.
     pub fn from_q4k_raw(rows: usize, cols: usize, raw: &[u8]) -> Self {
@@ -955,13 +1260,13 @@ impl Mat {
         assert_eq!(cols % QK_K, 0);
         assert_eq!(raw.len(), rows * cols / QK_K * Q4_K_BLOCK_BYTES);
         let packed = repack_q4k_nt(raw, nthreads);
-        Self { rows, cols, data: MatData::Q4K(packed) , panel: std::sync::OnceLock::new(), w8: std::sync::OnceLock::new() }
+        Self { rows, cols, data: MatData::Q4K(packed) , panel: std::sync::OnceLock::new(), w8: std::sync::OnceLock::new(), w6: std::sync::OnceLock::new() }
     }
     pub fn from_q6k_raw(rows: usize, cols: usize, raw: &[u8]) -> Self {
         assert_eq!(cols % QK_K, 0);
         assert_eq!(raw.len(), rows * cols / QK_K * Q6_K_BLOCK_BYTES);
         let v = AlignedBytes::from_slice(raw);
-        Self { rows, cols, data: MatData::Q6K(v) , panel: std::sync::OnceLock::new(), w8: std::sync::OnceLock::new() }
+        Self { rows, cols, data: MatData::Q6K(v) , panel: std::sync::OnceLock::new(), w8: std::sync::OnceLock::new(), w6: std::sync::OnceLock::new() }
     }
     /// Build a Q4_K matrix from an already-packed f32 quantization. Accepts
     /// either an `AlignedBytes` buffer (no copy, hugepage-backed) or a `Vec`
@@ -970,7 +1275,7 @@ impl Mat {
         assert_eq!(cols % QK_K, 0);
         let packed = packed.into();
         assert_eq!(packed.len(), rows * cols / QK_K * Q4_K_PACKED_BYTES);
-        Self { rows, cols, data: MatData::Q4K(packed) , panel: std::sync::OnceLock::new(), w8: std::sync::OnceLock::new() }
+        Self { rows, cols, data: MatData::Q4K(packed) , panel: std::sync::OnceLock::new(), w8: std::sync::OnceLock::new(), w6: std::sync::OnceLock::new() }
     }
 
     fn need32(&self) -> bool {
@@ -1101,6 +1406,30 @@ impl Mat {
                 }
                 let nt = crate::pool::physical_cores().min(8).max(1);
                 Some(build_w8(packed, self.rows, self.cols, nt))
+            })
+            .as_ref()
+    }
+
+    /// Lazily-built 8x4-repacked Q6_K weights for the W6 GEMM kernel.
+    pub fn w6(&self) -> Option<&W6> {
+        self.w6
+            .get_or_init(|| {
+                if std::env::var_os("BRR_NO_PANELS").is_some() || std::env::var_os("BRR_NO_W6").is_some() {
+                    return None;
+                }
+                let MatData::Q6K(packed) = &self.data else {
+                    return None;
+                };
+                if self.rows % 8 != 0 || self.cols % 256 != 0 {
+                    return None;
+                }
+                // a (1 B/w) + scale_i16 (0.5 B/w) + wcorr (0.25 B/w) + wd.
+                let bytes = self.rows * self.cols * 7 / 4;
+                if !extra_budget_claim(bytes) {
+                    return None;
+                }
+                let nt = crate::pool::physical_cores().min(8).max(1);
+                Some(build_w6(packed, self.rows, self.cols, nt))
             })
             .as_ref()
     }
@@ -1403,6 +1732,35 @@ impl Mat {
             let xq = XQuant::new_gemm8x8(x, t, self.cols, pool);
             unsafe { matmul_q4k_gemm8x8(pool, self.w8().unwrap(), &xq.actb, &xq, t, y) };
             return;
+        }
+        // Repacked W6 int8 GEMM (Q6_K): 8 rows x 4 tokens, integer dot
+        // math identical to the per-row int8 kernel (scales folded into
+        // the integer epilogue). Remainder tokens (t % 4) recurse into
+        // the exact-size small-t paths below.
+        if matches!(self.data, MatData::Q6K(_))
+            && has_avx2()
+            && std::env::var_os("BRR_NO_W6").is_none()
+            && t >= gemm6_min_t()
+            && t < gemm6_max_t()
+            // Very large mats (LM head, 262M weights): the one-time repack
+            // only amortizes at larger t; small-t calls keep the per-row
+            // int8 kernel (no build) instead of paying seconds to build.
+            && (self.rows * self.cols <= (64 << 20) || t >= 8)
+        {
+            let tq = t & !3;
+            if tq >= 4 && tq >= gemm6_min_t() {
+                if let Some(w6) = self.w6() {
+                    let cols = self.cols;
+                    let rows = self.rows;
+                    let (y1, y2) = y.split_at_mut(tq * rows);
+                    let xq = XQuant::new_gemm6(&x[..tq * cols], tq, cols, pool);
+                    unsafe { matmul_q6k_gemm8x4(pool, w6, &xq.actb6, &xq, tq, y1) };
+                    if t > tq {
+                        self.matmul(&x[tq * cols..], t - tq, y2, pool);
+                    }
+                    return;
+                }
+            }
         }
         // Large-t prefill/verify batches: resident fp32 panel GEMM when
         // built (built lazily on first large-t use; ~4 bytes/weight RAM),
@@ -3367,6 +3725,49 @@ mod tests {
 
 
 
+
+    #[test]
+    fn w6_gemm_matches_row_kernel() {
+        if !has_avx2() {
+            return;
+        }
+        let mut s = 0x9abcdef0u64;
+        let rows = 32usize;
+        let cols = 512usize;
+        let nblk = cols / QK_K;
+        let mut raw = vec![0u8; rows * nblk * Q6_K_BLOCK_BYTES];
+        for b in raw.iter_mut() {
+            *b = (lcg(&mut s) & 0xff) as u8;
+        }
+        for blk in 0..rows * nblk {
+            raw[blk * Q6_K_BLOCK_BYTES + 208..blk * Q6_K_BLOCK_BYTES + 210].copy_from_slice(&0x3800u16.to_le_bytes());
+        }
+        let mat = Mat::from_q6k_raw(rows, cols, &raw);
+        let pool = Pool::new(4);
+        for &t in &[4usize, 6, 8, 10] {
+            let mut x = vec![0f32; t * cols];
+            for v in x.iter_mut() {
+                *v = ((lcg(&mut s) as f32) / (1u64 << 31) as f32) * 2.0 - 1.0;
+            }
+            let mut y = vec![0f32; t * rows];
+            mat.matmul(&x, t, &mut y, &pool);
+            // Reference: per-token single-row int8 kernel (same quantized
+            // activations / scales, different summation grouping).
+            let xq = XQuant::new(&x, t, cols, false, true);
+            let stride = nblk * Q6_K_BLOCK_BYTES;
+            let mut maxdiff = 0f32;
+            let mut maxref = 0f32;
+            for ti in 0..t {
+                for r in 0..rows {
+                    let row = &raw[r * stride..(r + 1) * stride];
+                    let rf = dot_q6k_row_q8(row, &xq, ti);
+                    maxref = maxref.max(rf.abs());
+                    maxdiff = maxdiff.max((y[ti * rows + r] - rf).abs());
+                }
+            }
+            assert!(maxdiff <= 1e-3 + 1e-4 * maxref, "w6 t={t} maxdiff {maxdiff} vs maxref {maxref}");
+        }
+    }
 
     #[test]
     fn gemm8x8_fast_xquant_matches_full() {
