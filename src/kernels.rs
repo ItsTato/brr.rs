@@ -1435,6 +1435,134 @@ pub mod avx2 {
         out[6] = hsum256(a6) + mn[6];
         out[7] = hsum256(a7) + mn[7];
     }
+
+    /// Blocked attention scores: 8 consecutive query rows (same head) share
+    /// every K row load. Query b's head slice starts at
+    /// `q + b*q_stride + head_off`; K row for position j is at
+    /// `k_slab + slot(j)*hd` with `slot(j) = j % cap` if `sliding` else `j`.
+    /// Writes `scores[b*scores_stride + (j-j_lo)] = dot(q_b, k_j) * scale`
+    /// for `j_lo_b[b] <= j <= poses[b]` (poses ascending, j_hi = poses[7]),
+    /// and 0 outside each row's valid range. Requires hd % 8 == 0.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn attn_scores_8q(
+        q: *const f32,
+        q_stride: usize,
+        head_off: usize,
+        k_slab: *const f32,
+        cap: usize,
+        sliding: bool,
+        hd: usize,
+        j_lo: usize,
+        poses: &[usize; 8],
+        j_lo_b: &[usize; 8],
+        scale: f32,
+        scores: *mut f32,
+        scores_stride: usize,
+    ) {
+        debug_assert_eq!(hd % 8, 0);
+        let qp0 = q.add(head_off);
+        let qp1 = q.add(q_stride + head_off);
+        let qp2 = q.add(2 * q_stride + head_off);
+        let qp3 = q.add(3 * q_stride + head_off);
+        let qp4 = q.add(4 * q_stride + head_off);
+        let qp5 = q.add(5 * q_stride + head_off);
+        let qp6 = q.add(6 * q_stride + head_off);
+        let qp7 = q.add(7 * q_stride + head_off);
+        let j_hi = poses[7];
+        let mut j = j_lo;
+        while j <= j_hi {
+            let slot = if sliding { j % cap } else { j };
+            let kp = k_slab.add(slot * hd);
+            let mut a0 = _mm256_setzero_ps();
+            let mut a1 = _mm256_setzero_ps();
+            let mut a2 = _mm256_setzero_ps();
+            let mut a3 = _mm256_setzero_ps();
+            let mut a4 = _mm256_setzero_ps();
+            let mut a5 = _mm256_setzero_ps();
+            let mut a6 = _mm256_setzero_ps();
+            let mut a7 = _mm256_setzero_ps();
+            let mut c = 0usize;
+            while c < hd {
+                let kv = _mm256_loadu_ps(kp.add(c));
+                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qp0.add(c)), kv, a0);
+                a1 = _mm256_fmadd_ps(_mm256_loadu_ps(qp1.add(c)), kv, a1);
+                a2 = _mm256_fmadd_ps(_mm256_loadu_ps(qp2.add(c)), kv, a2);
+                a3 = _mm256_fmadd_ps(_mm256_loadu_ps(qp3.add(c)), kv, a3);
+                a4 = _mm256_fmadd_ps(_mm256_loadu_ps(qp4.add(c)), kv, a4);
+                a5 = _mm256_fmadd_ps(_mm256_loadu_ps(qp5.add(c)), kv, a5);
+                a6 = _mm256_fmadd_ps(_mm256_loadu_ps(qp6.add(c)), kv, a6);
+                a7 = _mm256_fmadd_ps(_mm256_loadu_ps(qp7.add(c)), kv, a7);
+                c += 8;
+            }
+            let idx = j - j_lo;
+            *scores.add(idx) = if j >= j_lo_b[0] && j <= poses[0] { hsum256(a0) * scale } else { 0.0 };
+            *scores.add(scores_stride + idx) = if j >= j_lo_b[1] && j <= poses[1] { hsum256(a1) * scale } else { 0.0 };
+            *scores.add(2 * scores_stride + idx) = if j >= j_lo_b[2] && j <= poses[2] { hsum256(a2) * scale } else { 0.0 };
+            *scores.add(3 * scores_stride + idx) = if j >= j_lo_b[3] && j <= poses[3] { hsum256(a3) * scale } else { 0.0 };
+            *scores.add(4 * scores_stride + idx) = if j >= j_lo_b[4] && j <= poses[4] { hsum256(a4) * scale } else { 0.0 };
+            *scores.add(5 * scores_stride + idx) = if j >= j_lo_b[5] && j <= poses[5] { hsum256(a5) * scale } else { 0.0 };
+            *scores.add(6 * scores_stride + idx) = if j >= j_lo_b[6] && j <= poses[6] { hsum256(a6) * scale } else { 0.0 };
+            *scores.add(7 * scores_stride + idx) = if j >= j_lo_b[7] && j <= poses[7] { hsum256(a7) * scale } else { 0.0 };
+            j += 1;
+        }
+    }
+
+    /// Blocked attention values: 8 query rows share every V row load.
+    /// `scores` rows must already hold softmax weights (0 outside each row's
+    /// valid range, as produced by `attn_scores_8q` + softmax). Writes
+    /// `out + b*out_stride + head_off` = weighted sum of V rows over
+    /// `j_lo..=j_hi` for each query b. Requires hd % 8 == 0.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn attn_values_8q(
+        v_slab: *const f32,
+        cap: usize,
+        sliding: bool,
+        hd: usize,
+        j_lo: usize,
+        j_hi: usize,
+        scores: *const f32,
+        scores_stride: usize,
+        out: *mut f32,
+        out_stride: usize,
+        head_off: usize,
+    ) {
+        debug_assert_eq!(hd % 8, 0);
+        let mut c = 0usize;
+        while c < hd {
+            let mut o0 = _mm256_setzero_ps();
+            let mut o1 = _mm256_setzero_ps();
+            let mut o2 = _mm256_setzero_ps();
+            let mut o3 = _mm256_setzero_ps();
+            let mut o4 = _mm256_setzero_ps();
+            let mut o5 = _mm256_setzero_ps();
+            let mut o6 = _mm256_setzero_ps();
+            let mut o7 = _mm256_setzero_ps();
+            let mut j = j_lo;
+            while j <= j_hi {
+                let slot = if sliding { j % cap } else { j };
+                let vv = _mm256_loadu_ps(v_slab.add(slot * hd + c));
+                let idx = j - j_lo;
+                o0 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*scores.add(idx)), vv, o0);
+                o1 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*scores.add(scores_stride + idx)), vv, o1);
+                o2 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*scores.add(2 * scores_stride + idx)), vv, o2);
+                o3 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*scores.add(3 * scores_stride + idx)), vv, o3);
+                o4 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*scores.add(4 * scores_stride + idx)), vv, o4);
+                o5 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*scores.add(5 * scores_stride + idx)), vv, o5);
+                o6 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*scores.add(6 * scores_stride + idx)), vv, o6);
+                o7 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*scores.add(7 * scores_stride + idx)), vv, o7);
+                j += 1;
+            }
+            _mm256_storeu_ps(out.add(head_off + c), o0);
+            _mm256_storeu_ps(out.add(out_stride + head_off + c), o1);
+            _mm256_storeu_ps(out.add(2 * out_stride + head_off + c), o2);
+            _mm256_storeu_ps(out.add(3 * out_stride + head_off + c), o3);
+            _mm256_storeu_ps(out.add(4 * out_stride + head_off + c), o4);
+            _mm256_storeu_ps(out.add(5 * out_stride + head_off + c), o5);
+            _mm256_storeu_ps(out.add(6 * out_stride + head_off + c), o6);
+            _mm256_storeu_ps(out.add(7 * out_stride + head_off + c), o7);
+            c += 8;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1508,6 +1636,96 @@ mod tests {
         let mut one = vec![3.25f32];
         softmax_inplace(&mut one);
         assert_eq!(one[0], 1.0);
+    }
+
+    #[test]
+    fn attn_block8_matches_scalar() {
+        if !has_avx2() {
+            return;
+        }
+        let mut s = 0x777abc42u64;
+        let hd = 128usize;
+        let q_stride = 256usize;
+        let head_off = 128usize;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        for &(cap, sliding, poses) in &[
+            (512usize, false, [100usize, 101, 102, 103, 104, 105, 106, 107]),
+            (16usize, true, [100usize, 101, 102, 103, 104, 105, 106, 107]),
+            (512usize, false, [0usize, 1, 2, 3, 4, 5, 6, 7]),
+        ] {
+            let win = 16usize;
+            let mut q = vec![0f32; 8 * q_stride];
+            for v in q.iter_mut() {
+                *v = ((lcg(&mut s) as f32) / (1u64 << 31) as f32) * 2.0 - 1.0;
+            }
+            let mut k = vec![0f32; cap * hd];
+            let mut v = vec![0f32; cap * hd];
+            for x in k.iter_mut().chain(v.iter_mut()) {
+                *x = ((lcg(&mut s) as f32) / (1u64 << 31) as f32) * 2.0 - 1.0;
+            }
+            let j_lo_b: [usize; 8] = std::array::from_fn(|b| if sliding { (poses[b] + 1).saturating_sub(win) } else { 0 });
+            let j_lo = j_lo_b[0];
+            let j_hi = poses[7];
+            let sstride = 600usize;
+            let mut scores = vec![0f32; 8 * sstride];
+            unsafe {
+                avx2::attn_scores_8q(q.as_ptr(), q_stride, head_off, k.as_ptr(), cap, sliding, hd, j_lo, &poses, &j_lo_b, scale, scores.as_mut_ptr(), sstride);
+            }
+            // Expected scores + softmax (scalar).
+            let mut expect = vec![vec![0f32; j_hi - j_lo + 1]; 8];
+            for b in 0..8 {
+                for j in j_lo_b[b]..=poses[b] {
+                    let slot = if sliding { j % cap } else { j };
+                    let mut d = 0f32;
+                    for c in 0..hd {
+                        d += q[b * q_stride + head_off + c] * k[slot * hd + c];
+                    }
+                    expect[b][j - j_lo] = d * scale;
+                }
+            }
+            for b in 0..8 {
+                let got = &scores[b * sstride..b * sstride + (j_hi - j_lo + 1)];
+                for (i, &e) in expect[b].iter().enumerate() {
+                    let j = j_lo + i;
+                    if j >= j_lo_b[b] && j <= poses[b] {
+                        assert!((got[i] - e).abs() < 1e-4, "score b={b} j={j} got {} want {e}", got[i]);
+                    } else {
+                        assert_eq!(got[i], 0.0, "score outside valid b={b} j={j}");
+                    }
+                }
+            }
+            // Softmax rows (valid slices), then values.
+            for b in 0..8 {
+                let lo = b * sstride + (j_lo_b[b] - j_lo);
+                let hi = b * sstride + (poses[b] - j_lo);
+                softmax_inplace(&mut scores[lo..=hi]);
+                let m = expect[b][j_lo_b[b] - j_lo..=poses[b] - j_lo].iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0f32;
+                for x in expect[b][j_lo_b[b] - j_lo..=poses[b] - j_lo].iter_mut() {
+                    *x = (*x - m).exp();
+                    sum += *x;
+                }
+                for x in expect[b][j_lo_b[b] - j_lo..=poses[b] - j_lo].iter_mut() {
+                    *x /= sum;
+                }
+            }
+            let out_stride = 256usize;
+            let mut out = vec![0f32; 8 * out_stride];
+            unsafe {
+                avx2::attn_values_8q(v.as_ptr(), cap, sliding, hd, j_lo, j_hi, scores.as_ptr(), sstride, out.as_mut_ptr(), out_stride, head_off);
+            }
+            for b in 0..8 {
+                for c in 0..hd {
+                    let mut acc = 0f32;
+                    for j in j_lo_b[b]..=poses[b] {
+                        let slot = if sliding { j % cap } else { j };
+                        acc += expect[b][j - j_lo] * v[slot * hd + c];
+                    }
+                    let got = out[b * out_stride + head_off + c];
+                    assert!((got - acc).abs() < 1e-5, "value b={b} c={c} got {got} want {acc} (cap={cap} sliding={sliding})");
+                }
+            }
+        }
     }
 
     #[test]

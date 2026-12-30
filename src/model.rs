@@ -504,7 +504,8 @@ impl Model {
                         let max_pos = start + t;
                         let max_npos = if sliding { win.min(max_pos) } else { max_pos };
                         let out_addr = attn_out.as_mut_ptr() as usize;
-                        let worker = |t0: usize, t1: usize| {
+                        let use_blocked = std::env::var_os("BRR_NO_BLOCKED_ATTN").is_none() && crate::kernels::has_avx2() && hd % 8 == 0;
+                        let worker_scalar = |t0: usize, t1: usize| {
                             let mut scores = vec![0f32; max_npos];
                             for ti in t0..t1 {
                                 let p = start + ti;
@@ -541,17 +542,96 @@ impl Model {
                                 }
                             }
                         };
+                        // Blocked path: 8 consecutive queries share each K/V row
+                        // load (and each V row is streamed once per block instead
+                        // of once per query), which dominates at long context.
+                        // Falls back to the scalar per-query loop for the tail.
+                        let worker_blocked = |t0: usize, t1: usize| {
+                            let sstride = max_npos + 8;
+                            let mut scores8 = vec![0f32; 8 * sstride];
+                            let mut tb = t0;
+                            while tb + 8 <= t1 {
+                                let mut poses = [0usize; 8];
+                                let mut j_lo_b = [0usize; 8];
+                                for b in 0..8 {
+                                    poses[b] = start + tb + b;
+                                    j_lo_b[b] = if sliding { (poses[b] + 1).saturating_sub(win) } else { 0 };
+                                }
+                                let j_lo = j_lo_b[0];
+                                let j_hi = poses[7];
+                                for hh in 0..nheads {
+                                    let kvh = hh / nrep;
+                                    let kbase = kvh * cap * hd;
+                                    unsafe {
+                                        crate::kernels::avx2::attn_scores_8q(
+                                            q.as_ptr().add(tb * nq),
+                                            nq,
+                                            hh * hd,
+                                            cache.k.as_ptr().add(kbase),
+                                            cap,
+                                            sliding,
+                                            hd,
+                                            j_lo,
+                                            &poses,
+                                            &j_lo_b,
+                                            scale,
+                                            scores8.as_mut_ptr(),
+                                            sstride,
+                                        );
+                                    }
+                                    for b in 0..8 {
+                                        let lo = b * sstride + (j_lo_b[b] - j_lo);
+                                        let hi = b * sstride + (poses[b] - j_lo);
+                                        crate::kernels::softmax_inplace(&mut scores8[lo..=hi]);
+                                    }
+                                    unsafe {
+                                        crate::kernels::avx2::attn_values_8q(
+                                            cache.v.as_ptr().add(kbase),
+                                            cap,
+                                            sliding,
+                                            hd,
+                                            j_lo,
+                                            j_hi,
+                                            scores8.as_ptr(),
+                                            sstride,
+                                            (out_addr as *mut f32).add(tb * d),
+                                            d,
+                                            hh * hd,
+                                        );
+                                    }
+                                    for b in 0..8 {
+                                        let outh = unsafe {
+                                            std::slice::from_raw_parts_mut((out_addr as *mut f32).add((tb + b) * d + hh * hd), hd)
+                                        };
+                                        let g = sigmoid(gate[(tb + b) * nheads + hh]);
+                                        for x in outh.iter_mut() {
+                                            *x *= g;
+                                        }
+                                    }
+                                }
+                                tb += 8;
+                            }
+                            if tb < t1 {
+                                worker_scalar(tb, t1);
+                            }
+                        };
                         if t >= 4 && self.pool.threads() > 1 {
                             let nt = self.pool.threads().min(t);
                             let pool = &self.pool;
                             pool.run(|wid| {
                                 if wid < nt {
                                     let (a, b) = crate::pool::split_range(t, nt, wid);
-                                    worker(a, b);
+                                    if use_blocked {
+                                        worker_blocked(a, b);
+                                    } else {
+                                        worker_scalar(a, b);
+                                    }
                                 }
                             });
+                        } else if use_blocked {
+                            worker_blocked(0, t);
                         } else {
-                            worker(0, t);
+                            worker_scalar(0, t);
                         }
                     }
                     prof_add(3, tp_attn);
