@@ -788,6 +788,24 @@ impl Model {
         self.forward_embeddings_ex(input, t, &[], false, false).logits
     }
 
+    /// Like [`Model::forward_embeddings`] but writes the logits into `out`
+    /// (resized once to `vocab` and reused across decode steps).
+    pub fn forward_embeddings_into(&mut self, input: &[f32], t: usize, out: &mut Vec<f32>) {
+        let vocab = self.config.vocab;
+        if out.len() != vocab {
+            out.resize(vocab, 0.0);
+        }
+        let res = self.forward_core(input, t, &[], false, false, false, true, Some(&mut out[..vocab]));
+        debug_assert!(res.logits.is_empty());
+    }
+
+    /// Run the backbone without the final norm / LM head (intermediate
+    /// chunked-prefill chunks in `serve`, whose logits are discarded).
+    pub fn forward_embeddings_hidden(&mut self, input: &[f32], t: usize) {
+        let res = self.forward_core(input, t, &[], false, false, false, false, None);
+        debug_assert!(res.logits.is_empty());
+    }
+
     /// Prefill capturing DSpark target taps (residual stream entering each
     /// layer in `tap_layers`, per token). Returns (last-position logits,
     /// taps `[t, tap_layers.len() * D]`).
@@ -801,7 +819,15 @@ impl Model {
     /// snapshot for rollback (see `rollback_to`).
     pub fn forward_verify(&mut self, ids: &[u32], tap_layers: &[usize]) -> ForwardExOut {
         let emb = self.embed_ids(ids);
-        self.forward_embeddings_ex(&emb, ids.len(), tap_layers, true, true)
+        self.forward_core(&emb, ids.len(), tap_layers, true, true, true, true, None)
+    }
+
+    /// Like [`Model::forward_verify`] but skips copying the last row of
+    /// logits into `ForwardExOut::logits`; the all-rows logits remain in
+    /// `last_logits_all` for penalty-aware verification.
+    pub fn forward_verify_argmax(&mut self, ids: &[u32], tap_layers: &[usize]) -> ForwardExOut {
+        let emb = self.embed_ids(ids);
+        self.forward_core(&emb, ids.len(), tap_layers, true, true, false, true, None)
     }
 
     /// Raw logits for every row `[t, vocab]` of the most recent all-rows
@@ -850,6 +876,11 @@ impl Model {
     /// row and returns per-row argmax. With `capture_conv`, records
     /// short-conv histories/gated rows for `rollback_to`.
     pub fn forward_embeddings_ex(&mut self, input: &[f32], t: usize, tap_layers: &[usize], all_logits: bool, capture_conv: bool) -> ForwardExOut {
+        self.forward_core(input, t, tap_layers, all_logits, capture_conv, true, true, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_core(&mut self, input: &[f32], t: usize, tap_layers: &[usize], all_logits: bool, capture_conv: bool, want_last_logits: bool, compute_head: bool, mut out_logits: Option<&mut [f32]>) -> ForwardExOut {
         let d = self.config.n_embd;
         assert_eq!(input.len(), t * d);
         if t == 0 {
@@ -1052,41 +1083,42 @@ impl Model {
                         let out_addr = attn_out.as_mut_ptr() as usize;
                         let use_blocked = std::env::var_os("BRR_NO_BLOCKED_ATTN").is_none() && crate::kernels::has_avx2() && hd % 8 == 0;
                         let worker_scalar = |t0: usize, t1: usize| {
-                            let mut scores = vec![0f32; max_npos];
-                            for ti in t0..t1 {
-                                let p = start + ti;
-                                let j0 = if sliding { (p + 1).saturating_sub(win) } else { 0 };
-                                let npos = p + 1 - j0;
-                                for hh in 0..nheads {
-                                    let kvh = hh / nrep;
-                                    let qh = &q[ti * nq + hh * hd..ti * nq + (hh + 1) * hd];
-                                    let kbase = kvh * cap * hd;
-                                    let vbase = kbase;
-                                    let sc = &mut scores[..npos];
-                                    for (idx, j) in (j0..=p).enumerate() {
-                                        let kslot = if sliding { j % cap } else { j };
-                                        let kj = &cache.k[kbase + kslot * hd..kbase + (kslot + 1) * hd];
-                                        sc[idx] = dot_f32(qh, kj) * scale;
-                                    }
-                                    crate::kernels::softmax_inplace(sc);
-                                    let outh = unsafe {
-                                        std::slice::from_raw_parts_mut((out_addr as *mut f32).add(ti * d + hh * hd), hd)
-                                    };
-                                    for x in outh.iter_mut() {
-                                        *x = 0.0;
-                                    }
-                                    for (idx, j) in (j0..=p).enumerate() {
-                                        let w = sc[idx];
-                                        let vslot = if sliding { j % cap } else { j };
-                                        let vj = &cache.v[vbase + vslot * hd..vbase + (vslot + 1) * hd];
-                                        axpy_f32(outh, vj, w);
-                                    }
-                                    let g = sigmoid(gate[ti * nheads + hh]);
-                                    for x in outh.iter_mut() {
-                                        *x *= g;
+                            with_score_scratch(&ATTN_SCORES, max_npos, |scores| {
+                                for ti in t0..t1 {
+                                    let p = start + ti;
+                                    let j0 = if sliding { (p + 1).saturating_sub(win) } else { 0 };
+                                    let npos = p + 1 - j0;
+                                    for hh in 0..nheads {
+                                        let kvh = hh / nrep;
+                                        let qh = &q[ti * nq + hh * hd..ti * nq + (hh + 1) * hd];
+                                        let kbase = kvh * cap * hd;
+                                        let vbase = kbase;
+                                        let sc = &mut scores[..npos];
+                                        for (idx, j) in (j0..=p).enumerate() {
+                                            let kslot = if sliding { j % cap } else { j };
+                                            let kj = &cache.k[kbase + kslot * hd..kbase + (kslot + 1) * hd];
+                                            sc[idx] = dot_f32(qh, kj) * scale;
+                                        }
+                                        crate::kernels::softmax_inplace(sc);
+                                        let outh = unsafe {
+                                            std::slice::from_raw_parts_mut((out_addr as *mut f32).add(ti * d + hh * hd), hd)
+                                        };
+                                        for x in outh.iter_mut() {
+                                            *x = 0.0;
+                                        }
+                                        for (idx, j) in (j0..=p).enumerate() {
+                                            let w = sc[idx];
+                                            let vslot = if sliding { j % cap } else { j };
+                                            let vj = &cache.v[vbase + vslot * hd..vbase + (vslot + 1) * hd];
+                                            axpy_f32(outh, vj, w);
+                                        }
+                                        let g = sigmoid(gate[ti * nheads + hh]);
+                                        for x in outh.iter_mut() {
+                                            *x *= g;
+                                        }
                                     }
                                 }
-                            }
+                            });
                         };
                         // Blocked path: 8 consecutive queries share each K/V row
                         // load (and each V row is streamed once per block instead
@@ -1094,72 +1126,73 @@ impl Model {
                         // Falls back to the scalar per-query loop for the tail.
                         let worker_blocked = |t0: usize, t1: usize| {
                             let sstride = max_npos + 8;
-                            let mut scores8 = vec![0f32; 8 * sstride];
-                            let mut tb = t0;
-                            while tb + 8 <= t1 {
-                                let mut poses = [0usize; 8];
-                                let mut j_lo_b = [0usize; 8];
-                                for b in 0..8 {
-                                    poses[b] = start + tb + b;
-                                    j_lo_b[b] = if sliding { (poses[b] + 1).saturating_sub(win) } else { 0 };
-                                }
-                                let j_lo = j_lo_b[0];
-                                let j_hi = poses[7];
-                                for hh in 0..nheads {
-                                    let kvh = hh / nrep;
-                                    let kbase = kvh * cap * hd;
-                                    unsafe {
-                                        crate::kernels::avx2::attn_scores_8q(
-                                            q.as_ptr().add(tb * nq),
-                                            nq,
-                                            hh * hd,
-                                            cache.k.as_ptr().add(kbase),
-                                            cap,
-                                            sliding,
-                                            hd,
-                                            j_lo,
-                                            &poses,
-                                            &j_lo_b,
-                                            scale,
-                                            scores8.as_mut_ptr(),
-                                            sstride,
-                                        );
-                                    }
+                            with_score_scratch(&ATTN_SCORES8, 8 * sstride, |scores8| {
+                                let mut tb = t0;
+                                while tb + 8 <= t1 {
+                                    let mut poses = [0usize; 8];
+                                    let mut j_lo_b = [0usize; 8];
                                     for b in 0..8 {
-                                        let lo = b * sstride + (j_lo_b[b] - j_lo);
-                                        let hi = b * sstride + (poses[b] - j_lo);
-                                        crate::kernels::softmax_inplace(&mut scores8[lo..=hi]);
+                                        poses[b] = start + tb + b;
+                                        j_lo_b[b] = if sliding { (poses[b] + 1).saturating_sub(win) } else { 0 };
                                     }
-                                    unsafe {
-                                        crate::kernels::avx2::attn_values_8q(
-                                            cache.v.as_ptr().add(kbase),
-                                            cap,
-                                            sliding,
-                                            hd,
-                                            j_lo,
-                                            j_hi,
-                                            scores8.as_ptr(),
-                                            sstride,
-                                            (out_addr as *mut f32).add(tb * d),
-                                            d,
-                                            hh * hd,
-                                        );
-                                    }
-                                    for b in 0..8 {
-                                        let outh = unsafe {
-                                            std::slice::from_raw_parts_mut((out_addr as *mut f32).add((tb + b) * d + hh * hd), hd)
-                                        };
-                                        let g = sigmoid(gate[(tb + b) * nheads + hh]);
-                                        for x in outh.iter_mut() {
-                                            *x *= g;
+                                    let j_lo = j_lo_b[0];
+                                    let j_hi = poses[7];
+                                    for hh in 0..nheads {
+                                        let kvh = hh / nrep;
+                                        let kbase = kvh * cap * hd;
+                                        unsafe {
+                                            crate::kernels::avx2::attn_scores_8q(
+                                                q.as_ptr().add(tb * nq),
+                                                nq,
+                                                hh * hd,
+                                                cache.k.as_ptr().add(kbase),
+                                                cap,
+                                                sliding,
+                                                hd,
+                                                j_lo,
+                                                &poses,
+                                                &j_lo_b,
+                                                scale,
+                                                scores8.as_mut_ptr(),
+                                                sstride,
+                                            );
+                                        }
+                                        for b in 0..8 {
+                                            let lo = b * sstride + (j_lo_b[b] - j_lo);
+                                            let hi = b * sstride + (poses[b] - j_lo);
+                                            crate::kernels::softmax_inplace(&mut scores8[lo..=hi]);
+                                        }
+                                        unsafe {
+                                            crate::kernels::avx2::attn_values_8q(
+                                                cache.v.as_ptr().add(kbase),
+                                                cap,
+                                                sliding,
+                                                hd,
+                                                j_lo,
+                                                j_hi,
+                                                scores8.as_ptr(),
+                                                sstride,
+                                                (out_addr as *mut f32).add(tb * d),
+                                                d,
+                                                hh * hd,
+                                            );
+                                        }
+                                        for b in 0..8 {
+                                            let outh = unsafe {
+                                                std::slice::from_raw_parts_mut((out_addr as *mut f32).add((tb + b) * d + hh * hd), hd)
+                                            };
+                                            let g = sigmoid(gate[(tb + b) * nheads + hh]);
+                                            for x in outh.iter_mut() {
+                                                *x *= g;
+                                            }
                                         }
                                     }
+                                    tb += 8;
                                 }
-                                tb += 8;
-                            }
-                            if tb < t1 {
-                                worker_scalar(tb, t1);
-                            }
+                                if tb < t1 {
+                                    worker_scalar(tb, t1);
+                                }
+                            });
                         };
                         // Small-t paths (decode t=1, speculative verify
                         // t=6..10): splitting by query starves the blocked
@@ -1219,8 +1252,7 @@ impl Model {
                                 }
                                 let (h0, h1) = crate::pool::split_range(nheads, nt, wid);
                                 let sstride = max_npos + 8;
-                                let mut scores8 = vec![0f32; 8 * sstride];
-                                let mut scores = vec![0f32; max_npos];
+                                with_score_scratch(&ATTN_SCORES8, 8 * sstride, |scores8| {
                                 let mut tb = 0usize;
                                 while tb + 8 <= t {
                                     let mut poses = [0usize; 8];
@@ -1283,6 +1315,7 @@ impl Model {
                                     }
                                     tb += 8;
                                 }
+                                with_score_scratch(&ATTN_SCORES, max_npos, |scores| {
                                 for hh in h0..h1 {
                                     let kvh = hh / nrep;
                                     let kbase = kvh * cap * hd;
@@ -1316,6 +1349,8 @@ impl Model {
                                         }
                                     }
                                 }
+                                });
+                                });
                             });
                         } else if head_par_scalar {
                             let nt = self.pool.threads().min(nheads);
@@ -1325,7 +1360,7 @@ impl Model {
                                     return;
                                 }
                                 let (h0, h1) = crate::pool::split_range(nheads, nt, wid);
-                                let mut scores = vec![0f32; max_npos];
+                                with_score_scratch(&ATTN_SCORES, max_npos, |scores| {
                                 for hh in h0..h1 {
                                     let kvh = hh / nrep;
                                     let kbase = kvh * cap * hd;
@@ -1359,6 +1394,7 @@ impl Model {
                                         }
                                     }
                                 }
+                                });
                             });
                         } else if t >= 4 && self.pool.threads() > 1 {
                             let nt = self.pool.threads().min(t);
@@ -1481,16 +1517,32 @@ impl Model {
                         .collect()
                 }
             };
-            let last_logits = logits_all[(t - 1) * vocab..t * vocab].to_vec();
+            let last_logits = if want_last_logits {
+                logits_all[(t - 1) * vocab..t * vocab].to_vec()
+            } else {
+                Vec::new()
+            };
             (last_logits, argmax_all)
+        } else if !compute_head {
+            (Vec::new(), Vec::new())
         } else {
             let last = &cur[(t - 1) * d..t * d];
-            let mut hlast = vec![0f32; d];
-            rmsnorm_vec(last, &self.output_norm, self.config.eps, &mut hlast);
-            let mut logits = vec![0f32; self.config.vocab];
-            self.token_embd.matvec(&hlast, &mut logits, &self.pool);
-            prof_add(7, tp);
-            (logits, Vec::new())
+            ensure_len(&mut h_v, d);
+            rmsnorm_vec(last, &self.output_norm, self.config.eps, &mut h_v[..d]);
+            let hlast: &[f32] = &h_v[..d];
+            match out_logits.as_deref_mut() {
+                Some(slot) => {
+                    self.token_embd.matvec(hlast, slot, &self.pool);
+                    prof_add(7, tp);
+                    (Vec::new(), Vec::new())
+                }
+                None => {
+                    let mut logits = vec![0f32; self.config.vocab];
+                    self.token_embd.matvec(hlast, &mut logits, &self.pool);
+                    prof_add(7, tp);
+                    (logits, Vec::new())
+                }
+            }
         };
         let mut taps_out = std::mem::take(&mut taps_v);
         taps_out.truncate(t * n_tap * d);
@@ -1534,6 +1586,15 @@ impl Model {
     /// scales with batch size until the GEMMs become compute-bound.
     /// Returns logits `[B, vocab]`; each sequence's `pos` advances by 1.
     pub fn forward_batch_step(&mut self, seqs: &mut [SeqState], tokens: &[u32]) -> Vec<f32> {
+        let mut logits_out = Vec::new();
+        self.forward_batch_step_into(seqs, tokens, &mut logits_out);
+        logits_out
+    }
+
+    /// Batched decode step writing `[bsz, vocab]` logits into a caller-owned
+    /// buffer reused across steps (avoids reallocating and re-faulting a
+    /// multi-MB logits Vec on every batched decode step).
+    pub fn forward_batch_step_into(&mut self, seqs: &mut [SeqState], tokens: &[u32], logits_out: &mut Vec<f32>) {
         let bsz = seqs.len();
         assert_eq!(tokens.len(), bsz);
         assert!(bsz > 0);
@@ -1707,7 +1768,7 @@ impl Model {
                                 return;
                             }
                             let (t0, t1) = crate::pool::split_range(ntasks, nt, wid);
-                            let mut scores = vec![0f32; nrep * max_npos];
+                            with_score_scratch(&ATTN_SCORES, nrep * max_npos, |scores| {
                             for task in t0..t1 {
                                 let b = task / nkv_heads;
                                 let kvh = task % nkv_heads;
@@ -1750,6 +1811,7 @@ impl Model {
                                     }
                                 }
                             }
+                            });
                         });
                     }
                     aw.o_proj.matmul(&attn_out[..bsz * d], bsz, &mut *op_out, &self.pool);
@@ -1790,11 +1852,13 @@ impl Model {
         let hall: &mut [f32] = &mut hall_v[..bsz * d];
         rmsnorm_rows_par(cur, bsz, d, &self.output_norm, self.config.eps, &mut *hall, &self.pool);
         let vocab = self.config.vocab;
-        ensure_len(&mut logits_all_v, bsz * vocab);
-        let logits_all: &mut [f32] = &mut logits_all_v[..bsz * vocab];
+        let need = bsz * vocab;
+        if logits_out.len() != need {
+            logits_out.resize(need, 0.0);
+        }
+        let logits_all: &mut [f32] = &mut logits_out[..need];
         self.token_embd.matmul(hall, bsz, &mut *logits_all, &self.pool);
-        let mut logits_out = std::mem::take(&mut logits_all_v);
-        logits_out.truncate(bsz * vocab);
+        let _ = &logits_all_v;
         self.ws = ForwardWs {
             cur: cur_v,
             h: h_v,
@@ -1814,18 +1878,31 @@ impl Model {
             tmp2: tmp2_v,
             taps: taps_v,
             hall: hall_v,
-            logits_all: Vec::new(),
+            logits_all: logits_all_v,
             gated: gated_v,
             conv_out: conv_out_v,
         };
-        logits_out
     }
 
     pub fn decode_one(&mut self, id: u32) -> Vec<f32> {
+        let mut logits = Vec::new();
+        self.decode_one_into(id, &mut logits);
+        logits
+    }
+
+    /// Single-token decode writing logits into a caller-owned buffer that is
+    /// resized once to `vocab` and reused across tokens (no per-token
+    /// embedding/hlast/logits allocations).
+    pub fn decode_one_into(&mut self, id: u32, logits: &mut Vec<f32>) {
         let d = self.config.n_embd;
-        let mut emb = vec![0f32; d];
-        self.embed_token(id, &mut emb);
-        self.forward_embeddings(&emb, 1)
+        EMB_SCRATCH.with(|cell| {
+            let mut emb = cell.borrow_mut();
+            if emb.len() < d {
+                emb.resize(d, 0.0);
+            }
+            self.embed_token(id, &mut emb[..d]);
+            self.forward_embeddings_into(&emb[..d], 1, logits);
+        });
     }
 }
 
@@ -1834,6 +1911,28 @@ thread_local! {
     /// reused across layers/tokens (at 32k ctx a 4-head group is 512 KB; a
     /// fresh Vec per layer would mmap/fault repeatedly).
     static ATTN_DECODE_SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Per-thread score scratch for prefill / batched attention workers
+    /// (reused across layers and forward calls; at long context an 8-query
+    /// score block is megabytes per prefill).
+    static ATTN_SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    static ATTN_SCORES8: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Per-thread embedding scratch for single-token decode.
+    static EMB_SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn with_score_scratch(
+    key: &'static std::thread::LocalKey<std::cell::RefCell<Vec<f32>>>,
+    need: usize,
+    f: impl FnOnce(&mut [f32]),
+) {
+    key.with(|cell| {
+        let mut v = cell.borrow_mut();
+        if v.len() < need {
+            v.resize(need, 0.0);
+        }
+        f(&mut v[..need]);
+    });
 }
 
 /// Single-token decode attention for query heads `h0..h1` sharing KV head

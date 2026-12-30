@@ -452,6 +452,8 @@ struct SpecGen<'a> {
     ds_accepted: u64,
     dspark_off: bool,
     lookup_off: bool,
+    /// Reused logits buffer for the plain-decode fallback.
+    logits_buf: Vec<f32>,
     /// Hash index for prompt-lookup over the append-only history.
     lookup_index: PromptLookup,
     lk_misses: u32,
@@ -492,6 +494,7 @@ impl<'a> SpecGen<'a> {
             ds_accepted: 0,
             dspark_off: false,
             lookup_off: false,
+            logits_buf: Vec::new(),
             lookup_index: PromptLookup::new(),
             lk_misses: 0,
             lk_miss_limit: lookup_miss_limit(),
@@ -572,12 +575,12 @@ impl<'a> SpecGen<'a> {
             if self.draft.is_none() || self.dspark_off {
                 // No drafter will be consulted again (none present, or
                 // early-disabled): plain decode without tap capture/inject.
-                let mut logits = self.model.decode_one(anchor);
-                return Ok(vec![sampler.sample(&mut logits, history)]);
+                self.model.decode_one_into(anchor, &mut self.logits_buf);
+                return Ok(vec![sampler.sample(&mut self.logits_buf, history)]);
             }
             // DSpark still active: one-row verify keeps model/draft
             // positions in sync (captures taps for injection).
-            let vo = self.model.forward_verify(&[anchor], &self.tap_layers);
+            let vo = self.model.forward_verify_argmax(&[anchor], &self.tap_layers);
             let tok = if sampler.greedy_penalties_active() {
                 let (_, ids) = sampler.greedy_verify_rows(self.model.last_logits_all(1), &[], history);
                 ids[0]
@@ -608,7 +611,7 @@ impl<'a> SpecGen<'a> {
         verify_in.extend_from_slice(&draft_tokens);
         let want_taps = self.draft.is_some() && !self.dspark_off;
         let tap_arg: &[usize] = if want_taps { &self.tap_layers } else { &[] };
-        let vo = self.model.forward_verify(&verify_in, tap_arg);
+        let vo = self.model.forward_verify_argmax(&verify_in, tap_arg);
         let (accepted, ids) = if sampler.greedy_penalties_active() {
             let t = verify_in.len();
             sampler.greedy_verify_rows(self.model.last_logits_all(t), &draft_tokens, history)
@@ -959,7 +962,7 @@ fn cmd_run(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, Str
             if step + 1 >= c.max_tokens {
                 break;
             }
-            logits = model.decode_one(next);
+            model.decode_one_into(next, &mut logits);
             decode_s += td.elapsed().as_secs_f64();
         }
     }
@@ -1071,9 +1074,10 @@ fn cmd_bench_batch(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokeni
     let mut tokens_b = vec![first; nseqs];
     let mut gen_per_seq = 1usize; // first token from prefill logits
     let mut decode_s = 0f64;
+    let mut logits_all: Vec<f32> = Vec::new();
     while gen_per_seq < c.max_tokens {
         let td = std::time::Instant::now();
-        let logits_all = model.forward_batch_step(&mut seqs, &tokens_b);
+        model.forward_batch_step_into(&mut seqs, &tokens_b, &mut logits_all);
         decode_s += td.elapsed().as_secs_f64();
         for (b, row) in logits_all.chunks_exact(vocab).enumerate() {
             tokens_b[b] = brr::sampler::argmax(row);
@@ -1230,7 +1234,7 @@ fn cmd_bench(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                     break;
                 }
                 let td = std::time::Instant::now();
-                logits = model.decode_one(next);
+                model.decode_one_into(next, &mut logits);
                 decode_s += td.elapsed().as_secs_f64();
             }
         }
@@ -1612,6 +1616,7 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
         let prefix_max_entries: usize = std::env::var("BRR_PREFIX_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
         let prefix_budget_bytes: usize = std::env::var("BRR_PREFIX_CACHE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(384usize) * 1024 * 1024;
         let mut pending: std::collections::VecDeque<PendingPrefill> = std::collections::VecDeque::new();
+        let mut batch_logits: Vec<f32> = Vec::new();
         eprintln!("[brr] serve: chunked prefill enabled{} (prefix_cache={})", prefill_chunk_env.map(|n| format!(" (chunk_tokens={n})")).unwrap_or_default(), prefix_cache_on);
 
         // Ingest one request into the pending queue (tokenize + embed once;
@@ -1745,7 +1750,12 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                         }
                     };
                     let end = (start + chunk_tokens).min(plen);
-                    let logits = model.forward_embeddings(&pending[0].emb[start * embd..end * embd], end - start);
+                    let mut logits = Vec::new();
+                    if end == plen {
+                        model.forward_embeddings_into(&pending[0].emb[start * embd..end * embd], end - start, &mut logits);
+                    } else {
+                        model.forward_embeddings_hidden(&pending[0].emb[start * embd..end * embd], end - start);
+                    }
                     (end, logits)
                 };
                 pending[0].offset = end;
@@ -1819,10 +1829,10 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                 continue;
             }
             let tokens_b: Vec<u32> = metas.iter().map(|m| m.pending).collect();
-            let mut logits_all = model.forward_batch_step(&mut states, &tokens_b);
+            model.forward_batch_step_into(&mut states, &tokens_b, &mut batch_logits);
             let mut finished: Vec<usize> = Vec::new();
             for b in 0..metas.len() {
-                let row = &mut logits_all[b * vocab..(b + 1) * vocab];
+                let row = &mut batch_logits[b * vocab..(b + 1) * vocab];
                 let hist = std::mem::take(&mut metas[b].history);
                 let next = metas[b].sampler.sample(row, &hist);
                 metas[b].history = hist;

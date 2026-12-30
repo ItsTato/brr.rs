@@ -198,35 +198,39 @@ impl Drop for Pool {
 /// while still allowing targeted phases (e.g. head requantization) to use all
 /// logical threads.
 pub fn physical_cores() -> usize {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") {
-            let mut seen = std::collections::HashSet::new();
-            let (mut phys, mut core) = (0u32, 0u32);
-            let mut have = false;
-            for line in info.lines() {
-                if line.is_empty() {
-                    if have {
-                        seen.insert((phys, core));
+    // Cached: lazy W8/panel builds call this once per weight matrix.
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") {
+                let mut seen = std::collections::HashSet::new();
+                let (mut phys, mut core) = (0u32, 0u32);
+                let mut have = false;
+                for line in info.lines() {
+                    if line.is_empty() {
+                        if have {
+                            seen.insert((phys, core));
+                        }
+                        have = false;
+                    } else if let Some(v) = line.strip_prefix("physical id") {
+                        phys = v.split(':').nth(1).and_then(|x| x.trim().parse().ok()).unwrap_or(0);
+                        have = true;
+                    } else if let Some(v) = line.strip_prefix("core id") {
+                        core = v.split(':').nth(1).and_then(|x| x.trim().parse().ok()).unwrap_or(0);
+                        have = true;
                     }
-                    have = false;
-                } else if let Some(v) = line.strip_prefix("physical id") {
-                    phys = v.split(':').nth(1).and_then(|x| x.trim().parse().ok()).unwrap_or(0);
-                    have = true;
-                } else if let Some(v) = line.strip_prefix("core id") {
-                    core = v.split(':').nth(1).and_then(|x| x.trim().parse().ok()).unwrap_or(0);
-                    have = true;
+                }
+                if have {
+                    seen.insert((phys, core));
+                }
+                if !seen.is_empty() {
+                    return seen.len();
                 }
             }
-            if have {
-                seen.insert((phys, core));
-            }
-            if !seen.is_empty() {
-                return seen.len();
-            }
         }
-    }
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+    })
 }
 
 /// Split `[0, total)` into `n` contiguous ranges.

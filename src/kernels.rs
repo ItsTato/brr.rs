@@ -84,11 +84,11 @@ pub struct XQuant {
     pub tpad: usize,
 }
 
-fn quantize_groups(x: &[f32], t: usize, tpad: usize, cols: usize, group: usize, q: &mut Vec<i8>, s: &mut Vec<f32>, sum: &mut Vec<f32>) {
+fn quantize_groups(x: &[f32], t: usize, cols: usize, group: usize, q: &mut Vec<i8>, s: &mut Vec<f32>, sum: &mut Vec<f32>) {
     let ng = cols / group;
-    q.resize(tpad * cols, 0);
-    s.resize(t * ng, 0.0);
-    sum.resize(t * ng, 0.0);
+    debug_assert_eq!(q.len(), t * cols);
+    debug_assert_eq!(s.len(), t * ng);
+    debug_assert_eq!(sum.len(), t * ng);
     #[cfg(target_arch = "x86_64")]
     if has_avx2() {
         unsafe {
@@ -129,68 +129,122 @@ fn quantize_groups(x: &[f32], t: usize, tpad: usize, cols: usize, group: usize, 
     }
 }
 
-fn group_major(v: &[f32], ng: usize, t: usize, tpad: usize) -> Vec<f32> {
-    let mut out = vec![0f32; ng * tpad];
+fn fill_group_major(v: &[f32], ng: usize, t: usize, tpad: usize, out: &mut [f32]) {
+    debug_assert_eq!(out.len(), ng * tpad);
     for g in 0..ng {
+        let dst = &mut out[g * tpad..(g + 1) * tpad];
         for ti in 0..t {
-            out[g * tpad + ti] = v[ti * ng + g];
+            dst[ti] = v[ti * ng + g];
+        }
+        for ti in t..tpad {
+            dst[ti] = 0.0;
         }
     }
-    out
 }
 
-/// Transpose token-major q32 `[tpad][cols]` into blocked group-major
+/// Transpose token-major q32 `[t][cols]` into blocked group-major
 /// `[tile][g][k][32]` (8 tokens per tile) in cache-blocked tiles
-/// (8 groups x 32 tokens).
-fn group_major_q32(q: &[i8], t: usize, tpad: usize, cols: usize) -> Vec<i8> {
+/// (8 groups x 32 tokens). Padding slots are zeroed explicitly.
+fn fill_group_major_q32(q: &[i8], t: usize, tpad: usize, cols: usize, out: &mut [i8]) {
     let ng = cols / 32;
-    let mut gm = vec![0i8; ng * tpad * 32];
+    debug_assert_eq!(out.len(), ng * tpad * 32);
     for gb in (0..ng).step_by(8) {
         let ge = ng.min(gb + 8);
-        for tb in (0..t).step_by(32) {
-            let te = t.min(tb + 32);
+        for tb in (0..tpad).step_by(32) {
+            let te = tpad.min(tb + 32);
             for g in gb..ge {
                 for tk in tb..te {
-                    let src = tk * cols + g * 32;
                     let dst = ((tk >> 3) * ng + g) * 256 + (tk & 7) * 32;
-                    gm[dst..dst + 32].copy_from_slice(&q[src..src + 32]);
+                    if tk < t {
+                        let src = tk * cols + g * 32;
+                        out[dst..dst + 32].copy_from_slice(&q[src..src + 32]);
+                    } else {
+                        out[dst..dst + 32].fill(0);
+                    }
                 }
             }
         }
     }
-    gm
 }
 
-/// Transpose token-major q16 `[tpad][cols]` into blocked group-major
+/// Transpose token-major q16 `[t][cols]` into blocked group-major
 /// `[tile][g16][k][16]` (8 tokens per tile) in cache-blocked tiles.
-fn group_major_q16(q: &[i8], t: usize, tpad: usize, cols: usize) -> Vec<i8> {
+fn fill_group_major_q16(q: &[i8], t: usize, tpad: usize, cols: usize, out: &mut [i8]) {
     // Layout: [token-tile][8-group block][k][128] - one token's 8 groups
     // (128 bytes) are contiguous so the Q6 kernel's four 32-byte loads
     // (group pairs) are sequential within one 128-byte run.
     let ng = cols / 16;
     let ngb = ng / 8;
-    let mut gm = vec![0i8; ng * tpad * 16];
+    debug_assert_eq!(out.len(), ng * tpad * 16);
     for gb in (0..ng).step_by(8) {
         let ge = ng.min(gb + 8);
-        for tb in (0..t).step_by(32) {
-            let te = t.min(tb + 32);
+        for tb in (0..tpad).step_by(32) {
+            let te = tpad.min(tb + 32);
             for g in gb..ge {
                 for tk in tb..te {
-                    let src = tk * cols + g * 16;
                     let dst = (((tk >> 3) * ngb + (g >> 3)) * 8 + (tk & 7)) * 128 + (g & 7) * 16;
-                    gm[dst..dst + 16].copy_from_slice(&q[src..src + 16]);
+                    if tk < t {
+                        let src = tk * cols + g * 16;
+                        out[dst..dst + 16].copy_from_slice(&q[src..src + 16]);
+                    } else {
+                        out[dst..dst + 16].fill(0);
+                    }
                 }
             }
         }
     }
-    gm
 }
 
 
+/// Per-thread reusable XQuant/ActB buffers. Runtime tensors quantize the
+/// same handful of activation shapes on every layer/matmul/decode step;
+/// keeping the backing allocations alive avoids mmap/munmap churn and
+/// repeated page faults (fresh multi-MB ActB buffers were mapped and
+/// faulted for every fused GEMM at prefill).
+#[derive(Default)]
+struct XQPool {
+    q32: Vec<Vec<i8>>,
+    q32_gm: Vec<Vec<i8>>,
+    actb_b: Vec<Vec<i8>>,
+    actb6_b: Vec<Vec<i8>>,
+    q16: Vec<Vec<i8>>,
+    q16_gm: Vec<Vec<i8>>,
+    s32: Vec<Vec<f32>>,
+    sum32: Vec<Vec<f32>>,
+    s16: Vec<Vec<f32>>,
+    sum16: Vec<Vec<f32>>,
+    s32_g: Vec<Vec<f32>>,
+    sum32_g: Vec<Vec<f32>>,
+    s16_g: Vec<Vec<f32>>,
+    sum16_g: Vec<Vec<f32>>,
+}
+const XQ_POOL_MAX: usize = 4;
 thread_local! {
+    static XQ_POOL: std::cell::RefCell<XQPool> = std::cell::RefCell::new(XQPool::default());
     /// Per-thread f32 weight panel scratch for `matmul_f32_panel`
     /// (64 rows x cols), reused across calls.
     static F32_PANEL: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Scratch rows for tiled dequantize+transpose into panel layout.
+    static DEQUANT_ROWS: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn take_vec<T>(list: &mut Vec<Vec<T>>, len: usize) -> Vec<T> {
+    let mut v = list.pop().unwrap_or_default();
+    if v.capacity() < len {
+        v.reserve(len - v.len());
+    }
+    // Safety: callers overwrite every element before any read (quantizers
+    // and group-major fills write the full requested range).
+    unsafe { v.set_len(len) };
+    v
+}
+
+#[inline]
+fn put_vec<T>(list: &mut Vec<Vec<T>>, v: Vec<T>) {
+    if list.len() < XQ_POOL_MAX && v.capacity() > 0 {
+        list.push(v);
+    }
 }
 
 /// Shared budget (bytes) for resident fp32 panels + W8 repacks:
@@ -198,16 +252,22 @@ thread_local! {
 static EXTRA_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn extra_budget_claim(bytes: usize) -> bool {
-    let avail: u64 = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("MemAvailable:"))
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|v| v.parse::<u64>().ok())
-                .map(|kb| kb * 1024)
-        })
-        .unwrap_or(8 * 1024 * 1024 * 1024);
+    // Query MemAvailable once: lazy W8/W6/panel builds call this once per
+    // matrix (hundreds of times on the first long prefill), and re-reading
+    // /proc/meminfo each time is pure startup latency.
+    static AVAIL: OnceLock<u64> = OnceLock::new();
+    let avail: u64 = *AVAIL.get_or_init(|| {
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("MemAvailable:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .map(|kb| kb * 1024)
+            })
+            .unwrap_or(8 * 1024 * 1024 * 1024)
+    });
     let budget = ((avail / 2) as usize).min(8 * 1024 * 1024 * 1024);
     if EXTRA_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed) + bytes > budget {
         EXTRA_BYTES.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
@@ -224,11 +284,11 @@ struct W8 {
     nwt: usize,  // 8-row tiles
     /// Per tile/superblock/group: 8 chunks of 4 k; each 32-byte chunk holds
     /// all 8 rows x 4 k values (byte 4*r + j = row r, k=4c+j).
-    a: Vec<u8>,          // nwt*nb*8 groups*256 B
+    a: AlignedVec<u8>,          // nwt*nb*8 groups*256 B
     /// Per tile/superblock/group: 16 i16 = [s(row0),s(row0),...,s(row7),s(row7)].
-    scale_i16: Vec<i16>, // nwt*nb*8 groups*16
-    wmin: Vec<f32>,      // nwt*nb*8 groups*8 rows (dmin*min, lane-packed)
-    wd: Vec<f32>,        // nwt*nb*8 rows (superblock d, lane-packed)
+    scale_i16: AlignedVec<i16>, // nwt*nb*8 groups*16
+    wmin: AlignedVec<f32>,      // nwt*nb*8 groups*8 rows (dmin*min, lane-packed)
+    wd: AlignedVec<f32>,        // nwt*nb*8 rows (superblock d, lane-packed)
 }
 
 #[inline]
@@ -249,7 +309,68 @@ fn scale_min_ints(block: &[u8]) -> ([i32; 8], [i32; 8]) {
     (sc, mn)
 }
 
-fn build_w8(packed: &[u8], rows: usize, cols: usize, nthreads: usize) -> W8 {
+unsafe fn build_w8_range(
+    ap: usize,
+    sp: usize,
+    wmp: usize,
+    wdp: usize,
+    pp: usize,
+    nb: usize,
+    stride: usize,
+    w0: usize,
+    w1: usize,
+) {
+    let a = ap as *mut u8;
+    let si = sp as *mut i16;
+    let wm = wmp as *mut f32;
+    let wd = wdp as *mut f32;
+    let pk = pp as *const u8;
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        pack_w8_tiles_avx2(pk, a, si, wm, wd, w0, w1, nb, stride);
+        return;
+    }
+    const M: u32 = 0x0f0f_0f0f;
+    for wt in w0..w1 {
+        for b in 0..nb {
+            let block_base = (wt * nb + b) * 8;
+            for r in 0..8 {
+                let actual = wt * 8 + r;
+                let block = std::slice::from_raw_parts(pk.add(actual * stride + b * 144), 144);
+                let (sci, mni) = scale_min_ints(block);
+                let dv = crate::quant::read_f16(&block[0..2]);
+                let dmin = crate::quant::read_f16(&block[2..4]);
+                let mnf = core::array::from_fn::<f32, 8, _>(|g| dmin * mni[g] as f32);
+                wd.add((wt * nb + b) * 8 + r).write(dv);
+                for g in 0..8 {
+                    let grp = block_base + g;
+                    let sv = sci[g] as i16;
+                    si.add(grp * 16 + 2 * r).write(sv);
+                    si.add(grp * 16 + 2 * r + 1).write(sv);
+                    wm.add(grp * 8 + r).write(mnf[g]);
+                    let qp = block.as_ptr().add(16 + g * 16);
+                    let r0 = u64::from_le(std::ptr::read_unaligned(qp as *const u64));
+                    let r1 = u64::from_le(std::ptr::read_unaligned(qp.add(8) as *const u64));
+                    let l0 = (r0 as u32) & M;
+                    let l1 = ((r0 >> 32) as u32) & M;
+                    let l2 = (r1 as u32) & M;
+                    let l3 = ((r1 >> 32) as u32) & M;
+                    let h0 = ((r0 >> 4) as u32) & M;
+                    let h1 = ((r0 >> 36) as u32) & M;
+                    let h2 = ((r1 >> 4) as u32) & M;
+                    let h3 = ((r1 >> 36) as u32) & M;
+                    let chunks = [l0, l1, l2, l3, h0, h1, h2, h3];
+                    let abase = a.add(grp * 256 + r * 4);
+                    for c in 0..8 {
+                        std::ptr::write_unaligned(abase.add(c * 32) as *mut u32, chunks[c].to_le());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn build_w8(packed: &[u8], rows: usize, cols: usize, nthreads: usize, pool: Option<&Pool>) -> W8 {
     // 4-k-chunk layout: one 32-byte chunk holds all 8 rows x 4 k values,
     // so vpmaddubsw(weights, broadcast4k) yields 16 i16 =
     // [row0p0,row0p1,row1p0,...] and vpmaddwd(e, scale_i16) produces all 8
@@ -262,72 +383,40 @@ fn build_w8(packed: &[u8], rows: usize, cols: usize, nthreads: usize) -> W8 {
         cols,
         nb,
         nwt,
-        a: vec![0u8; nwt * nb * 8 * 256],
-        scale_i16: vec![0i16; nwt * nb * 8 * 16],
-        wmin: vec![0f32; nwt * nb * 8 * 8],
-        wd: vec![0f32; nwt * nb * 8],
+        a: AlignedVec::new(nwt * nb * 8 * 256),
+        scale_i16: AlignedVec::new(nwt * nb * 8 * 16),
+        wmin: AlignedVec::new(nwt * nb * 8 * 8),
+        wd: AlignedVec::new(nwt * nb * 8),
     };
-    let ap = w.a.as_mut_ptr() as usize;
-    let sp = w.scale_i16.as_mut_ptr() as usize;
-    let wmp = w.wmin.as_mut_ptr() as usize;
-    let wdp = w.wd.as_mut_ptr() as usize;
+    let ap = (&mut *w.a).as_mut_ptr() as usize;
+    let sp = (&mut *w.scale_i16).as_mut_ptr() as usize;
+    let wmp = (&mut *w.wmin).as_mut_ptr() as usize;
+    let wdp = (&mut *w.wd).as_mut_ptr() as usize;
     let pp = packed.as_ptr() as usize;
     let nt = nthreads.min(nwt.max(1));
-    std::thread::scope(|scope| {
-        for tid in 0..nt {
-            let (w0, w1) = split_range(nwt, nt, tid);
-            scope.spawn(move || unsafe {
-                let a = ap as *mut u8;
-                let si = sp as *mut i16;
-                let wm = wmp as *mut f32;
-                let wd = wdp as *mut f32;
-                let pk = pp as *const u8;
-                #[cfg(target_arch = "x86_64")]
-                if has_avx2() {
-                    pack_w8_tiles_avx2(pk, a, si, wm, wd, w0, w1, nb, stride);
-                    return;
-                }
-                const M: u32 = 0x0f0f_0f0f;
-                for wt in w0..w1 {
-                    for b in 0..nb {
-                        let block_base = (wt * nb + b) * 8;
-                        for r in 0..8 {
-                            let actual = wt * 8 + r;
-                            let block = std::slice::from_raw_parts(pk.add(actual * stride + b * 144), 144);
-                            let (sci, mni) = scale_min_ints(block);
-                            let dv = crate::quant::read_f16(&block[0..2]);
-                            let dmin = crate::quant::read_f16(&block[2..4]);
-                            let mnf = core::array::from_fn::<f32, 8, _>(|g| dmin * mni[g] as f32);
-                            wd.add((wt * nb + b) * 8 + r).write(dv);
-                            for g in 0..8 {
-                                let grp = block_base + g;
-                                let sv = sci[g] as i16;
-                                si.add(grp * 16 + 2 * r).write(sv);
-                                si.add(grp * 16 + 2 * r + 1).write(sv);
-                                wm.add(grp * 8 + r).write(mnf[g]);
-                                let qp = block.as_ptr().add(16 + g * 16);
-                                let r0 = u64::from_le(std::ptr::read_unaligned(qp as *const u64));
-                                let r1 = u64::from_le(std::ptr::read_unaligned(qp.add(8) as *const u64));
-                                let l0 = (r0 as u32) & M;
-                                let l1 = ((r0 >> 32) as u32) & M;
-                                let l2 = (r1 as u32) & M;
-                                let l3 = ((r1 >> 32) as u32) & M;
-                                let h0 = ((r0 >> 4) as u32) & M;
-                                let h1 = ((r0 >> 36) as u32) & M;
-                                let h2 = ((r1 >> 4) as u32) & M;
-                                let h3 = ((r1 >> 36) as u32) & M;
-                                let chunks = [l0, l1, l2, l3, h0, h1, h2, h3];
-                                let abase = a.add(grp * 256 + r * 4);
-                                for c in 0..8 {
-                                    std::ptr::write_unaligned(abase.add(c * 32) as *mut u32, chunks[c].to_le());
-                                }
-                            }
-                        }
+    match pool {
+        Some(p) => p.run(|tid| {
+            if tid < nt {
+                let (w0, w1) = split_range(nwt, nt, tid);
+                unsafe { build_w8_range(ap, sp, wmp, wdp, pp, nb, stride, w0, w1); }
+            }
+        }),
+        None => {
+            if nt <= 1 {
+                let (w0, w1) = split_range(nwt, 1, 0);
+                unsafe { build_w8_range(ap, sp, wmp, wdp, pp, nb, stride, w0, w1); }
+            } else {
+                std::thread::scope(|scope| {
+                    for tid in 0..nt {
+                        let (w0, w1) = split_range(nwt, nt, tid);
+                        scope.spawn(move || unsafe {
+                            build_w8_range(ap, sp, wmp, wdp, pp, nb, stride, w0, w1);
+                        });
                     }
-                }
-            });
+                });
+            }
         }
-    });
+    }
     w
 }
 
@@ -432,13 +521,13 @@ struct W6 {
     cols: usize,
     nb: usize,
     nwt: usize,
-    a: Vec<u8>,
-    scale_i16: Vec<i16>,
-    wcorr: Vec<f32>,
-    wd: Vec<f32>,
+    a: AlignedVec<u8>,
+    scale_i16: AlignedVec<i16>,
+    wcorr: AlignedVec<f32>,
+    wd: AlignedVec<f32>,
 }
 
-fn build_w6(packed: &[u8], rows: usize, cols: usize, nthreads: usize) -> W6 {
+fn build_w6(packed: &[u8], rows: usize, cols: usize, nthreads: usize, pool: Option<&Pool>) -> W6 {
     let nb = cols / 256;
     let nwt = rows / 8;
     let stride = nb * Q6_K_BLOCK_BYTES;
@@ -447,21 +536,19 @@ fn build_w6(packed: &[u8], rows: usize, cols: usize, nthreads: usize) -> W6 {
         cols,
         nb,
         nwt,
-        a: vec![0u8; nwt * nb * 16 * 128],
-        scale_i16: vec![0i16; nwt * nb * 16 * 2 * 16],
-        wcorr: vec![0f32; nwt * nb * 16 * 8],
-        wd: vec![0f32; nwt * nb * 8],
+        a: AlignedVec::new(nwt * nb * 16 * 128),
+        scale_i16: AlignedVec::new(nwt * nb * 16 * 2 * 16),
+        wcorr: AlignedVec::new(nwt * nb * 16 * 8),
+        wd: AlignedVec::new(nwt * nb * 8),
     };
-    let ap = w.a.as_mut_ptr() as usize;
-    let sp = w.scale_i16.as_mut_ptr() as usize;
-    let wcp = w.wcorr.as_mut_ptr() as usize;
-    let wdp = w.wd.as_mut_ptr() as usize;
+    let ap = (&mut *w.a).as_mut_ptr() as usize;
+    let sp = (&mut *w.scale_i16).as_mut_ptr() as usize;
+    let wcp = (&mut *w.wcorr).as_mut_ptr() as usize;
+    let wdp = (&mut *w.wd).as_mut_ptr() as usize;
     let pp = packed.as_ptr() as usize;
     let nt = nthreads.min(nwt.max(1));
-    std::thread::scope(|scope| {
-        for tid in 0..nt {
-            let (w0, w1) = split_range(nwt, nt, tid);
-            scope.spawn(move || unsafe {
+    let work = |tid: usize| unsafe {
+                let (w0, w1) = split_range(nwt, nt, tid);
                 let a = ap as *mut u8;
                 let si = sp as *mut i16;
                 let wc = wcp as *mut f32;
@@ -515,9 +602,25 @@ fn build_w6(packed: &[u8], rows: usize, cols: usize, nthreads: usize) -> W6 {
                         }
                     }
                 }
-            });
+    };
+    match pool {
+        Some(p) => p.run(|tid| {
+            if tid < nt {
+                work(tid);
+            }
+        }),
+        None => {
+            if nt <= 1 {
+                work(0);
+            } else {
+                std::thread::scope(|scope| {
+                    for tid in 0..nt {
+                        scope.spawn(move || work(tid));
+                    }
+                });
+            }
         }
-    });
+    }
     w
 }
 
@@ -556,12 +659,9 @@ fn fill_actb_range(q32: &[i8], t: usize, cols: usize, ng: usize, tt0: usize, tt1
     }
 }
 
-fn build_actb(xq: &XQuant, t: usize, cols: usize) -> ActB {
-    let ng = cols / 32;
-    let ntt = (t + 3) / 4;
-    let mut b = vec![0i8; ntt * ng * 128];
-    fill_actb_range(&xq.q32, t, cols, ng, 0, ntt, b.as_mut_ptr());
-    ActB { t, cols, ng, ntt, b }
+fn fill_actb(q32: &[i8], t: usize, cols: usize, ng: usize, ntt: usize, b: &mut [i8]) {
+    debug_assert_eq!(b.len(), ntt * ng * 128);
+    fill_actb_range(q32, t, cols, ng, 0, ntt, b.as_mut_ptr());
 }
 
 fn fill_actb6_range(q16: &[i8], t: usize, cols: usize, ng: usize, tt0: usize, tt1: usize, b: *mut i8) {
@@ -590,10 +690,8 @@ fn fill_actb6_range(q16: &[i8], t: usize, cols: usize, ng: usize, tt0: usize, tt
     }
 }
 
-fn build_actb6_par(q16: &[i8], t: usize, cols: usize, pool: &Pool) -> ActB {
-    let ng = cols / 16;
-    let ntt = (t + 3) / 4;
-    let mut b = vec![0i8; ntt * ng * 2 * 4 * 32];
+fn fill_actb6_par(q16: &[i8], t: usize, cols: usize, ng: usize, ntt: usize, pool: &Pool, b: &mut [i8]) {
+    debug_assert_eq!(b.len(), ntt * ng * 2 * 4 * 32);
     let nt = pool.threads().min(ntt.max(1));
     if nt <= 1 || ntt < 2 {
         fill_actb6_range(q16, t, cols, ng, 0, ntt, b.as_mut_ptr());
@@ -611,13 +709,10 @@ fn build_actb6_par(q16: &[i8], t: usize, cols: usize, pool: &Pool) -> ActB {
             }
         });
     }
-    ActB { t, cols, ng, ntt, b }
 }
 
-fn build_actb_par(q32: &[i8], t: usize, cols: usize, pool: &Pool) -> ActB {
-    let ng = cols / 32;
-    let ntt = (t + 3) / 4;
-    let mut b = vec![0i8; ntt * ng * 128];
+fn fill_actb_par(q32: &[i8], t: usize, cols: usize, ng: usize, ntt: usize, pool: &Pool, b: &mut [i8]) {
+    debug_assert_eq!(b.len(), ntt * ng * 128);
     let nt = pool.threads().min(ntt.max(1));
     if nt <= 1 || ntt < 2 {
         fill_actb_range(q32, t, cols, ng, 0, ntt, b.as_mut_ptr());
@@ -635,15 +730,14 @@ fn build_actb_par(q32: &[i8], t: usize, cols: usize, pool: &Pool) -> ActB {
             }
         });
     }
-    ActB { t, cols, ng, ntt, b }
 }
 
-/// Parallel per-group quantization into pre-resized flat buffers.
-fn quantize_groups_par(x: &[f32], t: usize, tpad: usize, cols: usize, group: usize, q: &mut Vec<i8>, s: &mut Vec<f32>, sum: &mut Vec<f32>, pool: &Pool) {
+/// Parallel per-group quantization into pre-sized flat buffers.
+fn quantize_groups_par(x: &[f32], t: usize, cols: usize, group: usize, q: &mut Vec<i8>, s: &mut Vec<f32>, sum: &mut Vec<f32>, pool: &Pool) {
     let ng = cols / group;
-    q.resize(tpad * cols, 0);
-    s.resize(t * ng, 0.0);
-    sum.resize(t * ng, 0.0);
+    debug_assert_eq!(q.len(), t * cols);
+    debug_assert_eq!(s.len(), t * ng);
+    debug_assert_eq!(sum.len(), t * ng);
     #[cfg(target_arch = "x86_64")]
     if has_avx2() && t >= 8 && pool.threads() > 1 {
         let nt = pool.threads().min(t);
@@ -672,7 +766,7 @@ fn quantize_groups_par(x: &[f32], t: usize, tpad: usize, cols: usize, group: usi
         });
         return;
     }
-    quantize_groups(x, t, tpad, cols, group, q, s, sum);
+    quantize_groups(x, t, cols, group, q, s, sum);
 }
 
 #[inline]
@@ -910,6 +1004,20 @@ pub unsafe fn matmul_q4k_gemm8x8_multi(pool: &Pool, ws: &[&W8], yaddrs: &[usize]
 
 impl XQuant {
     pub fn new(x: &[f32], t: usize, cols: usize, need32: bool, need16: bool) -> Self {
+        Self::new_inner(x, t, cols, need32, need16, true)
+    }
+
+    /// Generic multi-token int8 kernels read the group-major buffers
+    /// (`q32_gm`/`q16_gm`, scales) and never touch `actb` (only the 8x8
+    /// GEMM does); skip building the ActB tile for that path.
+    pub fn new_no_actb(x: &[f32], t: usize, cols: usize, need32: bool, need16: bool) -> Self {
+        Self::new_inner(x, t, cols, need32, need16, false)
+    }
+
+    fn new_inner(x: &[f32], t: usize, cols: usize, need32: bool, need16: bool, want_actb: bool) -> Self {
+        let ng32 = cols / 32;
+        let ng16 = cols / 16;
+        let tpad = (t + 7) / 8 * 8 + 8;
         let mut out = XQuant {
             t,
             cols,
@@ -927,31 +1035,55 @@ impl XQuant {
             sum32_g: Vec::new(),
             s16_g: Vec::new(),
             sum16_g: Vec::new(),
-            ng32: cols / 32,
-            ng16: cols / 16,
-            tpad: (t + 7) / 8 * 8 + 8,
+            ng32,
+            ng16,
+            tpad,
         };
         if need32 {
-            quantize_groups(x, t, out.tpad, cols, 32, &mut out.q32, &mut out.s32, &mut out.sum32);
+            let ntt = (t + 3) / 4;
+            XQ_POOL.with(|p| {
+                let mut p = p.borrow_mut();
+                out.q32 = take_vec(&mut p.q32, t * cols);
+                out.s32 = take_vec(&mut p.s32, t * ng32);
+                out.sum32 = take_vec(&mut p.sum32, t * ng32);
+                if t > 1 {
+                    out.q32_gm = take_vec(&mut p.q32_gm, ng32 * tpad * 32);
+                    out.s32_g = take_vec(&mut p.s32_g, ng32 * tpad);
+                    out.sum32_g = take_vec(&mut p.sum32_g, ng32 * tpad);
+                }
+                if t >= 4 && want_actb {
+                    out.actb = ActB { t, cols, ng: ng32, ntt, b: take_vec(&mut p.actb_b, ntt * ng32 * 128) };
+                }
+            });
+            quantize_groups(x, t, cols, 32, &mut out.q32, &mut out.s32, &mut out.sum32);
             if t > 1 {
-                out.q32_gm = group_major_q32(&out.q32, t, out.tpad, cols);
+                fill_group_major_q32(&out.q32, t, tpad, cols, &mut out.q32_gm);
             }
-            if t >= 4 {
-                out.actb = build_actb(&out, t, cols);
+            if t >= 4 && want_actb {
+                fill_actb(&out.q32, t, cols, ng32, ntt, &mut out.actb.b);
             }
             if t > 1 {
-                out.s32_g = group_major(&out.s32, cols / 32, t, out.tpad);
-                out.sum32_g = group_major(&out.sum32, cols / 32, t, out.tpad);
+                fill_group_major(&out.s32, ng32, t, tpad, &mut out.s32_g);
+                fill_group_major(&out.sum32, ng32, t, tpad, &mut out.sum32_g);
             }
         }
         if need16 {
-            quantize_groups(x, t, out.tpad, cols, 16, &mut out.q16, &mut out.s16, &mut out.sum16);
+            XQ_POOL.with(|p| {
+                let mut p = p.borrow_mut();
+                out.q16 = take_vec(&mut p.q16, t * cols);
+                out.s16 = take_vec(&mut p.s16, t * ng16);
+                out.sum16 = take_vec(&mut p.sum16, t * ng16);
+                if t > 1 {
+                    out.q16_gm = take_vec(&mut p.q16_gm, ng16 * tpad * 16);
+                    out.s16_g = take_vec(&mut p.s16_g, ng16 * tpad);
+                    out.sum16_g = take_vec(&mut p.sum16_g, ng16 * tpad);
+                }
+            });
+            quantize_groups(x, t, cols, 16, &mut out.q16, &mut out.s16, &mut out.sum16);
             if t > 1 {
-                out.q16_gm = group_major_q16(&out.q16, t, out.tpad, cols);
-            }
-            if t > 1 {
-                out.s16_g = group_major(&out.s16, cols / 16, t, out.tpad);
-                out.sum16_g = group_major(&out.sum16, cols / 16, t, out.tpad);
+                fill_group_major_q16(&out.q16, t, tpad, cols, &mut out.q16_gm);
+                fill_group_major(&out.s16, ng16, t, tpad, &mut out.s16_g);
+                fill_group_major(&out.sum16, ng16, t, tpad, &mut out.sum16_g);
             }
         }
         out
@@ -963,6 +1095,9 @@ impl XQuant {
     /// Bit-identical to `XQuant::new(x, t, cols, true, false)` for all inputs
     /// consumed by `tile_8x4` (`actb`, `s32`, `sum32`).
     pub fn new_gemm8x8(x: &[f32], t: usize, cols: usize, pool: &Pool) -> Self {
+        let ng32 = cols / 32;
+        let tpad = (t + 7) / 8 * 8 + 8;
+        let ntt = (t + 3) / 4;
         let mut out = XQuant {
             t,
             cols,
@@ -980,17 +1115,27 @@ impl XQuant {
             sum32_g: Vec::new(),
             s16_g: Vec::new(),
             sum16_g: Vec::new(),
-            ng32: cols / 32,
+            ng32,
             ng16: cols / 16,
-            tpad: (t + 7) / 8 * 8 + 8,
+            tpad,
         };
-        quantize_groups_par(x, t, out.tpad, cols, 32, &mut out.q32, &mut out.s32, &mut out.sum32, pool);
-        out.actb = build_actb_par(&out.q32, t, cols, pool);
+        XQ_POOL.with(|p| {
+            let mut p = p.borrow_mut();
+            out.q32 = take_vec(&mut p.q32, t * cols);
+            out.s32 = take_vec(&mut p.s32, t * ng32);
+            out.sum32 = take_vec(&mut p.sum32, t * ng32);
+            out.actb = ActB { t, cols, ng: ng32, ntt, b: take_vec(&mut p.actb_b, ntt * ng32 * 128) };
+        });
+        quantize_groups_par(x, t, cols, 32, &mut out.q32, &mut out.s32, &mut out.sum32, pool);
+        fill_actb_par(&out.q32, t, cols, ng32, ntt, pool, &mut out.actb.b);
         out
     }
 
     /// XQuant for the 8x4-repacked Q6_K GEMM only (see `new_gemm8x8`).
     pub fn new_gemm6(x: &[f32], t: usize, cols: usize, pool: &Pool) -> Self {
+        let ng16 = cols / 16;
+        let tpad = (t + 7) / 8 * 8 + 8;
+        let ntt = (t + 3) / 4;
         let mut out = XQuant {
             t,
             cols,
@@ -1009,12 +1154,42 @@ impl XQuant {
             s16_g: Vec::new(),
             sum16_g: Vec::new(),
             ng32: cols / 32,
-            ng16: cols / 16,
-            tpad: (t + 7) / 8 * 8 + 8,
+            ng16,
+            tpad,
         };
-        quantize_groups_par(x, t, out.tpad, cols, 16, &mut out.q16, &mut out.s16, &mut out.sum16, pool);
-        out.actb6 = build_actb6_par(&out.q16, t, cols, pool);
+        XQ_POOL.with(|p| {
+            let mut p = p.borrow_mut();
+            out.q16 = take_vec(&mut p.q16, t * cols);
+            out.s16 = take_vec(&mut p.s16, t * ng16);
+            out.sum16 = take_vec(&mut p.sum16, t * ng16);
+            out.actb6 = ActB { t, cols, ng: ng16, ntt, b: take_vec(&mut p.actb6_b, ntt * ng16 * 2 * 4 * 32) };
+        });
+        quantize_groups_par(x, t, cols, 16, &mut out.q16, &mut out.s16, &mut out.sum16, pool);
+        fill_actb6_par(&out.q16, t, cols, ng16, ntt, pool, &mut out.actb6.b);
         out
+    }
+}
+
+impl Drop for XQuant {
+    fn drop(&mut self) {
+        XQ_POOL.with(|p| {
+            if let Ok(mut p) = p.try_borrow_mut() {
+                put_vec(&mut p.q32, std::mem::take(&mut self.q32));
+                put_vec(&mut p.q32_gm, std::mem::take(&mut self.q32_gm));
+                put_vec(&mut p.actb_b, std::mem::take(&mut self.actb.b));
+                put_vec(&mut p.actb6_b, std::mem::take(&mut self.actb6.b));
+                put_vec(&mut p.s32, std::mem::take(&mut self.s32));
+                put_vec(&mut p.sum32, std::mem::take(&mut self.sum32));
+                put_vec(&mut p.q16, std::mem::take(&mut self.q16));
+                put_vec(&mut p.q16_gm, std::mem::take(&mut self.q16_gm));
+                put_vec(&mut p.s16, std::mem::take(&mut self.s16));
+                put_vec(&mut p.sum16, std::mem::take(&mut self.sum16));
+                put_vec(&mut p.s32_g, std::mem::take(&mut self.s32_g));
+                put_vec(&mut p.sum32_g, std::mem::take(&mut self.sum32_g));
+                put_vec(&mut p.s16_g, std::mem::take(&mut self.s16_g));
+                put_vec(&mut p.sum16_g, std::mem::take(&mut self.sum16_g));
+            }
+        });
     }
 }
 
@@ -1186,6 +1361,41 @@ impl From<Vec<u8>> for AlignedBytes {
     }
 }
 
+/// Typed view over a 2 MB-aligned, hugepage-hinted `AlignedBytes` mapping.
+/// Used for large resident kernel buffers (W8/W6 weight repacks and fp32
+/// panels) so their multi-hundred-MB streaming reads use 2 MB TLB entries
+/// instead of 4 KB pages.
+pub struct AlignedVec<T> {
+    b: AlignedBytes,
+    len: usize,
+    _marker: std::marker::PhantomData<T>,
+}
+impl<T> AlignedVec<T> {
+    pub fn new(len: usize) -> Self {
+        let bytes = len.checked_mul(std::mem::size_of::<T>()).expect("AlignedVec size overflow");
+        Self { b: AlignedBytes::new(bytes), len, _marker: std::marker::PhantomData }
+    }
+    pub fn as_ptr(&self) -> *const T {
+        if self.len == 0 { std::ptr::NonNull::<T>::dangling().as_ptr() } else { self.b.as_ptr() as *const T }
+    }
+    pub fn as_mut_ptr(&mut self) -> *mut T {
+        if self.len == 0 { std::ptr::NonNull::<T>::dangling().as_ptr() } else { self.b.as_mut_ptr() as *mut T }
+    }
+}
+impl<T> std::ops::Deref for AlignedVec<T> {
+    type Target = [T];
+    #[inline]
+    fn deref(&self) -> &[T] {
+        if self.len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(self.b.as_ptr() as *const T, self.len) } }
+    }
+}
+impl<T> std::ops::DerefMut for AlignedVec<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        if self.len == 0 { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(self.b.as_mut_ptr() as *mut T, self.len) } }
+    }
+}
+
 pub struct Mat {
     pub rows: usize,
     pub cols: usize,
@@ -1193,7 +1403,7 @@ pub struct Mat {
     /// Lazily-built dequantized fp32 panel `[panel16][k][16]` for large-t
     /// GEMMs (built once on first large-t use; ~4 bytes/weight). None when
     /// panels are disabled/unavailable.
-    panel: std::sync::OnceLock<Option<Vec<f32>>>,
+    panel: std::sync::OnceLock<Option<AlignedVec<f32>>>,
     /// Lazily-built 8x8-blocked int8 weight repack for the GEMM kernel.
     w8: std::sync::OnceLock<Option<W8>>,
     /// Lazily-built 8x4-repacked Q6_K weights for the W6 GEMM kernel.
@@ -1241,6 +1451,112 @@ fn f32_gemm_enabled(t: usize, quantized: bool) -> bool {
         .and_then(|v| v.parse().ok())
         .unwrap_or(256);
     t >= min_t && has_avx2()
+}
+
+/// Dequantize up to 16 rows into `[cols][16]` fp32 panel layout.
+/// Uses 16x256 block tiles so the dequantized block rows stay in L1 and
+/// each 64-byte output chunk is written sequentially (instead of the
+/// strided row scatter, which thrashed L2 on wide FFN panels).
+fn transpose_panel16(rows: &[f32], cols: usize, dst: &mut [f32]) {
+    debug_assert_eq!(rows.len(), 16 * cols);
+    debug_assert_eq!(dst.len(), 16 * cols);
+    let mut tile = [0f32; 256];
+    let mut kb = 0usize;
+    while kb < cols {
+        let kc = (cols - kb).min(16);
+        if kc == 16 {
+            for j in 0..16 {
+                let src = &rows[j * cols + kb..j * cols + kb + 16];
+                for t in 0..16 {
+                    tile[t * 16 + j] = src[t];
+                }
+            }
+            dst[kb * 16..kb * 16 + 256].copy_from_slice(&tile);
+        } else {
+            for j in 0..16 {
+                for t in 0..kc {
+                    dst[(kb + t) * 16 + j] = rows[j * cols + kb + t];
+                }
+            }
+        }
+        kb += 16;
+    }
+}
+
+fn dequant_panel16(mat: &Mat, r0: usize, nr: usize, cols: usize, dst: &mut [f32]) {
+    debug_assert!(nr <= 16);
+    debug_assert_eq!(dst.len(), cols * 16);
+    if cols % QK_K != 0 {
+        // Non-QK_K-multiple f32 mat (not used by model weights): row-wise fallback.
+        DEQUANT_ROWS.with(|cell| {
+            let mut rows_v = cell.borrow_mut();
+            let need = 16 * cols;
+            if rows_v.len() < need {
+                rows_v.resize(need, 0.0);
+            }
+            let rows = &mut rows_v[..need];
+            for j in 0..nr {
+                mat.dequant_row(r0 + j, &mut rows[j * cols..(j + 1) * cols]);
+            }
+            if nr < 16 {
+                rows[nr * cols..].fill(0.0);
+            }
+            transpose_panel16(rows, cols, dst);
+        });
+        return;
+    }
+    let blocks = cols / QK_K;
+    DEQUANT_ROWS.with(|cell| {
+        let mut blocks_v = cell.borrow_mut();
+        let need = 16 * QK_K;
+        if blocks_v.len() < need {
+            blocks_v.resize(need, 0.0);
+        }
+        let blk_rows = &mut blocks_v[..need];
+        let stride4 = blocks * Q4_K_PACKED_BYTES;
+        let stride6 = blocks * Q6_K_BLOCK_BYTES;
+        for bi in 0..blocks {
+            for j in 0..nr {
+                let out = &mut blk_rows[j * QK_K..(j + 1) * QK_K];
+                match &mat.data {
+                    MatData::Q4K(w) => {
+                        let off = (r0 + j) * stride4 + bi * Q4_K_PACKED_BYTES;
+                        crate::quant::dequant_q4k_block_opt(&w[off..off + Q4_K_PACKED_BYTES], out);
+                    }
+                    MatData::Q6K(w) => {
+                        let off = (r0 + j) * stride6 + bi * Q6_K_BLOCK_BYTES;
+                        crate::quant::dequant_q6k_block(&w[off..off + Q6_K_BLOCK_BYTES], out);
+                    }
+                    MatData::F32(w) => {
+                        let off = (r0 + j) * cols + bi * QK_K;
+                        out.copy_from_slice(&w[off..off + QK_K]);
+                    }
+                }
+            }
+            if nr < 16 {
+                for j in nr..16 {
+                    blk_rows[j * QK_K..(j + 1) * QK_K].fill(0.0);
+                }
+            }
+            let off = bi * QK_K * 16;
+            let dst_blk = &mut dst[off..off + QK_K * 16];
+            for k in 0..QK_K {
+                let base = k * 16;
+                for j in 0..16 {
+                    dst_blk[base + j] = blk_rows[j * QK_K + k];
+                }
+            }
+        }
+    });
+}
+
+fn fill_panel_range(mat: &Mat, paddr: usize, p0: usize, p1: usize, cols: usize, rows: usize) {
+    for p in p0..p1 {
+        let r0 = p * 16;
+        let nr = (rows - r0).min(16);
+        let dst = unsafe { std::slice::from_raw_parts_mut((paddr as *mut f32).add(p * cols * 16), cols * 16) };
+        dequant_panel16(mat, r0, nr, cols, dst);
+    }
 }
 
 impl Mat {
@@ -1392,87 +1708,118 @@ impl Mat {
     /// memory budget (8 GiB) would be exceeded.
     /// Lazily-built 8x8-repacked int8 weights for the GEMM8X8 kernel.
     pub fn w8(&self) -> Option<&W8> {
-        self.w8
-            .get_or_init(|| {
-                if std::env::var_os("BRR_NO_PANELS").is_some() {
-                    return None;
-                }
-                let MatData::Q4K(packed) = &self.data else {
-                    return None;
-                };
-                let bytes = (self.rows / 8) * (self.cols / 256) * (8 * 256 + 8 * 16 * 2 + 8 * 8 * 4 + 8 * 4);
-                if !extra_budget_claim(bytes) {
-                    return None;
-                }
-                let nt = crate::pool::physical_cores().min(8).max(1);
-                Some(build_w8(packed, self.rows, self.cols, nt))
-            })
-            .as_ref()
+        self.w8_inner(None).as_ref()
+    }
+
+    fn w8_with_pool(&self, pool: &Pool) -> Option<&W8> {
+        self.w8_inner(Some(pool)).as_ref()
+    }
+
+    fn w8_inner(&self, pool: Option<&Pool>) -> &Option<W8> {
+        self.w8.get_or_init(|| {
+            if std::env::var_os("BRR_NO_PANELS").is_some() {
+                return None;
+            }
+            let MatData::Q4K(packed) = &self.data else {
+                return None;
+            };
+            let bytes = (self.rows / 8) * (self.cols / 256) * (8 * 256 + 8 * 16 * 2 + 8 * 8 * 4 + 8 * 4);
+            if !extra_budget_claim(bytes) {
+                return None;
+            }
+            let nt = match pool {
+                Some(p) => p.threads().min(8).max(1),
+                None => crate::pool::physical_cores().min(8).max(1),
+            };
+            Some(build_w8(packed, self.rows, self.cols, nt, pool))
+        })
     }
 
     /// Lazily-built 8x4-repacked Q6_K weights for the W6 GEMM kernel.
     pub fn w6(&self) -> Option<&W6> {
-        self.w6
-            .get_or_init(|| {
-                if std::env::var_os("BRR_NO_PANELS").is_some() || std::env::var_os("BRR_NO_W6").is_some() {
-                    return None;
-                }
-                let MatData::Q6K(packed) = &self.data else {
-                    return None;
-                };
-                if self.rows % 8 != 0 || self.cols % 256 != 0 {
-                    return None;
-                }
-                // a (1 B/w) + scale_i16 (0.5 B/w) + wcorr (0.25 B/w) + wd.
-                let bytes = self.rows * self.cols * 7 / 4;
-                if !extra_budget_claim(bytes) {
-                    return None;
-                }
-                let nt = crate::pool::physical_cores().min(8).max(1);
-                Some(build_w6(packed, self.rows, self.cols, nt))
-            })
-            .as_ref()
+        self.w6_inner(None).as_ref()
+    }
+
+    fn w6_with_pool(&self, pool: &Pool) -> Option<&W6> {
+        self.w6_inner(Some(pool)).as_ref()
+    }
+
+    fn w6_inner(&self, pool: Option<&Pool>) -> &Option<W6> {
+        self.w6.get_or_init(|| {
+            if std::env::var_os("BRR_NO_PANELS").is_some() || std::env::var_os("BRR_NO_W6").is_some() {
+                return None;
+            }
+            let MatData::Q6K(packed) = &self.data else {
+                return None;
+            };
+            if self.rows % 8 != 0 || self.cols % 256 != 0 {
+                return None;
+            }
+            // a (1 B/w) + scale_i16 (0.5 B/w) + wcorr (0.25 B/w) + wd.
+            let bytes = self.rows * self.cols * 7 / 4;
+            if !extra_budget_claim(bytes) {
+                return None;
+            }
+            let nt = match pool {
+                Some(p) => p.threads().min(8).max(1),
+                None => crate::pool::physical_cores().min(8).max(1),
+            };
+            Some(build_w6(packed, self.rows, self.cols, nt, pool))
+        })
     }
 
     pub fn panel(&self) -> Option<&[f32]> {
-        self.panel
-            .get_or_init(|| {
-                if std::env::var_os("BRR_NO_PANELS").is_some() {
-                    return None;
-                }
-                let bytes = self.rows * self.cols * 4;
-                if !extra_budget_claim(bytes) {
-                    return None;
-                }
-                let panels = self.rows.div_ceil(16);
-                let mut panel = vec![0f32; panels * self.cols * 16];
-                let nt = crate::pool::physical_cores().min(8).max(1).min(panels.max(1));
-                let paddr = panel.as_mut_ptr() as usize;
-                let cols = self.cols;
-                std::thread::scope(|scope| {
-                    for wid in 0..nt {
-                        let (p0, p1) = split_range(panels, nt, wid);
-                        scope.spawn(move || {
-                            let mut tmp = vec![0f32; cols];
-                            for p in p0..p1 {
-                                for j in 0..16 {
-                                    let r = p * 16 + j;
-                                    if r >= self.rows {
-                                        break;
-                                    }
-                                    self.dequant_row(r, &mut tmp);
-                                    let base = unsafe { (paddr as *mut f32).add((p * cols) * 16 + j) };
-                                    for kk in 0..cols {
-                                        unsafe { *base.add(kk * 16) = tmp[kk]; }
-                                    }
-                                }
+        self.panel_inner(None).as_deref()
+    }
+
+    fn panel_with_pool(&self, pool: &Pool) -> Option<&[f32]> {
+        self.panel_inner(Some(pool)).as_deref()
+    }
+
+    fn panel_inner(&self, pool: Option<&Pool>) -> &Option<AlignedVec<f32>> {
+        self.panel.get_or_init(|| {
+            if std::env::var_os("BRR_NO_PANELS").is_some() {
+                return None;
+            }
+            let bytes = self.rows * self.cols * 4;
+            if !extra_budget_claim(bytes) {
+                return None;
+            }
+            let panels = self.rows.div_ceil(16);
+            let mut panel = AlignedVec::<f32>::new(panels * self.cols * 16);
+            let nt = match pool {
+                Some(p) => p.threads().min(8).max(1).min(panels.max(1)),
+                None => crate::pool::physical_cores().min(8).max(1).min(panels.max(1)),
+            };
+            let paddr = panel.as_mut_ptr() as usize;
+            let cols = self.cols;
+            let rows = self.rows;
+            match pool {
+                Some(p) => p.run(|wid| {
+                    if wid >= nt {
+                        return;
+                    }
+                    let (p0, p1) = split_range(panels, nt, wid);
+                    fill_panel_range(self, paddr, p0, p1, cols, rows);
+                }),
+                None => {
+                    if nt <= 1 {
+                        let (p0, p1) = split_range(panels, 1, 0);
+                        fill_panel_range(self, paddr, p0, p1, cols, rows);
+                    } else {
+                        std::thread::scope(|scope| {
+                            for wid in 0..nt {
+                                let (p0, p1) = split_range(panels, nt, wid);
+                                scope.spawn(move || {
+                                    fill_panel_range(self, paddr, p0, p1, cols, rows);
+                                });
                             }
                         });
                     }
-                });
-                Some(panel)
-            })
-            .as_deref()
+                }
+            }
+            Some(panel)
+        })
     }
 
     fn panel_min_t(&self) -> usize {
@@ -1493,7 +1840,7 @@ impl Mat {
 
     /// Large-t GEMM over the resident fp32 panel (no per-call dequant).
     pub fn matmul_f32_prebuilt(&self, x: &[f32], t: usize, y: &mut [f32], pool: &Pool) {
-        let panel = self.panel().expect("panel built");
+        let panel = self.panel_with_pool(pool).expect("panel built");
         let rows = self.rows;
         let cols = self.cols;
         let rb = 96usize;
@@ -1606,11 +1953,11 @@ impl Mat {
                 if panel.len() < need {
                     panel.resize(need, 0.0);
                 }
-                let mut tmp = [0f32; 256];
                 for blk in b0..b1 {
                     let r0 = blk * 64;
                     let nr = (r0 + 64).min(rows) - r0;
-                    // Dequantize up to 64 rows into 4 local panels.
+                    // Dequantize up to 64 rows into 4 local panels (tiled
+                    // transpose; partial panels zero rows >= pn).
                     for p in 0..4 {
                         let pr0 = r0 + p * 16;
                         if pr0 >= r0 + nr {
@@ -1618,49 +1965,8 @@ impl Mat {
                         }
                         let pn = 16usize.min(r0 + nr - pr0);
                         let pptr = unsafe { panel.as_mut_ptr().add(p * cols * 16) };
-                        for j in 0..pn {
-                            let r = pr0 + j;
-                            match &self.data {
-                                MatData::Q4K(w) => {
-                                    let stride = cols / QK_K * Q4_K_PACKED_BYTES;
-                                    let row = &w[r * stride..(r + 1) * stride];
-                                    for bi in 0..cols / QK_K {
-                                        crate::quant::dequant_q4k_block_opt(&row[bi * Q4_K_PACKED_BYTES..(bi + 1) * Q4_K_PACKED_BYTES], &mut tmp);
-                                        for kk in 0..256 {
-                                            unsafe { *pptr.add((bi * 256 + kk) * 16 + j) = tmp[kk]; }
-                                        }
-                                    }
-                                }
-                                MatData::Q6K(w) => {
-                                    let stride = cols / QK_K * Q6_K_BLOCK_BYTES;
-                                    let row = &w[r * stride..(r + 1) * stride];
-                                    for bi in 0..cols / QK_K {
-                                        crate::quant::dequant_q6k_block(&row[bi * Q6_K_BLOCK_BYTES..(bi + 1) * Q6_K_BLOCK_BYTES], &mut tmp);
-                                        for kk in 0..256 {
-                                            unsafe { *pptr.add((bi * 256 + kk) * 16 + j) = tmp[kk]; }
-                                        }
-                                    }
-                                }
-                                MatData::F32(_) => unreachable!("f32 panel path is for quantized mats"),
-                            }
-                        }
-                        if pn < 16 {
-                            // Zero lanes for rows beyond `rows` in the last
-                            // partial panel (kernel writes all 16 columns;
-                            // masked by caller via cn below for in-range
-                            // panels, but stores must not touch y beyond
-                            // `rows` in the last token row... stores for
-                            // cols >= rows in row-major [t][rows] would
-                            // corrupt the next token's row. The tile call
-                            // below uses cn=pn via separate panel calls?
-                            // We instead zero-fill here and rely on the
-                            // tile's cn parameter: see GEMM loop bounds.
-                            for kk in 0..cols {
-                                for j in pn..16 {
-                                    unsafe { *pptr.add(kk * 16 + j) = 0.0; }
-                                }
-                            }
-                        }
+                        let dst = unsafe { std::slice::from_raw_parts_mut(pptr, cols * 16) };
+                        dequant_panel16(self, pr0, pn, cols, dst);
                     }
                     // GEMM: one 16-col panel at a time.
                     for p in 0..4 {
@@ -1727,10 +2033,10 @@ impl Mat {
             && matches!(self.data, MatData::Q4K(_))
             && has_avx2()
             && std::env::var_os("BRR_NO_GEMM8X8").is_none()
-            && self.w8().is_some()
+            && self.w8_with_pool(pool).is_some()
         {
             let xq = XQuant::new_gemm8x8(x, t, self.cols, pool);
-            unsafe { matmul_q4k_gemm8x8(pool, self.w8().unwrap(), &xq.actb, &xq, t, y) };
+            unsafe { matmul_q4k_gemm8x8(pool, self.w8_with_pool(pool).unwrap(), &xq.actb, &xq, t, y) };
             return;
         }
         // Repacked W6 int8 GEMM (Q6_K): 8 rows x 4 tokens, integer dot
@@ -1749,7 +2055,7 @@ impl Mat {
         {
             let tq = t & !3;
             if tq >= 4 && tq >= gemm6_min_t() {
-                if let Some(w6) = self.w6() {
+                if let Some(w6) = self.w6_with_pool(pool) {
                     let cols = self.cols;
                     let rows = self.rows;
                     let (y1, y2) = y.split_at_mut(tq * rows);
@@ -1768,7 +2074,7 @@ impl Mat {
         if t >= self.panel_min_t()
             && matches!(self.data, MatData::Q4K(_) | MatData::Q6K(_))
             && has_avx2()
-            && self.panel().is_some()
+            && self.panel_with_pool(pool).is_some()
         {
             self.matmul_f32_prebuilt(x, t, y, pool);
             return;
@@ -1782,9 +2088,9 @@ impl Mat {
         let rows = self.rows;
         let nthreads = pool.threads().min(rows.max(1));
         let yaddr = y.as_mut_ptr() as usize;
-        // Pre-quantize activations for the int8 path.
+        // Pre-quantize activations for the int8 path (actb unused here).
         let xq = if self.need32() || self.need16() {
-            Some(XQuant::new(x, t, self.cols, self.need32(), self.need16()))
+            Some(XQuant::new_no_actb(x, t, self.cols, self.need32(), self.need16()))
         } else {
             None
         };
@@ -1827,7 +2133,7 @@ impl Mat {
                     && m.rows % 8 == 0
                     && m.cols % 256 == 0
                 {
-                    if let Some(w) = m.w8() {
+                    if let Some(w) = m.w8_with_pool(pool) {
                         elig.push((mi, w));
                     }
                 }
@@ -1862,7 +2168,7 @@ impl Mat {
         let need32 = mats.iter().any(|m| m.need32());
         let need16 = mats.iter().any(|m| m.need16());
         let xq = if need32 || need16 {
-            Some(XQuant::new(x, t, cols, need32, need16))
+            Some(XQuant::new_no_actb(x, t, cols, need32, need16))
         } else {
             None
         };
