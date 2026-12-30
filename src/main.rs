@@ -16,6 +16,7 @@ struct Common {
     model: PathBuf,
     mmproj: Option<PathBuf>,
     draft: Option<PathBuf>,
+    lookup: bool,
     prompt: Option<String>,
     system: Option<String>,
     default_system: bool,
@@ -59,6 +60,7 @@ impl Default for Common {
             model: PathBuf::new(),
             mmproj: None,
             draft: None,
+            lookup: false,
             prompt: None,
             system: None,
             default_system: false,
@@ -103,6 +105,7 @@ COMMON OPTIONS:
     --model <path>            Language model GGUF (required)
     --mmproj <path>           Vision projector GGUF (required for --image)
     --draft <path>            DSpark drafter GGUF for speculative decoding (greedy only)
+    --lookup                  Prompt-lookup speculative drafting (exact verify; greedy only)
     --prompt <text>           User prompt (chat mode) or raw text (--raw)
     --system <text>           Optional system message
     --default-system          Use Liquid's default system message
@@ -163,6 +166,7 @@ fn parse_common(args: &[String]) -> Result<Common, String> {
             "--model" | "-m" => c.model = PathBuf::from(val(&mut i)?),
             "--mmproj" => c.mmproj = Some(PathBuf::from(val(&mut i)?)),
             "--draft" => c.draft = Some(PathBuf::from(val(&mut i)?)),
+            "--lookup" => c.lookup = true,
             "--prompt" | "-p" => c.prompt = Some(val(&mut i)?),
             "--system" => c.system = Some(val(&mut i)?),
             "--default-system" => c.default_system = true,
@@ -378,62 +382,206 @@ fn draft_pmin() -> f32 {
         .unwrap_or(0.0)
 }
 
+fn lookup_requested(c: &Common) -> bool {
+    c.lookup
+        || std::env::var("BRR_LOOKUP")
+            .map(|v| v != "0" && !v.is_empty())
+            .unwrap_or(false)
+}
+
+fn lookup_max_n() -> usize {
+    std::env::var("BRR_LOOKUP_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(9)
+        .clamp(1, 16)
+}
+
+/// Prompt-lookup drafting: find the longest suffix of `history` (len>=3)
+/// that occurred earlier in `history`, and return the tokens that followed
+/// that earlier occurrence (at least 3, capped at `max_n`). Exactness is
+/// guaranteed by the caller's greedy target verification; a bad guess only
+/// costs one batched verify round (and disables lookup after repeated misses).
+fn prompt_lookup(history: &[u32], max_n: usize) -> Option<Vec<u32>> {
+    let n = history.len();
+    if n < 6 || max_n < 3 {
+        return None;
+    }
+    let max_l = 8usize.min(n - 1);
+    for l in (3..=max_l).rev() {
+        let suffix = &history[n - l..];
+        for j in (0..n - l).rev() {
+            if &history[j..j + l] == suffix {
+                let cont_end = (j + l + max_n).min(n);
+                if cont_end >= j + l + 3 {
+                    return Some(history[j + l..cont_end].to_vec());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// One speculative-decoding session: owns the target/draft borrows and the
-/// round statistics. Invariant at `step` entry: `model.pos ==
-/// draft.ctx_len() == P`, and `anchor` is the last emitted token, not yet
-/// fed to either model (its position is P).
+/// round statistics. Sources, in order: prompt-lookup (free), then the
+/// DSpark drafter when present and not early-disabled. Invariant at `step`
+/// entry: `model.pos == draft.ctx_len()` (when a drafter is present) == P,
+/// and `anchor` is the last emitted token in `history`, not yet fed to
+/// either model (its position is P).
 struct SpecGen<'a> {
     model: &'a mut Model,
-    draft: &'a mut DraftModel,
+    draft: Option<&'a mut DraftModel>,
     tap_layers: Vec<usize>,
+    lookup: bool,
     rounds: u64,
     drafted: u64,
     accepted: u64,
+    lk_rounds: u64,
+    lk_drafted: u64,
+    lk_accepted: u64,
+    ds_rounds: u64,
+    ds_drafted: u64,
+    ds_accepted: u64,
+    dspark_off: bool,
+    lookup_off: bool,
 }
 
 impl<'a> SpecGen<'a> {
-    fn new(model: &'a mut Model, draft: &'a mut DraftModel) -> Self {
-        let tap_layers = draft.config.target_layers.clone();
-        Self { model, draft, tap_layers, rounds: 0, drafted: 0, accepted: 0 }
+    fn new(model: &'a mut Model, draft: Option<&'a mut DraftModel>, lookup: bool) -> Self {
+        let tap_layers = draft
+            .as_ref()
+            .map(|d| d.config.target_layers.clone())
+            .unwrap_or_default();
+        Self {
+            model,
+            draft,
+            tap_layers,
+            lookup,
+            rounds: 0,
+            drafted: 0,
+            accepted: 0,
+            lk_rounds: 0,
+            lk_drafted: 0,
+            lk_accepted: 0,
+            ds_rounds: 0,
+            ds_drafted: 0,
+            ds_accepted: 0,
+            dspark_off: false,
+            lookup_off: false,
+        }
     }
 
-    /// One round: draft up to n tokens for `anchor` at the current
-    /// position, verify with one batched target forward, roll back to the
-    /// accepted prefix + bonus, and inject the committed taps. Returns the
-    /// token ids to emit (accepted drafts plus the bonus token; may exceed
-    /// the caller's remaining budget, which truncates).
-    fn step(&mut self, anchor: u32) -> Result<Vec<u32>, String> {
+    /// One round: draft via lookup or DSpark, verify with one batched target
+    /// forward, roll back to the accepted prefix + bonus, and inject taps.
+    /// Falls back to a single-token verify (plain decode) when no drafter
+    /// source is available/enabled. Returns tokens to emit.
+    fn step(&mut self, anchor: u32, history: &[u32]) -> Result<Vec<u32>, String> {
         let p = self.model.pos;
-        debug_assert_eq!(p, self.draft.ctx_len());
+        if let Some(d) = &self.draft {
+            debug_assert_eq!(p, d.ctx_len());
+        }
+        debug_assert_eq!(history.last(), Some(&anchor));
         let room = self.model.max_seq.saturating_sub(p + 1);
-        let nd = draft_n().min(self.draft.config.block_size).min(room);
-        if nd == 0 {
+        if room == 0 {
             return Ok(Vec::new());
         }
-        let outd = self.draft.draft(self.model.token_embd(), self.model.token_embd(), anchor, p, nd)?;
-        let pmin = draft_pmin();
-        let d = if pmin > 0.0 {
-            outd.tokens
-                .iter()
-                .zip(&outd.conf)
-                .take_while(|(_, cf)| **cf >= pmin)
-                .count()
-                .max(1)
-                .min(nd)
-        } else {
-            nd
+        let want = match &self.draft {
+            Some(d) => draft_n().min(d.config.block_size),
+            None => lookup_max_n(),
+        }
+        .min(room);
+        if want == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut draft_tokens: Option<Vec<u32>> = None;
+        let mut from_lookup = false;
+        if self.lookup && !self.lookup_off {
+            if let Some(cand) = prompt_lookup(history, want) {
+                if cand.len() >= 3 {
+                    draft_tokens = Some(cand);
+                    from_lookup = true;
+                }
+            }
+        }
+        if draft_tokens.is_none() && self.draft.is_some() && !self.dspark_off {
+            let pmin = draft_pmin();
+            let outd = {
+                let d = self.draft.as_deref_mut().unwrap();
+                d.draft(self.model.token_embd(), self.model.token_embd(), anchor, p, want, pmin)?
+            };
+            let dlen = if pmin > 0.0 {
+                outd.tokens
+                    .iter()
+                    .zip(&outd.conf)
+                    .take_while(|(_, cf)| **cf >= pmin)
+                    .count()
+                    .max(1)
+                    .min(outd.tokens.len())
+            } else {
+                outd.tokens.len()
+            };
+            draft_tokens = Some(outd.tokens[..dlen].to_vec());
+        }
+
+        let Some(draft_tokens) = draft_tokens else {
+            // Plain fallback: one-row verify keeps model/draft positions in
+            // sync (and captures taps when a drafter exists for later use).
+            let vo = self.model.forward_verify(&[anchor], &self.tap_layers);
+            let ids = vec![vo.argmax_all[0]];
+            self.rounds += 1;
+            let snap = vo.conv_snap.as_ref().expect("verify captures conv snapshot");
+            self.model.rollback_to(p + 1, snap, 1);
+            if let Some(d) = self.draft.as_deref_mut() {
+                let tw = d.tap_width();
+                d.inject(&vo.taps[..tw], p, 1)?;
+            }
+            return Ok(ids);
         };
-        self.drafted += d as u64;
-        let mut verify_in = vec![anchor];
-        verify_in.extend_from_slice(&outd.tokens[..d]);
-        let vo = self.model.forward_verify(&verify_in, &self.tap_layers);
-        let (accepted, ids) = greedy_verify(&outd.tokens[..d], &vo.argmax_all);
+
+        let dlen = draft_tokens.len();
+        self.drafted += dlen as u64;
         self.rounds += 1;
+        if from_lookup {
+            self.lk_rounds += 1;
+            self.lk_drafted += dlen as u64;
+        } else {
+            self.ds_rounds += 1;
+            self.ds_drafted += dlen as u64;
+        }
+        let mut verify_in = vec![anchor];
+        verify_in.extend_from_slice(&draft_tokens);
+        let vo = self.model.forward_verify(&verify_in, &self.tap_layers);
+        let (accepted, ids) = greedy_verify(&draft_tokens, &vo.argmax_all);
         self.accepted += accepted as u64;
+        if from_lookup {
+            self.lk_accepted += accepted as u64;
+        } else {
+            self.ds_accepted += accepted as u64;
+        }
         let snap = vo.conv_snap.as_ref().expect("verify captures conv snapshot");
         self.model.rollback_to(p + ids.len(), snap, ids.len());
-        let tw = self.draft.tap_width();
-        self.draft.inject(&vo.taps[..ids.len() * tw], p, ids.len())?;
+        if let Some(d) = self.draft.as_deref_mut() {
+            let tw = d.tap_width();
+            d.inject(&vo.taps[..ids.len() * tw], p, ids.len())?;
+        }
+        // Early-disable failing sources so a bad prompt degrades to plain
+        // decode speed instead of paying draft+verify overhead every round.
+        if !from_lookup
+            && self.ds_rounds >= 3
+            && self.ds_drafted >= 12
+            && (self.ds_accepted as f64) < 0.35 * (self.ds_drafted as f64)
+        {
+            self.dspark_off = true;
+        }
+        if from_lookup
+            && ((self.lk_rounds >= 2 && self.lk_drafted >= 6 && self.lk_accepted == 0)
+                || (self.lk_rounds >= 4
+                    && self.lk_drafted >= 8
+                    && (self.lk_accepted as f64) < 0.25 * (self.lk_drafted as f64)))
+        {
+            self.lookup_off = true;
+        }
         Ok(ids)
     }
 
@@ -443,10 +591,23 @@ impl<'a> SpecGen<'a> {
         } else {
             0.0
         };
-        format!(
+        let mut s = format!(
             "[brr] spec: rounds={} drafted={} accepted={} ({:.2} tok/round)",
             self.rounds, self.drafted, self.accepted, per_round
-        )
+        );
+        if self.lk_rounds > 0 {
+            s.push_str(&format!(
+                " lookup={}/{} ({:.2}/round{})",
+                self.lk_accepted,
+                self.lk_drafted,
+                (self.lk_accepted as f64 + self.lk_rounds as f64) / self.lk_rounds as f64,
+                if self.lookup_off { ",off" } else { "" }
+            ));
+        }
+        if self.dspark_off {
+            s.push_str(" dspark=off");
+        }
+        s
     }
 }
 
@@ -459,7 +620,12 @@ fn load_draft(c: &Common, max_seq: usize) -> Result<Option<DraftModel>, String> 
                 eprintln!("[brr] warning: --draft needs greedy sampling with --repeat-penalty 1.0; using plain decoding");
                 return Ok(None);
             }
-            Ok(Some(DraftModel::load(p, max_seq.min(4096), c.threads)?))
+            let dthreads = std::env::var("BRR_DRAFT_THREADS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(c.threads)
+                .max(1);
+            Ok(Some(DraftModel::load(p, max_seq.min(4096), dthreads)?))
         }
     }
 }
@@ -638,9 +804,12 @@ fn cmd_run(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) -> Resu
     let mut first_token_s = None;
     let mut decode_s = 0f64;
     let mut stop_reason = "length";
-    if draft_model.is_some() {
-        // Speculative (DSpark) path: first token from prefill logits, then
-        // draft/verify rounds. Greedy eligibility was checked at load.
+    let lookup_on = lookup_requested(c);
+    let spec_active = draft_model.is_some() || (lookup_on && spec_eligible(c));
+    if spec_active {
+        // Speculative path (DSpark and/or prompt-lookup): first token from
+        // prefill logits, then draft/verify rounds. Greedy eligibility was
+        // checked at load.
         let first = sampler.sample(&mut logits, &all_ids);
         if stops.contains(&first) {
             stop_reason = "stop";
@@ -650,10 +819,10 @@ fn cmd_run(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) -> Resu
             first_token_s = Some(ttft0.elapsed().as_secs_f64());
             stream_print(tok, &generated, &mut printed_len, &mut shown, c.quiet, c.json);
             let mut anchor = first;
-            let mut spec = SpecGen::new(&mut model, draft_model.as_mut().unwrap());
+            let mut spec = SpecGen::new(&mut model, draft_model.as_mut(), lookup_on);
             'spec_loop: while generated.len() < c.max_tokens {
                 let td = std::time::Instant::now();
-                let ids = spec.step(anchor)?;
+                let ids = spec.step(anchor, &all_ids)?;
                 decode_s += td.elapsed().as_secs_f64();
                 if ids.is_empty() {
                     break 'spec_loop;
@@ -801,7 +970,9 @@ fn cmd_bench(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) -> Re
         let prefill_s = tp.elapsed().as_secs_f64();
         let mut decode_s = 0f64;
         let mut reason = "length";
-        if draft_model.is_some() {
+        let lookup_on = lookup_requested(c);
+        let spec_active = draft_model.is_some() || (lookup_on && spec_eligible(c));
+        if spec_active {
             let first = sampler.sample(&mut logits, &all_ids);
             if !c.ignore_eos && stops.contains(&first) {
                 reason = "stop";
@@ -809,10 +980,10 @@ fn cmd_bench(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) -> Re
                 gen += 1;
                 all_ids.push(first);
                 let mut anchor = first;
-                let mut spec = SpecGen::new(&mut model, draft_model.as_mut().unwrap());
+                let mut spec = SpecGen::new(&mut model, draft_model.as_mut(), lookup_on);
                 'spec_bench: while gen < c.max_tokens {
                     let td = std::time::Instant::now();
-                    let ids = spec.step(anchor)?;
+                    let ids = spec.step(anchor, &all_ids)?;
                     decode_s += td.elapsed().as_secs_f64();
                     if ids.is_empty() {
                         break 'spec_bench;

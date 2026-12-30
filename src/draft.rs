@@ -627,20 +627,26 @@ impl DraftModel {
             return Ok(());
         }
 
-        // Optional per-target-layer RMSNorm before fc.
-        let mut x = taps.to_vec();
-        if let Some(fnw) = &self.fc_norm {
+        // Optional per-target-layer RMSNorm before fc. When absent (the
+        // shipped LFM3 drafter), borrow `taps` directly instead of copying
+        // what can be tens of MB on a long prefill.
+        let mut x_owned: Vec<f32>;
+        let x: &[f32] = if let Some(fnw) = &self.fc_norm {
+            x_owned = taps.to_vec();
             for r in 0..n_pos {
                 for k in 0..n_target {
                     let off = (r * n_target + k) * d;
-                    rmsnorm_inplace(&mut x[off..off + d], &fnw[k * d..(k + 1) * d], c.eps);
+                    rmsnorm_inplace(&mut x_owned[off..off + d], &fnw[k * d..(k + 1) * d], c.eps);
                 }
             }
-        }
+            &x_owned
+        } else {
+            taps
+        };
 
         // Feature fusion: fc -> enc.output_norm. g: [n_pos, d].
         let mut g = vec![0f32; n_pos * d];
-        matmul_rows(&self.fc, &x, n_pos, &mut g, &self.pool, self.fast_gemm);
+        matmul_rows(&self.fc, x, n_pos, &mut g, &self.pool, self.fast_gemm);
         for r in 0..n_pos {
             rmsnorm_inplace(&mut g[r * d..(r + 1) * d], &self.enc_norm, c.eps);
         }
@@ -687,6 +693,7 @@ impl DraftModel {
         anchor_id: u32,
         pos: usize,
         n_draft: usize,
+        pmin: f32,
     ) -> Result<DraftOutput, String> {
         let c = &self.config;
         let d = c.n_embd;
@@ -901,6 +908,13 @@ impl DraftModel {
             tokens.push(best as u32);
             conf.push(cf);
             prev = best as u32;
+            // Confidence early-stop: once a slot falls below `pmin`, further
+            // Markov matvecs (18 MB each) would only be truncated by the
+            // caller, so stop the chain here (first token is always kept,
+            // matching the caller's max(1) truncation semantics).
+            if pmin > 0.0 && cf < pmin {
+                break;
+            }
         }
         if prof {
             let t_end = t_start.elapsed();
@@ -1055,12 +1069,12 @@ mod tests {
         draft.inject(&taps, 0, 3).expect("inject 3");
         assert_eq!(draft.ctx_len(), 3);
         // Position mismatch must fail.
-        assert!(draft.draft(&token_embd, &token_embd, 42, 2, 9).is_err());
-        assert!(draft.draft(&token_embd, &token_embd, 42, 3, 10).is_err());
+        assert!(draft.draft(&token_embd, &token_embd, 42, 2, 9, 0.0).is_err());
+        assert!(draft.draft(&token_embd, &token_embd, 42, 3, 10, 0.0).is_err());
 
         // Draft block anchored at pos 3 (anchor token 42).
         let t0 = std::time::Instant::now();
-        let out_fast = draft.draft(&token_embd, &token_embd, 42, 3, 9).expect("draft fast");
+        let out_fast = draft.draft(&token_embd, &token_embd, 42, 3, 9, 0.0).expect("draft fast");
         let fast_ms = t0.elapsed().as_secs_f32() * 1e3;
         assert_eq!(out_fast.tokens.len(), 9);
         assert_eq!(out_fast.conf.len(), 9);
@@ -1078,7 +1092,7 @@ mod tests {
         );
 
         // Deterministic: a second identical pass returns identical output.
-        let out_fast2 = draft.draft(&token_embd, &token_embd, 42, 3, 9).expect("draft fast 2");
+        let out_fast2 = draft.draft(&token_embd, &token_embd, 42, 3, 9, 0.0).expect("draft fast 2");
         assert_eq!(out_fast, out_fast2);
         // Drafting must not mutate the context.
         assert_eq!(draft.ctx_len(), 3);
@@ -1086,7 +1100,7 @@ mod tests {
         // Exact f32 reference path: compare with the fast int8 path.
         draft.set_fast_gemm(false);
         let t0 = std::time::Instant::now();
-        let out_ref = draft.draft(&token_embd, &token_embd, 42, 3, 9).expect("draft ref");
+        let out_ref = draft.draft(&token_embd, &token_embd, 42, 3, 9, 0.0).expect("draft ref");
         let ref_ms = t0.elapsed().as_secs_f32() * 1e3;
         draft.set_fast_gemm(true);
         let same = out_fast.tokens.iter().zip(&out_ref.tokens).filter(|(a, b)| a == b).count();
@@ -1113,7 +1127,7 @@ mod tests {
         draft.inject(&taps3, 4, 1).expect("inject 1");
         assert_eq!(draft.ctx_len(), 5);
         assert!(draft.inject(&taps3, 0, 1).is_err(), "append-only inject");
-        let out5 = draft.draft(&token_embd, &token_embd, 7, 5, 5).expect("draft 5");
+        let out5 = draft.draft(&token_embd, &token_embd, 7, 5, 5, 0.0).expect("draft 5");
         assert_eq!(out5.tokens.len(), 5);
     }
 }
