@@ -57,6 +57,9 @@ pub struct XQuant {
     /// this layout when `t0 % 8 == 0` (always true from `matmul_rows`)
     /// and fall back to per-token tile addressing otherwise.
     pub q32_gm: Vec<i8>,
+    /// Blocked activation repack for the 8x8 GEMM kernel (built when
+    /// need32 && t>=4; 4x q32 size).
+    pub actb: ActB,
     pub s32: Vec<f32>,
     pub sum32: Vec<f32>,
     /// Per-16-group int8 activations (Q6_K), row-major `[t, cols]`.
@@ -187,6 +190,325 @@ thread_local! {
     static F32_PANEL: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Shared budget (bytes) for resident fp32 panels + W8 repacks:
+/// at most half of currently-available RAM, capped at 8 GiB.
+static EXTRA_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn extra_budget_claim(bytes: usize) -> bool {
+    let avail: u64 = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("MemAvailable:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(|kb| kb * 1024)
+        })
+        .unwrap_or(8 * 1024 * 1024 * 1024);
+    let budget = ((avail / 2) as usize).min(8 * 1024 * 1024 * 1024);
+    if EXTRA_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed) + bytes > budget {
+        EXTRA_BYTES.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+        false
+    } else {
+        true
+    }
+}
+
+struct W8 {
+    rows: usize,
+    cols: usize,
+    nb: usize,   // superblocks per row (cols/256)
+    nwt: usize,  // 8-row tiles
+    a: Vec<u8>,          // nwt*nb*8 groups*256 B
+    scale_i16: Vec<i16>, // nwt*nb*8*2 halves*16
+    wmin_dup: Vec<f32>,
+    wd_dup: Vec<f32>,    // nwt*nb*2*8: per-row superblock d, duplicated per lane pair
+}
+
+#[inline]
+fn scale_min_ints(block: &[u8]) -> ([i32; 8], [i32; 8]) {
+    // Same decoding as crate::quant::q4k_scale_min (returns f32 d*int).
+    let q = &block[4..16];
+    let mut sc = [0i32; 8];
+    let mut mn = [0i32; 8];
+    for j in 0..8 {
+        if j < 4 {
+            sc[j] = (q[j] & 63) as i32;
+            mn[j] = (q[j + 4] & 63) as i32;
+        } else {
+            sc[j] = ((q[j + 4] & 0x0f) as i32) | (((q[j - 4] >> 6) as i32) << 4);
+            mn[j] = ((q[j + 4] >> 4) as i32) | (((q[j] >> 6) as i32) << 4);
+        }
+    }
+    (sc, mn)
+}
+
+#[inline]
+fn nibble(block: &[u8], g: usize, k: usize) -> u8 {
+    // brr packed layout: group g, 16 bytes at 16+g*16; low nibble = k<16 part.
+    let b = block[16 + g * 16 + (k & 15)];
+    if k < 16 { b & 0x0f } else { b >> 4 }
+}
+
+fn build_w8(packed: &[u8], rows: usize, cols: usize, nthreads: usize) -> W8 {
+    let nb = cols / 256;
+    let nwt = rows / 8;
+    let stride = nb * 144;
+    let mut w = W8 {
+        rows,
+        cols,
+        nb,
+        nwt,
+        a: vec![0u8; nwt * nb * 8 * 256],
+        scale_i16: vec![0i16; nwt * nb * 8 * 2 * 16],
+        wmin_dup: vec![0f32; nwt * nb * 8 * 2 * 8],
+        wd_dup: vec![0f32; nwt * nb * 2 * 8],
+    };
+    let ap = w.a.as_mut_ptr() as usize;
+    let sp = w.scale_i16.as_mut_ptr() as usize;
+    let wmp = w.wmin_dup.as_mut_ptr() as usize;
+    let wdp = w.wd_dup.as_mut_ptr() as usize;
+    let pp = packed.as_ptr() as usize;
+    let nt = nthreads.min(nwt.max(1));
+    std::thread::scope(|scope| {
+        for tid in 0..nt {
+            let (w0, w1) = split_range(nwt, nt, tid);
+            scope.spawn(move || unsafe {
+                let a = ap as *mut u8;
+                let si = sp as *mut i16;
+                let wm = wmp as *mut f32;
+                let wd = wdp as *mut f32;
+                let pk = pp as *const u8;
+                for wt in w0..w1 {
+                    for b in 0..nb {
+                        for g in 0..8 {
+                            let abase = ((wt * nb + b) * 8 + g) * 256;
+                            for h in 0..2 {
+                                let sbase = (((wt * nb + b) * 8 + g) * 2 + h) * 16;
+                                for wi in 0..4 {
+                                    let r = wt * 8 + h * 4 + wi;
+                                    let block = std::slice::from_raw_parts(
+                                        pk.add(r * stride + b * 144),
+                                        144,
+                                    );
+                                    let (sci, _mni) = scale_min_ints(block);
+                                    let mnf = crate::quant::q4k_scale_min(block).1;
+                                    if g == 0 {
+                                        let dv = crate::quant::read_f16(&block[0..2]);
+                                        let dbase = ((wt * nb + b) * 2 + h) * 8 + wi * 2;
+                                        *wd.add(dbase) = dv;
+                                        *wd.add(dbase + 1) = dv;
+                                    }
+                                    for kp in 0..4 {
+                                        *si.add(sbase + wi * 4 + kp) = sci[g] as i16;
+                                    }
+                                    *wm.add(sbase / 2 + wi * 2) = mnf[g];
+                                    *wm.add(sbase / 2 + wi * 2 + 1) = mnf[g];
+                                    for c in 0..4 {
+                                        for kk in 0..8 {
+                                            *a.add(abase + c * 64 + h * 32 + wi * 8 + kk) =
+                                                nibble(block, g, c * 8 + kk);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    w
+}
+
+#[derive(Default)]
+struct ActB {
+    t: usize,
+    cols: usize,
+    ng: usize,
+    ntt: usize, // 4-token tiles
+    b: Vec<i8>, // [ttile][g][c][tok][32B repeated chunk]
+}
+
+fn build_actb(xq: &XQuant, t: usize, cols: usize) -> ActB {
+    let ng = cols / 32;
+    let ntt = (t + 3) / 4;
+    let mut b = vec![0i8; ntt * ng * 4 * 4 * 32];
+    for tt in 0..ntt {
+        for g in 0..ng {
+            for c in 0..4 {
+                for tok in 0..4 {
+                    let token = tt * 4 + tok;
+                    let dst = (((tt * ng + g) * 4 + c) * 4 + tok) * 32;
+                    if token < t {
+                        let src = &xq.q32[token * cols + g * 32 + c * 8..token * cols + g * 32 + c * 8 + 8];
+                        for rep in 0..4 {
+                            b[dst + rep * 8..dst + rep * 8 + 8].copy_from_slice(src);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ActB { t, cols, ng, ntt, b }
+}
+
+// ---------------------------------------------------------------- kernel
+
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn tile_8x4<const NT: usize, const SEQ: bool>(
+    w: &W8,
+    act: &ActB,
+    xq: &XQuant,
+    y: *mut f32,
+    wt: usize,
+    token0: usize,
+) {
+    // token0 must be 4-aligned w.r.t. ActB tile when NT==4; for NT==2 it may
+    // be ttile*4 or ttile*4+2.
+    let rows = w.rows;
+    let nb = w.nb;
+    let ng = act.ng;
+    let tt = token0 / 4;
+    let tok_off = token0 % 4;
+    let mut acc = [_mm256_setzero_ps(); 16];
+    let a_wt = w.a.as_ptr().add(wt * nb * 8 * 256);
+    let si_wt = w.scale_i16.as_ptr().add(wt * nb * 8 * 2 * 16);
+    let wm_wt = w.wmin_dup.as_ptr().add(wt * nb * 8 * 2 * 8);
+    let wd_wt = w.wd_dup.as_ptr().add(wt * nb * 2 * 8);
+    let b_base_all = act.b.as_ptr();
+
+    for b in 0..nb {
+        let dvd = [
+            _mm256_loadu_ps(wd_wt.add(b * 16)),
+            _mm256_loadu_ps(wd_wt.add(b * 16 + 8)),
+        ];
+        for g in 0..8 {
+            let grp = b * 8 + g; // 32-group index
+            let a_grp = a_wt.add((b * 8 + g) * 256);
+                    if SEQ {
+                // One weight half at a time (fewer live epi16 accumulators).
+                for h in 0..2 {
+                    let mut e = [_mm256_setzero_si256(); 16];
+                    for c in 0..4 {
+                        let av = _mm256_loadu_si256(a_grp.add(c * 64 + h * 32) as *const __m256i);
+                        for i in 0..NT {
+                            let bv = _mm256_loadu_si256(
+                                b_base_all.add((((tt + (tok_off + i) / 4) * ng + grp) * 512 + ((tok_off + i) % 4) * 32 + c * 128)) as *const __m256i
+                            );
+                            let p = _mm256_maddubs_epi16(av, bv);
+                            if c == 0 {
+                                e[i] = p;
+                            } else {
+                                e[i] = _mm256_add_epi16(e[i], p);
+                            }
+                        }
+                    }
+                    let si = _mm256_loadu_si256(
+                        si_wt.add(((b * 8 + g) * 2 + h) * 16) as *const __m256i
+                    );
+                    let wsv = _mm256_loadu_ps(wd_wt.add(b * 16 + h * 8));
+                    let wmv = _mm256_loadu_ps(wm_wt.add(((b * 8 + g) * 2 + h) * 8));
+                    for i in 0..NT {
+                        let m = _mm256_madd_epi16(e[i], si);
+                        let s = _mm256_add_epi32(m, _mm256_shuffle_epi32::<0xB1>(m));
+                        let xs = *xq.s32.get_unchecked((token0 + i) * ng + grp);
+                        let xsum = *xq.sum32.get_unchecked((token0 + i) * ng + grp);
+                        let a = acc.get_unchecked_mut(i * 2 + h);
+                        *a = _mm256_fmadd_ps(
+                            _mm256_cvtepi32_ps(s),
+                            _mm256_mul_ps(wsv, _mm256_set1_ps(xs)),
+                            *a,
+                        );
+                        *a = _mm256_fnmadd_ps(wmv, _mm256_set1_ps(xsum), *a);
+                    }
+                }
+            } else {
+                let mut e = [_mm256_setzero_si256(); 16];
+                for c in 0..4 {
+                    let alo = _mm256_loadu_si256(a_grp.add(c * 64) as *const __m256i);
+                    let ahi = _mm256_loadu_si256(a_grp.add(c * 64 + 32) as *const __m256i);
+                    for i in 0..NT {
+                        let bv = _mm256_loadu_si256(b_base_all.add((((tt + (tok_off + i) / 4) * ng + grp) * 512 + ((tok_off + i) % 4) * 32 + c * 128)) as *const __m256i);
+                        let p0 = _mm256_maddubs_epi16(alo, bv);
+                        let p1 = _mm256_maddubs_epi16(ahi, bv);
+                        if c == 0 {
+                            e[i * 2] = p0;
+                            e[i * 2 + 1] = p1;
+                        } else {
+                            e[i * 2] = _mm256_add_epi16(e[i * 2], p0);
+                            e[i * 2 + 1] = _mm256_add_epi16(e[i * 2 + 1], p1);
+                        }
+                    }
+                }
+                for h in 0..2 {
+                    let si = _mm256_loadu_si256(
+                        si_wt.add(((b * 8 + g) * 2 + h) * 16) as *const __m256i
+                    );
+                    let wsv = dvd[h];
+                    let wmv = _mm256_loadu_ps(wm_wt.add(((b * 8 + g) * 2 + h) * 8));
+                    for i in 0..NT {
+                        let m = _mm256_madd_epi16(e[i * 2 + h], si);
+                        let s = _mm256_add_epi32(m, _mm256_shuffle_epi32::<0xB1>(m));
+                        let xs = *xq.s32.get_unchecked((token0 + i) * ng + grp);
+                        let xsum = *xq.sum32.get_unchecked((token0 + i) * ng + grp);
+                        let a = acc.get_unchecked_mut(i * 2 + h);
+                        *a = _mm256_fmadd_ps(
+                            _mm256_cvtepi32_ps(s),
+                            _mm256_mul_ps(wsv, _mm256_set1_ps(xs)),
+                            *a,
+                        );
+                        *a = _mm256_fnmadd_ps(wmv, _mm256_set1_ps(xsum), *a);
+                    }
+                }
+            }
+        }
+    }
+    // acc lanes are duplicated per weight: [w,w,w,w] pairs -> take even lanes.
+    let mut tmp = [0f32; 8];
+    for i in 0..NT {
+        let tok = token0 + i;
+        for h in 0..2 {
+            _mm256_storeu_ps(tmp.as_mut_ptr(), acc[i * 2 + h]);
+            for wi in 0..4 {
+                *y.add(tok * rows + wt * 8 + h * 4 + wi) = tmp[wi * 2];
+            }
+        }
+    }
+}
+
+
+/// Batched GEMM dispatch (NT=4 instantiation measured fastest).
+/// Requires t % 4 == 0, rows % 8 == 0, cols % 256 == 0 (gate in caller).
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn matmul_q4k_gemm8x8(pool: &Pool, w: &W8, act: &ActB, xq: &XQuant, t: usize, y: &mut [f32]) {
+    let nt = pool.threads().min(w.nwt.max(1));
+    let yaddr = y.as_mut_ptr() as usize;
+    let waddr = w as *const W8 as usize;
+    let actaddr = act as *const ActB as usize;
+    let xaddr = xq as *const XQuant as usize;
+    pool.run(|idx| {
+        if idx >= nt { return; }
+        let (w0, w1) = split_range(w.nwt, nt, idx);
+        let w = &*(waddr as *const W8);
+        let act = &*(actaddr as *const ActB);
+        let xq = &*(xaddr as *const XQuant);
+        let yp = yaddr as *mut f32;
+        // 64-row panels (8 tiles): weights panel stays in L2 across token tiles.
+        let mut pstart = w0;
+        while pstart < w1 {
+            let pend = (pstart + 8).min(w1);
+            for tt in 0..act.ntt {
+                for wt in pstart..pend {
+                    tile_8x4::<4, false>(w, act, xq, yp, wt, tt * 4);
+                }
+            }
+            pstart = pend;
+        }
+    });
+}
+
 impl XQuant {
     pub fn new(x: &[f32], t: usize, cols: usize, need32: bool, need16: bool) -> Self {
         let mut out = XQuant {
@@ -194,6 +516,7 @@ impl XQuant {
             cols,
             q32: Vec::new(),
             q32_gm: Vec::new(),
+            actb: ActB::default(),
             s32: Vec::new(),
             sum32: Vec::new(),
             q16: Vec::new(),
@@ -212,6 +535,9 @@ impl XQuant {
             quantize_groups(x, t, out.tpad, cols, 32, &mut out.q32, &mut out.s32, &mut out.sum32);
             if t > 1 {
                 out.q32_gm = group_major_q32(&out.q32, t, out.tpad, cols);
+            }
+            if t >= 4 {
+                out.actb = build_actb(&out, t, cols);
             }
             if t > 1 {
                 out.s32_g = group_major(&out.s32, cols / 32, t, out.tpad);
@@ -261,6 +587,8 @@ pub struct Mat {
     /// GEMMs (built once on first large-t use; ~4 bytes/weight). None when
     /// panels are disabled/unavailable.
     panel: std::sync::OnceLock<Option<Vec<f32>>>,
+    /// Lazily-built 8x8-blocked int8 weight repack for the GEMM kernel.
+    w8: std::sync::OnceLock<Option<W8>>,
 }
 
 
@@ -281,7 +609,7 @@ impl Mat {
     pub fn from_f32(rows: usize, cols: usize, data: Vec<f32>) -> Self {
         assert_eq!(rows * cols, data.len());
         hugepage_hint(data.as_ptr() as *const u8, data.len() * 4);
-        Self { rows, cols, data: MatData::F32(data) , panel: std::sync::OnceLock::new() }
+        Self { rows, cols, data: MatData::F32(data) , panel: std::sync::OnceLock::new(), w8: std::sync::OnceLock::new() }
     }
     /// `raw` is native GGUF Q4_K bytes; repacked to the interleaved layout.
     pub fn from_q4k_raw(rows: usize, cols: usize, raw: &[u8]) -> Self {
@@ -295,21 +623,21 @@ impl Mat {
         assert_eq!(raw.len(), rows * cols / QK_K * Q4_K_BLOCK_BYTES);
         let packed = repack_q4k_nt(raw, nthreads);
         hugepage_hint(packed.as_ptr(), packed.len());
-        Self { rows, cols, data: MatData::Q4K(packed) , panel: std::sync::OnceLock::new() }
+        Self { rows, cols, data: MatData::Q4K(packed) , panel: std::sync::OnceLock::new(), w8: std::sync::OnceLock::new() }
     }
     pub fn from_q6k_raw(rows: usize, cols: usize, raw: &[u8]) -> Self {
         assert_eq!(cols % QK_K, 0);
         assert_eq!(raw.len(), rows * cols / QK_K * Q6_K_BLOCK_BYTES);
         let v = raw.to_vec();
         hugepage_hint(v.as_ptr(), v.len());
-        Self { rows, cols, data: MatData::Q6K(v) , panel: std::sync::OnceLock::new() }
+        Self { rows, cols, data: MatData::Q6K(v) , panel: std::sync::OnceLock::new(), w8: std::sync::OnceLock::new() }
     }
     /// Build a Q4_K matrix from an already-packed f32 quantization.
     pub fn from_q4k_quantized(rows: usize, cols: usize, packed: Vec<u8>) -> Self {
         assert_eq!(cols % QK_K, 0);
         assert_eq!(packed.len(), rows * cols / QK_K * Q4_K_PACKED_BYTES);
         hugepage_hint(packed.as_ptr(), packed.len());
-        Self { rows, cols, data: MatData::Q4K(packed) , panel: std::sync::OnceLock::new() }
+        Self { rows, cols, data: MatData::Q4K(packed) , panel: std::sync::OnceLock::new(), w8: std::sync::OnceLock::new() }
     }
 
     fn need32(&self) -> bool {
@@ -424,29 +752,34 @@ impl Mat {
     /// this matrix: `[panel16][k][16]` f32, 4 bytes per weight. Returns
     /// None when panels are disabled (BRR_NO_PANELS) or the global panel
     /// memory budget (8 GiB) would be exceeded.
+    /// Lazily-built 8x8-repacked int8 weights for the GEMM8X8 kernel.
+    pub fn w8(&self) -> Option<&W8> {
+        self.w8
+            .get_or_init(|| {
+                if std::env::var_os("BRR_NO_PANELS").is_some() {
+                    return None;
+                }
+                let MatData::Q4K(packed) = &self.data else {
+                    return None;
+                };
+                let bytes = (self.rows / 8) * (self.cols / 256) * (8 * 256 + 8 * 2 * 16 * 2 + 8 * 2 * 8 * 4 + 2 * 8 * 4);
+                if !extra_budget_claim(bytes) {
+                    return None;
+                }
+                let nt = crate::pool::physical_cores().min(8).max(1);
+                Some(build_w8(packed, self.rows, self.cols, nt))
+            })
+            .as_ref()
+    }
+
     pub fn panel(&self) -> Option<&[f32]> {
         self.panel
             .get_or_init(|| {
                 if std::env::var_os("BRR_NO_PANELS").is_some() {
                     return None;
                 }
-                static PANEL_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
                 let bytes = self.rows * self.cols * 4;
-                // Budget: at most half of currently-available RAM (min 8 GiB cap),
-                // so machines with little free memory skip panels and use int8.
-                let avail: u64 = std::fs::read_to_string("/proc/meminfo")
-                    .ok()
-                    .and_then(|s| {
-                        s.lines()
-                            .find(|l| l.starts_with("MemAvailable:"))
-                            .and_then(|l| l.split_whitespace().nth(1))
-                            .and_then(|v| v.parse::<u64>().ok())
-                            .map(|kb| kb * 1024)
-                    })
-                    .unwrap_or(8 * 1024 * 1024 * 1024);
-                let budget = ((avail / 2) as usize).min(8 * 1024 * 1024 * 1024);
-                if PANEL_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed) + bytes > budget {
-                    PANEL_BYTES.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+                if !extra_budget_claim(bytes) {
                     return None;
                 }
                 let panels = self.rows.div_ceil(16);
@@ -683,6 +1016,21 @@ impl Mat {
         assert_eq!(y.len(), t * self.rows);
         if t == 1 {
             self.matvec(x, y, pool);
+            return;
+        }
+        // 8x8-repacked int8 GEMM (Q4_K, t>=16): epi16 accumulation across
+        // sub-blocks, activation vectors reused across 8 weight rows.
+        if t >= 256
+            && t % 4 == 0
+            && self.rows % 8 == 0
+            && self.cols % 256 == 0
+            && matches!(self.data, MatData::Q4K(_))
+            && has_avx2()
+            && std::env::var_os("BRR_NO_GEMM8X8").is_none()
+            && self.w8().is_some()
+        {
+            let xq = XQuant::new(x, t, self.cols, true, false);
+            unsafe { matmul_q4k_gemm8x8(pool, self.w8().unwrap(), &xq.actb, &xq, t, y) };
             return;
         }
         // Large-t prefill/verify batches: resident fp32 panel GEMM when
@@ -2612,11 +2960,61 @@ mod tests {
 
 
 
+
+    #[test]
+    fn gemm8x8_matches_single_token() {
+        if !has_avx2() {
+            return;
+        }
+        let mut st = 0x77aa55u64;
+        let mut rnd = move || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((st >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        };
+        for &(rows, cols, t) in &[(16usize, 256usize, 8usize), (64, 512, 16), (128, 2048, 64)] {
+            let mut data = Vec::new();
+            for _ in 0..rows {
+                let mut fr = vec![0f32; cols];
+                for v in fr.iter_mut() {
+                    *v = rnd() * 0.1;
+                }
+                data.extend_from_slice(&crate::quant::quantize_q4k_row(&fr));
+            }
+            let mat = Mat::from_q4k_quantized(rows, cols, data);
+            let mut x = vec![0f32; t * cols];
+            for v in x.iter_mut() {
+                *v = rnd();
+            }
+            let pool = Pool::new(4);
+            let mut y = vec![0f32; t * rows];
+            mat.matmul(&x, t, &mut y, &pool);
+            // Reference via single-token int8 dots (same quantized
+            // activations as the 8x8 kernel).
+            let xq = XQuant::new(&x, t, cols, true, false);
+            let MatData::Q4K(w) = &mat.data else { unreachable!() };
+            let stride = cols / QK_K * Q4_K_PACKED_BYTES;
+            for r in 0..rows {
+                let row = &w[r * stride..(r + 1) * stride];
+                for tt in 0..t {
+                    let want = dot_q4k_row_q8(row, &xq, tt);
+                    let got = y[tt * rows + r];
+                    assert!(
+                        (got - want).abs() <= 1e-3 + 1e-4 * want.abs(),
+                        "gemm8x8 rows={rows} cols={cols} t={t} r={r} tt={tt} got {got} want {want}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn f32_panel_matmul_matches_dequant_dot() {
         if !has_avx2() {
             return;
         }
+        // Exercise the panel path specifically (gemm8x8 would otherwise
+        // take this t=256 Q4 case and use int8-quantized activations).
+        std::env::set_var("BRR_NO_GEMM8X8", "1");
         let mut st = 0xc0ffeeu64;
         let mut rnd = move || {
             st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
