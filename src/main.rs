@@ -3,7 +3,7 @@
 use brr::chat::{self, ChatMessage, ChatOptions};
 use brr::draft::{greedy_verify, DraftModel};
 use brr::image::{self, RgbImage};
-use brr::model::{Config, Model};
+use brr::model::{Config, Model, SeqState};
 use brr::sampler::{Sampler, SamplerConfig};
 use brr::tokenizer::Tokenizer;
 use brr::vision::{VisionEncoder, VisionImage};
@@ -43,6 +43,7 @@ struct Common {
     runs: usize,
     warmup: usize,
     bench_tokens: Option<usize>,
+    seqs: usize,
     ignore_eos: bool,
 }
 
@@ -87,6 +88,7 @@ impl Default for Common {
             runs: 1,
             warmup: 0,
             bench_tokens: None,
+            seqs: 8,
             ignore_eos: false,
         }
     }
@@ -99,6 +101,7 @@ fn usage() {
 USAGE:
     brr run   --model <gguf> [options]      Chat / raw completion
     brr bench --model <gguf> [options]      Prefill + decode throughput benchmark
+    brr bench-batch --model <gguf> [options]  Concurrent-sequence batched decode throughput (--seqs N)
     brr info  --model <gguf> [--mmproj <mmproj.gguf>]
 
 COMMON OPTIONS:
@@ -135,6 +138,7 @@ BENCH OPTIONS (brr bench):
     --runs <n>                Timed runs (default 1)
     --warmup <n>              Warmup runs (default 0)
     --tokens <n>              Synthetic prompt of about n tokens instead of --prompt
+    --seqs <n>                Concurrent sequences for bench-batch (default 8)
     --greedy / --temp ...     Sampling options apply
 "#
     );
@@ -207,6 +211,7 @@ fn parse_common(args: &[String]) -> Result<Common, String> {
             "--runs" => c.runs = val(&mut i)?.parse().map_err(|_| "bad --runs")?,
             "--warmup" => c.warmup = val(&mut i)?.parse().map_err(|_| "bad --warmup")?,
             "--tokens" => c.bench_tokens = Some(val(&mut i)?.parse().map_err(|_| "bad --tokens")?),
+            "--seqs" => c.seqs = val(&mut i)?.parse().map_err(|_| "bad --seqs")?,
             "--ignore-eos" => c.ignore_eos = true,
             "--help" | "-h" => {
                 usage();
@@ -954,6 +959,90 @@ fn synthetic_chat_tokens(tok: &Tokenizer, target: usize, think: bool) -> Vec<u32
     ids
 }
 
+/// Concurrent-sequence decode throughput: prefill one prompt with the
+/// single-sequence path, clone its KV/conv state per sequence, then run
+/// batched decode steps (one weight stream per step for all sequences).
+/// Greedy only; sequences start identical (throughput measurement).
+fn cmd_bench_batch(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, String>>, encoder: Option<&VisionEncoder>) -> Result<(), String> {
+    let overlap = std::env::var_os("BRR_NO_OVERLAP").is_none();
+    let lm_path = c.model.clone();
+    let load_threads = c.threads;
+    let load0 = std::time::Instant::now();
+    let weights_handle = if overlap {
+        let p = lm_path.clone();
+        Some(std::thread::spawn(move || Model::load_weights(&p, load_threads)))
+    } else {
+        None
+    };
+    let tok = tok_handle.join().map_err(|_| "tokenizer thread panicked".to_string())??;
+    let pinfo = if let Some(n) = c.bench_tokens {
+        let ids = synthetic_chat_tokens(&tok, n, c.think);
+        PromptInfo { prompt_ids: ids, image_features: Vec::new(), num_image_tokens: 0, image_sizes: Vec::new() }
+    } else {
+        build_prompt(c, &tok, encoder)?
+    };
+    if pinfo.prompt_ids.is_empty() {
+        return Err("empty prompt".into());
+    }
+    let need_ctx = pinfo.prompt_ids.len() + c.max_tokens + 8;
+    let max_seq = c.ctx.unwrap_or(0).max(need_ctx);
+    let mut model = match weights_handle {
+        Some(h) => h.join().map_err(|_| "model load thread panicked".to_string())??,
+        None => Model::load_weights(&lm_path, c.threads)?,
+    };
+    model.init_cache(max_seq);
+    let load_s = load0.elapsed().as_secs_f64();
+    if !c.greedy && c.temperature > 0.0 {
+        eprintln!("[brr] bench-batch: forcing greedy decoding for throughput measurement");
+    }
+    let emb = build_embeddings(&model, &pinfo, &tok);
+    let tp = std::time::Instant::now();
+    let logits = model.forward_embeddings(&emb, pinfo.prompt_ids.len());
+    let prefill_s = tp.elapsed().as_secs_f64();
+    let nseqs = c.seqs.max(1);
+    let mut seqs: Vec<SeqState> = (0..nseqs).map(|_| SeqState::clone_from_model(&model)).collect();
+    let vocab = model.config.vocab;
+    let first = brr::sampler::argmax(&logits);
+    let mut tokens_b = vec![first; nseqs];
+    let mut gen_per_seq = 1usize; // first token from prefill logits
+    let mut decode_s = 0f64;
+    while gen_per_seq < c.max_tokens {
+        let td = std::time::Instant::now();
+        let logits_all = model.forward_batch_step(&mut seqs, &tokens_b);
+        decode_s += td.elapsed().as_secs_f64();
+        for (b, row) in logits_all.chunks_exact(vocab).enumerate() {
+            tokens_b[b] = brr::sampler::argmax(row);
+        }
+        gen_per_seq += 1;
+    }
+    let steps = gen_per_seq.saturating_sub(1) as f64;
+    let agg_tps = if decode_s > 0.0 { nseqs as f64 * steps / decode_s } else { 0.0 };
+    let per_seq_tps = agg_tps / nseqs as f64;
+    if c.json {
+        println!(
+            "{{\"prompt_tokens\":{},\"seqs\":{},\"max_tokens\":{},\"threads\":{},\"load_seconds\":{:.6},\"prefill_seconds\":{:.6},\"prefill_tokens_per_second\":{:.3},\"decode_seconds\":{:.6},\"aggregate_decode_tokens_per_second\":{:.3},\"per_seq_decode_tokens_per_second\":{:.3}}}",
+            pinfo.prompt_ids.len(),
+            nseqs,
+            c.max_tokens,
+            c.threads,
+            load_s,
+            prefill_s,
+            pinfo.prompt_ids.len() as f64 / prefill_s.max(1e-9),
+            decode_s,
+            agg_tps,
+            per_seq_tps
+        );
+    } else {
+        println!("brr bench-batch: prompt {} tokens, seqs {}, max_new {}, threads {}, load {:.2}s", pinfo.prompt_ids.len(), nseqs, c.max_tokens, c.threads, load_s);
+        println!("  prefill {:.3}s ({:.1} tok/s)", prefill_s, pinfo.prompt_ids.len() as f64 / prefill_s.max(1e-9));
+        println!(
+            "  decode {} steps in {:.3}s: aggregate {:.1} tok/s ({:.2} tok/s per seq)",
+            steps as usize, decode_s, agg_tps, per_seq_tps
+        );
+    }
+    Ok(())
+}
+
 fn cmd_bench(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, String>>, encoder: Option<&VisionEncoder>) -> Result<(), String> {
     // Overlap weight loading with tokenizer parsing (see cmd_run).
     let overlap = std::env::var_os("BRR_NO_OVERLAP").is_none();
@@ -1174,6 +1263,7 @@ fn main() {
                 cmd_run(&c, tok_handle, encoder.as_ref())
             }
             "bench" => cmd_bench(&c, tok_handle, encoder.as_ref()),
+            "bench-batch" => cmd_bench_batch(&c, tok_handle, encoder.as_ref()),
             other => Err(format!("unknown command '{other}' (try --help)")),
         }
     };

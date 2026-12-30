@@ -157,15 +157,54 @@ struct Layer {
 }
 
 /// KV cache for one attention layer. `k`/`v` are `[kv_head][cap][head_dim]`.
+#[derive(Clone)]
 struct KvCache {
     k: Vec<f32>,
     v: Vec<f32>,
     cap: usize,
 }
 
+#[derive(Clone)]
 struct ConvState {
     /// `[K-1][D]`, oldest first.
     hist: Vec<f32>,
+}
+
+/// Per-sequence state for batched decoding: independent KV caches and
+/// short-conv histories so many sequences can share one batched forward
+/// (weights streamed once per step for the whole batch).
+pub struct SeqState {
+    kv: Vec<Option<KvCache>>,
+    conv: Vec<Option<ConvState>>,
+    pub pos: usize,
+}
+
+impl SeqState {
+    /// Deep-copy the model's current single-sequence cache state.
+    pub fn clone_from_model(model: &Model) -> Self {
+        Self { kv: model.kv.clone(), conv: model.conv_states.clone(), pos: model.pos }
+    }
+    /// Fresh empty caches sized for `max_seq` positions (see init_cache).
+    pub fn new_empty(model: &Model, max_seq: usize) -> Self {
+        let d = model.config.n_embd;
+        let hd = model.config.head_dim;
+        let mut kv = Vec::with_capacity(model.config.n_layer);
+        let mut conv = Vec::with_capacity(model.config.n_layer);
+        for i in 0..model.config.n_layer {
+            match model.config.layer_kinds[i] {
+                LayerKind::Conv => {
+                    kv.push(None);
+                    conv.push(Some(ConvState { hist: vec![0f32; (model.config.l_cache - 1) * d] }));
+                }
+                k => {
+                    let cap = if k == LayerKind::Sliding { model.config.sliding_window } else { max_seq };
+                    kv.push(Some(KvCache { k: vec![0f32; model.config.n_head_kv * cap * hd], v: vec![0f32; model.config.n_head_kv * cap * hd], cap }));
+                    conv.push(None);
+                }
+            }
+        }
+        Self { kv, conv, pos: 0 }
+    }
 }
 
 /// Short-conv state captured during a speculative verify forward, for
@@ -1295,6 +1334,287 @@ impl Model {
     }
 
     /// Decode a single token id; returns logits of that position.
+    /// One batched decode step: every sequence in `seqs` advances by one
+    /// token (`tokens[b]` is sequence b's token at its current position).
+    /// All weight matrices are streamed once for the whole batch (the
+    /// multi-token GEMM kernels do the work), so aggregate throughput
+    /// scales with batch size until the GEMMs become compute-bound.
+    /// Returns logits `[B, vocab]`; each sequence's `pos` advances by 1.
+    pub fn forward_batch_step(&mut self, seqs: &mut [SeqState], tokens: &[u32]) -> Vec<f32> {
+        let bsz = seqs.len();
+        assert_eq!(tokens.len(), bsz);
+        assert!(bsz > 0);
+        let d = self.config.n_embd;
+        // Take scratch buffers out (same pattern as forward_embeddings_ex).
+        let ws = std::mem::take(&mut self.ws);
+        let ForwardWs {
+            cur: cur_v,
+            h: h_v,
+            op_out: op_out_v,
+            bcx: bcx_v,
+            y: y_v,
+            q: q_v,
+            k: k_v,
+            v: v_v,
+            gate: gate_v,
+            attn_out: attn_out_v,
+            tmp: tmp_v,
+            h2: h2_v,
+            gate_f: gate_f_v,
+            up_f: up_f_v,
+            down: down_v,
+            tmp2: tmp2_v,
+            taps: taps_v,
+            hall: hall_v,
+            logits_all: logits_all_v,
+            gated: gated_v,
+            conv_out: conv_out_v,
+        } = ws;
+        let mut cur_v = cur_v;
+        let mut h_v = h_v;
+        let mut op_out_v = op_out_v;
+        let mut bcx_v = bcx_v;
+        let mut y_v = y_v;
+        let mut q_v = q_v;
+        let mut k_v = k_v;
+        let mut v_v = v_v;
+        let mut gate_v = gate_v;
+        let mut attn_out_v = attn_out_v;
+        let mut tmp_v = tmp_v;
+        let mut h2_v = h2_v;
+        let mut gate_f_v = gate_f_v;
+        let mut up_f_v = up_f_v;
+        let mut down_v = down_v;
+        let mut tmp2_v = tmp2_v;
+        let mut hall_v = hall_v;
+        let mut logits_all_v = logits_all_v;
+        let mut gated_v = gated_v;
+        let mut conv_out_v = conv_out_v;
+        ensure_len(&mut cur_v, bsz * d);
+        for (b, &tok) in tokens.iter().enumerate() {
+            self.embed_token(tok, &mut cur_v[b * d..(b + 1) * d]);
+        }
+        let cur: &mut [f32] = &mut cur_v[..bsz * d];
+        let positions: Vec<usize> = seqs.iter().map(|s| s.pos).collect();
+        for li in 0..self.config.n_layer {
+            let layer = &self.layers[li];
+            ensure_len(&mut h_v, bsz * d);
+            let h: &mut [f32] = &mut h_v[..bsz * d];
+            rmsnorm_rows_par(cur, bsz, d, &layer.attn_norm, self.config.eps, &mut *h, &self.pool);
+            ensure_len(&mut op_out_v, bsz * d);
+            let op_out: &mut [f32] = &mut op_out_v[..bsz * d];
+            match &layer.op {
+                OpWeights::Conv(cw) => {
+                    ensure_len(&mut bcx_v, bsz * 3 * d);
+                    let bcx: &mut [f32] = &mut bcx_v[..bsz * 3 * d];
+                    cw.in_proj.matmul(h, bsz, &mut *bcx, &self.pool);
+                    ensure_len(&mut y_v, bsz * d);
+                    let y: &mut [f32] = &mut y_v[..bsz * d];
+                    let ksize = self.config.l_cache;
+                    let km1 = ksize - 1;
+                    ensure_len(&mut gated_v, d);
+                    ensure_len(&mut conv_out_v, d);
+                    for b in 0..bsz {
+                        let row = &bcx[b * 3 * d..(b + 1) * 3 * d];
+                        let (bb, cc, xx) = (&row[0..d], &row[d..2 * d], &row[2 * d..3 * d]);
+                        let gated: &mut [f32] = &mut gated_v[..d];
+                        for j in 0..d {
+                            gated[j] = bb[j] * xx[j];
+                        }
+                        let state = seqs[b].conv[li].as_mut().unwrap();
+                        let conv_out: &mut [f32] = &mut conv_out_v[..d];
+                        conv_depthwise(&state.hist, gated, &cw.conv_w, d, ksize, &mut *conv_out);
+                        let ydst = &mut y[b * d..(b + 1) * d];
+                        for j in 0..d {
+                            ydst[j] = cc[j] * conv_out[j];
+                        }
+                        state.hist.copy_within(d..km1 * d, 0);
+                        state.hist[(km1 - 1) * d..].copy_from_slice(gated);
+                    }
+                    cw.out_proj.matmul(&*y, bsz, &mut *op_out, &self.pool);
+                }
+                OpWeights::Attn(aw) => {
+                    let nq = self.config.n_head * self.config.head_dim;
+                    let nkv = self.config.n_head_kv * self.config.head_dim;
+                    let hd = self.config.head_dim;
+                    ensure_len(&mut q_v, bsz * nq);
+                    ensure_len(&mut k_v, bsz * nkv);
+                    ensure_len(&mut v_v, bsz * nkv);
+                    ensure_len(&mut gate_v, bsz * self.config.n_head);
+                    let q: &mut [f32] = &mut q_v[..bsz * nq];
+                    let k: &mut [f32] = &mut k_v[..bsz * nkv];
+                    let v: &mut [f32] = &mut v_v[..bsz * nkv];
+                    let gate: &mut [f32] = &mut gate_v[..bsz * self.config.n_head];
+                    Mat::matmul_many(
+                        &[&aw.q_proj, &aw.k_proj, &aw.v_proj, &aw.gate_proj],
+                        h,
+                        bsz,
+                        &mut [&mut q[..], &mut k[..], &mut v[..], &mut gate[..]],
+                        &self.pool,
+                    );
+                    let sliding = layer.kind == LayerKind::Sliding;
+                    let inv = if sliding { &self.inv_freq_swa } else { &self.inv_freq_full };
+                    let nrot = if sliding { 64 } else { 32 };
+                    let win = self.config.sliding_window;
+                    let mut cos = [0f32; 64];
+                    let mut sin = [0f32; 64];
+                    // Pass 1: per-seq Q/K norm + RoPE, append K/V to each seq cache.
+                    for b in 0..bsz {
+                        let p = positions[b];
+                        for i in 0..nrot {
+                            let a = p as f32 * inv[i];
+                            cos[i] = a.cos();
+                            sin[i] = a.sin();
+                        }
+                        for hh in 0..self.config.n_head {
+                            let qh = &mut q[b * nq + hh * hd..b * nq + (hh + 1) * hd];
+                            rmsnorm_vec_inplace(qh, &aw.q_norm, self.config.eps);
+                            apply_rope(qh, &cos, &sin, nrot, hd);
+                        }
+                        let cache = seqs[b].kv[li].as_mut().unwrap();
+                        let cap = cache.cap;
+                        let slot = if sliding { p % cap } else { p };
+                        assert!(slot < cap, "batch seq context overflow at pos {p} cap {cap}");
+                        for hh in 0..self.config.n_head_kv {
+                            let kh = &mut k[b * nkv + hh * hd..b * nkv + (hh + 1) * hd];
+                            rmsnorm_vec_inplace(kh, &aw.k_norm, self.config.eps);
+                            apply_rope(kh, &cos, &sin, nrot, hd);
+                            let kdst = (hh * cap + slot) * hd;
+                            cache.k[kdst..kdst + hd].copy_from_slice(kh);
+                            let vsrc = &v[b * nkv + hh * hd..b * nkv + (hh + 1) * hd];
+                            cache.v[kdst..kdst + hd].copy_from_slice(vsrc);
+                        }
+                    }
+                    // Pass 2: attention parallel over (seq, head) tasks.
+                    ensure_len(&mut attn_out_v, bsz * d);
+                    let attn_out: &mut [f32] = &mut attn_out_v[..bsz * d];
+                    {
+                        let nheads = self.config.n_head;
+                        let nrep = nheads / self.config.n_head_kv;
+                        let scale = 1.0f32 / (hd as f32).sqrt();
+                        let max_npos = positions
+                            .iter()
+                            .map(|&p| if sliding { win.min(p + 1) } else { p + 1 })
+                            .max()
+                            .unwrap_or(0);
+                        let out_addr = attn_out.as_mut_ptr() as usize;
+                        let q_ref: &[f32] = q;
+                        let gate_ref: &[f32] = gate;
+                        let ntasks = bsz * nheads;
+                        let nt = self.pool.threads().min(ntasks).max(1);
+                        let pool = &self.pool;
+                        pool.run(|wid| {
+                            if wid >= nt {
+                                return;
+                            }
+                            let (t0, t1) = crate::pool::split_range(ntasks, nt, wid);
+                            let mut scores = vec![0f32; max_npos];
+                            for task in t0..t1 {
+                                let b = task / nheads;
+                                let hh = task % nheads;
+                                let kvh = hh / nrep;
+                                let p = positions[b];
+                                let j0 = if sliding { (p + 1).saturating_sub(win) } else { 0 };
+                                let npos = p + 1 - j0;
+                                let cache = seqs[b].kv[li].as_ref().unwrap();
+                                let cap = cache.cap;
+                                let kbase = kvh * cap * hd;
+                                let qh = &q_ref[b * nq + hh * hd..b * nq + (hh + 1) * hd];
+                                let sc = &mut scores[..npos];
+                                for (idx, j) in (j0..=p).enumerate() {
+                                    let kslot = if sliding { j % cap } else { j };
+                                    let kj = &cache.k[kbase + kslot * hd..kbase + (kslot + 1) * hd];
+                                    sc[idx] = dot_f32(qh, kj) * scale;
+                                }
+                                crate::kernels::softmax_inplace(sc);
+                                let outh = unsafe {
+                                    std::slice::from_raw_parts_mut((out_addr as *mut f32).add(b * d + hh * hd), hd)
+                                };
+                                for x in outh.iter_mut() {
+                                    *x = 0.0;
+                                }
+                                for (idx, j) in (j0..=p).enumerate() {
+                                    let w = sc[idx];
+                                    let vslot = if sliding { j % cap } else { j };
+                                    let vj = &cache.v[kbase + vslot * hd..kbase + (vslot + 1) * hd];
+                                    axpy_f32(outh, vj, w);
+                                }
+                                let g = sigmoid(gate_ref[b * nheads + hh]);
+                                for x in outh.iter_mut() {
+                                    *x *= g;
+                                }
+                            }
+                        });
+                    }
+                    aw.o_proj.matmul(&attn_out[..bsz * d], bsz, &mut *op_out, &self.pool);
+                }
+            }
+            ensure_len(&mut tmp_v, bsz * d);
+            let tmp: &mut [f32] = &mut tmp_v[..bsz * d];
+            rmsnorm_rows_par(op_out, bsz, d, &layer.post_attn_norm, self.config.eps, &mut *tmp, &self.pool);
+            add_inplace(&mut *cur, tmp);
+            ensure_len(&mut h2_v, bsz * d);
+            let h2: &mut [f32] = &mut h2_v[..bsz * d];
+            rmsnorm_rows_par(cur, bsz, d, &layer.ffn_norm, self.config.eps, &mut *h2, &self.pool);
+            let nf = self.config.n_ff;
+            ensure_len(&mut gate_f_v, bsz * nf);
+            ensure_len(&mut up_f_v, bsz * nf);
+            let gate_f: &mut [f32] = &mut gate_f_v[..bsz * nf];
+            let up_f: &mut [f32] = &mut up_f_v[..bsz * nf];
+            Mat::matmul_many(
+                &[&layer.ffn_gate, &layer.ffn_up],
+                h2,
+                bsz,
+                &mut [&mut gate_f[..], &mut up_f[..]],
+                &self.pool,
+            );
+            crate::kernels::silu_mul_par(&mut *gate_f, up_f, &self.pool);
+            ensure_len(&mut down_v, bsz * d);
+            let down: &mut [f32] = &mut down_v[..bsz * d];
+            layer.ffn_down.matmul(gate_f, bsz, &mut *down, &self.pool);
+            ensure_len(&mut tmp2_v, bsz * d);
+            let tmp2: &mut [f32] = &mut tmp2_v[..bsz * d];
+            rmsnorm_rows_par(down, bsz, d, &layer.post_ffn_norm, self.config.eps, &mut *tmp2, &self.pool);
+            add_inplace(&mut *cur, tmp2);
+        }
+        for seq in seqs.iter_mut() {
+            seq.pos += 1;
+        }
+        ensure_len(&mut hall_v, bsz * d);
+        let hall: &mut [f32] = &mut hall_v[..bsz * d];
+        rmsnorm_rows_par(cur, bsz, d, &self.output_norm, self.config.eps, &mut *hall, &self.pool);
+        let vocab = self.config.vocab;
+        ensure_len(&mut logits_all_v, bsz * vocab);
+        let logits_all: &mut [f32] = &mut logits_all_v[..bsz * vocab];
+        self.token_embd.matmul(hall, bsz, &mut *logits_all, &self.pool);
+        let mut logits_out = std::mem::take(&mut logits_all_v);
+        logits_out.truncate(bsz * vocab);
+        self.ws = ForwardWs {
+            cur: cur_v,
+            h: h_v,
+            op_out: op_out_v,
+            bcx: bcx_v,
+            y: y_v,
+            q: q_v,
+            k: k_v,
+            v: v_v,
+            gate: gate_v,
+            attn_out: attn_out_v,
+            tmp: tmp_v,
+            h2: h2_v,
+            gate_f: gate_f_v,
+            up_f: up_f_v,
+            down: down_v,
+            tmp2: tmp2_v,
+            taps: taps_v,
+            hall: hall_v,
+            logits_all: Vec::new(),
+            gated: gated_v,
+            conv_out: conv_out_v,
+        };
+        logits_out
+    }
+
     pub fn decode_one(&mut self, id: u32) -> Vec<f32> {
         let d = self.config.n_embd;
         let mut emb = vec![0f32; d];
