@@ -395,17 +395,10 @@ fn draft_pmin() -> f32 {
 }
 
 fn lookup_requested(c: &Common) -> bool {
-    if c.lookup {
-        return true;
-    }
-    match std::env::var("BRR_LOOKUP") {
-        Ok(v) => v != "0" && !v.is_empty(),
-        // Exact greedy decoding: prompt-lookup drafting is free (each draft
-        // token is verified against the target by the normal greedy verify
-        // pass) and early-disables on prompts without repeated spans, so
-        // enable it automatically for greedy runs. BRR_LOOKUP=0 opts out.
-        Err(_) => spec_eligible(c),
-    }
+    c.lookup
+        || std::env::var("BRR_LOOKUP")
+            .map(|v| v != "0" && !v.is_empty())
+            .unwrap_or(false)
 }
 
 fn lookup_max_n() -> usize {

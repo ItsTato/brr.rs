@@ -1774,7 +1774,7 @@ fn gemm8x8_min_t() -> usize {
     std::env::var("BRR_GEMM8X8_MIN_T")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(256)
+        .unwrap_or(64)
 }
 
 /// Minimum batch size for the W6 Q6_K GEMM path (`BRR_W6_MIN_T`,
@@ -1794,6 +1794,13 @@ fn gemm6_min_t() -> usize {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(4)
+}
+
+/// W6 is opt-in: it changes Q6 summation grouping, which can flip greedy /
+/// penalized / sampled trajectories on near-tie prompts. Set `BRR_W6=1` to
+/// enable it explicitly; default output stays bit-parity with the row kernel.
+fn w6_enabled() -> bool {
+    std::env::var_os("BRR_W6").is_some() && std::env::var_os("BRR_NO_W6").is_none()
 }
 
 /// Large-t fp32-panel GEMM gate: enabled for t >= BRR_F32GEMM_MIN_T
@@ -2616,7 +2623,7 @@ impl Mat {
         // the exact-size small-t paths below.
         if matches!(self.data, MatData::Q6K(_))
             && has_avx2()
-            && std::env::var_os("BRR_NO_W6").is_none()
+            && w6_enabled()
             && t >= gemm6_min_t()
             && t < gemm6_max_t()
             // Very large mats (LM head, 262M weights): the one-time repack
@@ -2704,7 +2711,7 @@ impl Mat {
             }
             MatData::Q6K(_) => {
                 let tq = t & !3;
-                if std::env::var_os("BRR_NO_W6").is_none()
+                if w6_enabled()
                     && std::env::var_os("BRR_NO_PANELS").is_none()
                     && self.rows % 8 == 0
                     && self.cols % 256 == 0
@@ -4897,13 +4904,15 @@ mod tests {
         }
         let mat = Mat::from_q6k_raw(rows, cols, &raw);
         let pool = Pool::new(4);
-        for &t in &[4usize, 6, 8, 10] {
+        let w6 = mat.w6().expect("W6 repack available (opt-in path tested directly)");
+        for &t in &[4usize, 8, 12] {
             let mut x = vec![0f32; t * cols];
             for v in x.iter_mut() {
                 *v = ((lcg(&mut s) as f32) / (1u64 << 31) as f32) * 2.0 - 1.0;
             }
             let mut y = vec![0f32; t * rows];
-            mat.matmul(&x, t, &mut y, &pool);
+            let xq6 = XQuant::new_gemm6(&x, t, cols, &pool);
+            unsafe { matmul_q6k_gemm8x4(&pool, w6, &xq6.actb6, &xq6, t, &mut y) };
             // Reference: per-token single-row int8 kernel (same quantized
             // activations / scales, different summation grouping).
             let xq = XQuant::new(&x, t, cols, false, true);

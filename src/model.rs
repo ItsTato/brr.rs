@@ -1301,7 +1301,7 @@ impl Model {
                         // pass -15..25% at ctx 512/2048). Heads are
                         // independent given the read-only KV cache, and
                         // per-element accumulation order is unchanged.
-                        let head_par_blocked = use_blocked && t >= 8 && self.pool.threads() > 1;
+                        let head_par_blocked = use_blocked && t >= 8 && t < 32 && self.pool.threads() > 1;
                         let head_par_scalar = t < 4 && t > 1 && self.pool.threads() > 1;
                         if t == 1 {
                             // Decode: one token per step. Group query heads by KV
