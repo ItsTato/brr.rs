@@ -44,6 +44,7 @@ struct Common {
     warmup: usize,
     bench_tokens: Option<usize>,
     seqs: usize,
+    port: usize,
     ignore_eos: bool,
 }
 
@@ -89,6 +90,7 @@ impl Default for Common {
             warmup: 0,
             bench_tokens: None,
             seqs: 8,
+            port: 8080,
             ignore_eos: false,
         }
     }
@@ -102,6 +104,7 @@ USAGE:
     brr run   --model <gguf> [options]      Chat / raw completion
     brr bench --model <gguf> [options]      Prefill + decode throughput benchmark
     brr bench-batch --model <gguf> [options]  Concurrent-sequence batched decode throughput (--seqs N)
+    brr serve --model <gguf> [options]        HTTP server: POST /completion, GET /health (--port, --seqs)
     brr info  --model <gguf> [--mmproj <mmproj.gguf>]
 
 COMMON OPTIONS:
@@ -212,6 +215,7 @@ fn parse_common(args: &[String]) -> Result<Common, String> {
             "--warmup" => c.warmup = val(&mut i)?.parse().map_err(|_| "bad --warmup")?,
             "--tokens" => c.bench_tokens = Some(val(&mut i)?.parse().map_err(|_| "bad --tokens")?),
             "--seqs" => c.seqs = val(&mut i)?.parse().map_err(|_| "bad --seqs")?,
+            "--port" => c.port = val(&mut i)?.parse().map_err(|_| "bad --port")?,
             "--ignore-eos" => c.ignore_eos = true,
             "--help" | "-h" => {
                 usage();
@@ -1008,7 +1012,7 @@ fn cmd_bench_batch(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokeni
     let mut decode_s = 0f64;
     while gen_per_seq < c.max_tokens {
         let td = std::time::Instant::now();
-        let logits_all = model.forward_batch_step(&mut seqs, &tokens_b);
+        let mut logits_all = model.forward_batch_step(&mut seqs, &tokens_b);
         decode_s += td.elapsed().as_secs_f64();
         for (b, row) in logits_all.chunks_exact(vocab).enumerate() {
             tokens_b[b] = brr::sampler::argmax(row);
@@ -1215,6 +1219,369 @@ fn cmd_bench(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
     Ok(())
 }
 
+
+// ---------------------------------------------------------------------------
+// `brr serve`: multi-user HTTP serving over the batched decode core.
+//
+// Design: one scheduler thread owns the model and all sequence states;
+// connection threads only parse HTTP/JSON, enqueue a request, and wait for
+// the scheduler's reply. The scheduler prefills new requests (single-seq
+// forward, then clones KV/conv state) and advances all active sequences
+// with one batched forward per step (weights streamed once per step for
+// the whole batch). Requests beyond --seqs queue in the channel.
+struct ServeReq {
+    prompt: String,
+    max_tokens: usize,
+    temperature: f32,
+    top_k: usize,
+    repeat_penalty: f32,
+    seed: u64,
+    reply: std::sync::mpsc::Sender<Result<(String, usize, String), String>>,
+}
+
+struct ActiveMeta {
+    pending: u32,
+    out_ids: Vec<u32>,
+    history: Vec<u32>,
+    sampler: Sampler,
+    max_tokens: usize,
+    reply: std::sync::mpsc::Sender<Result<(String, usize, String), String>>,
+}
+
+fn json_extract_string(body: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let start = body.find(&pat)? + pat.len();
+    let rest = body[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = rest[1..].chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000C}'),
+                'u' => {
+                    let h1: String = chars.by_ref().take(4).collect();
+                    let mut cp = u32::from_str_radix(&h1, 16).ok()?;
+                    if (0xD800..0xDC00).contains(&cp) {
+                        // Surrogate pair: expect \uDC00..\uDFFF next.
+                        let mut it = chars.clone();
+                        if it.next() == Some('\\') && it.next() == Some('u') {
+                            let h2: String = it.by_ref().take(4).collect();
+                            if let Ok(lo) = u32::from_str_radix(&h2, 16) {
+                                if (0xDC00..0xE000).contains(&lo) {
+                                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                    // Advance the real iterator past the pair.
+                                    let _ = chars.next();
+                                    let _ = chars.next();
+                                    for _ in 0..4 {
+                                        chars.next();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                }
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn json_extract_f64(body: &str, key: &str) -> Option<f64> {
+    let pat = format!("\"{key}\"");
+    let start = body.find(&pat)? + pat.len();
+    let rest = body[start..].trim_start().strip_prefix(':')?.trim_start();
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E')))
+        .unwrap_or(rest.len());
+    rest[..end].parse::<f64>().ok()
+}
+
+fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sender<ServeReq>) {
+    use std::io::{Read, Write};
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(120)));
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 64 * 1024 {
+            return;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return,
+        }
+    };
+    let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = header_text.lines();
+    let first = lines.next().unwrap_or("");
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
+    let mut content_len: usize = 0;
+    for line in lines {
+        let lower = line.to_ascii_lowercase();
+        if let Some(v) = lower.strip_prefix("content-length:") {
+            content_len = v.trim().parse().unwrap_or(0);
+        }
+    }
+    if content_len > 8 * 1024 * 1024 {
+        let _ = stream.write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    let mut body_bytes: Vec<u8> = buf[header_end..].to_vec();
+    while body_bytes.len() < content_len {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => body_bytes.extend_from_slice(&chunk[..n]),
+            Err(_) => return,
+        }
+    }
+    body_bytes.truncate(content_len);
+    let body = String::from_utf8_lossy(&body_bytes).to_string();
+
+    let respond = |stream: &mut std::net::TcpStream, code: u16, text: &str| {
+        let status = match code {
+            200 => "OK",
+            400 => "Bad Request",
+            404 => "Not Found",
+            500 => "Internal Server Error",
+            _ => "OK",
+        };
+        let resp = format!(
+            "HTTP/1.1 {code} {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            text.len(),
+            text
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    };
+
+    if method == "GET" && path.starts_with("/health") {
+        respond(&mut stream, 200, "{\"status\":\"ok\"}");
+        return;
+    }
+    if method != "POST" || !path.starts_with("/completion") {
+        respond(&mut stream, 404, "{\"error\":\"not found (use POST /completion or GET /health)\"}");
+        return;
+    }
+    let prompt = match json_extract_string(&body, "prompt") {
+        Some(p) => p,
+        None => {
+            respond(&mut stream, 400, "{\"error\":\"missing string field \\\"prompt\\\"\"}");
+            return;
+        }
+    };
+    let max_tokens = json_extract_f64(&body, "max_tokens")
+        .or_else(|| json_extract_f64(&body, "n_predict"))
+        .map(|v| (v.max(1.0) as usize).min(8192))
+        .unwrap_or(128);
+    let temperature = json_extract_f64(&body, "temperature").unwrap_or(0.0) as f32;
+    let top_k = json_extract_f64(&body, "top_k").map(|v| v.max(0.0) as usize).unwrap_or(0);
+    let repeat_penalty = json_extract_f64(&body, "repeat_penalty").unwrap_or(1.0) as f32;
+    let seed = json_extract_f64(&body, "seed").map(|v| v.max(0.0) as u64).unwrap_or(0);
+    let (rtx, rrx) = std::sync::mpsc::channel();
+    let req = ServeReq { prompt, max_tokens, temperature, top_k, repeat_penalty, seed, reply: rtx };
+    if tx.send(req).is_err() {
+        respond(&mut stream, 500, "{\"error\":\"server shutting down\"}");
+        return;
+    }
+    match rrx.recv() {
+        Ok(Ok((text, ntok, finish))) => {
+            let resp = format!(
+                "{{\"content\":\"{}\",\"tokens_predicted\":{},\"finish_reason\":\"{}\"}}",
+                jesc(&text),
+                ntok,
+                finish
+            );
+            respond(&mut stream, 200, &resp);
+        }
+        Ok(Err(e)) => {
+            let resp = format!("{{\"error\":\"{}\"}}", jesc(&e));
+            respond(&mut stream, 500, &resp);
+        }
+        Err(_) => {
+            let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    }
+}
+
+fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, String>>) {
+    // This function loops forever serving; it returns only on fatal setup errors.
+    fn run(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, String>>) -> Result<(), String> {
+        let overlap = std::env::var_os("BRR_NO_OVERLAP").is_none();
+        let lm_path = c.model.clone();
+        let load_threads = c.threads;
+        let weights_handle = if overlap {
+            let p = lm_path.clone();
+            Some(std::thread::spawn(move || Model::load_weights(&p, load_threads)))
+        } else {
+            None
+        };
+        let tok = tok_handle.join().map_err(|_| "tokenizer thread panicked".to_string())??;
+        let max_seq = c.ctx.unwrap_or(2048);
+        let mut model = match weights_handle {
+            Some(h) => h.join().map_err(|_| "model load thread panicked".to_string())??,
+            None => Model::load_weights(&lm_path, c.threads)?,
+        };
+        model.init_cache(max_seq);
+        let mut stops = vec![model.config.eos_id];
+        for t in ["<|im_end|>", "<|endoftext|>"] {
+            if let Some(id) = tok.token_to_id(t) {
+                if !stops.contains(&id) {
+                    stops.push(id);
+                }
+            }
+        }
+        stops.extend_from_slice(&c.stop_ids);
+        let max_seqs = c.seqs.max(1);
+        let listener = std::net::TcpListener::bind(("127.0.0.1", c.port as u16))
+            .map_err(|e| format!("bind 127.0.0.1:{}: {e}", c.port))?;
+        eprintln!("[brr] serve: listening on 127.0.0.1:{} (max_seqs={}, ctx={})", c.port, max_seqs, max_seq);
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<ServeReq>();
+        {
+            let tx = req_tx.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    match stream {
+                        Ok(s) => {
+                            let tx2 = tx.clone();
+                            std::thread::spawn(move || serve_handle_conn(s, tx2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+        drop(req_tx);
+        let vocab = model.config.vocab;
+        let mut states: Vec<SeqState> = Vec::new();
+        let mut metas: Vec<ActiveMeta> = Vec::new();
+
+        // Admit one request: tokenize, prefill single-seq, clone state.
+        // Returns via reply channel on immediate finish/error.
+        macro_rules! admit {
+            ($req:expr) => {{
+                let req = $req;
+                let mut text = format!("<|startoftext|>{}", req.prompt);
+                if c.no_bos {
+                    text = req.prompt.clone();
+                }
+                let prompt_ids = tok.encode(&text);
+                if prompt_ids.is_empty() || prompt_ids.len() >= max_seq {
+                    let _ = req.reply.send(Err(format!("prompt too long or empty ({} tokens, ctx {})", prompt_ids.len(), max_seq)));
+                } else {
+                    model.reset();
+                    let emb = model.embed_ids(&prompt_ids);
+                    let mut logits = model.forward_embeddings(&emb, prompt_ids.len());
+                    let cfg = SamplerConfig {
+                        temperature: req.temperature,
+                        top_k: req.top_k,
+                        top_p: 1.0,
+                        min_p: 0.0,
+                        repetition_penalty: req.repeat_penalty,
+                        presence_penalty: 0.0,
+                        frequency_penalty: 0.0,
+                        seed: req.seed,
+                        greedy: c.greedy || !(req.temperature > 0.0),
+                    };
+                    let mut sampler = Sampler::new(cfg);
+                    let mut history = prompt_ids.clone();
+                    let first = sampler.sample(&mut logits, &history);
+                    history.push(first);
+                    if stops.contains(&first) {
+                        let _ = req.reply.send(Ok((String::new(), 0, "stop".to_string())));
+                    } else if req.max_tokens <= 1 {
+                        let txt = tok.decode(&[first], true);
+                        let _ = req.reply.send(Ok((txt, 1, "length".to_string())));
+                    } else if states.len() < max_seqs {
+                        states.push(SeqState::clone_from_model(&model));
+                        metas.push(ActiveMeta {
+                            pending: first,
+                            out_ids: vec![first],
+                            history,
+                            sampler,
+                            max_tokens: req.max_tokens,
+                            reply: req.reply,
+                        });
+                    } else {
+                        // Should not happen (admission gated by slots), but
+                        // finish immediately with the first token.
+                        let txt = tok.decode(&[first], true);
+                        let _ = req.reply.send(Ok((txt, 1, "length".to_string())));
+                    }
+                }
+            }};
+        }
+
+        loop {
+            while metas.len() < max_seqs {
+                match req_rx.try_recv() {
+                    Ok(req) => admit!(req),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+            if metas.is_empty() {
+                match req_rx.recv() {
+                    Ok(req) => admit!(req),
+                    Err(_) => break,
+                }
+                continue;
+            }
+            let tokens_b: Vec<u32> = metas.iter().map(|m| m.pending).collect();
+            let mut logits_all = model.forward_batch_step(&mut states, &tokens_b);
+            let mut finished: Vec<usize> = Vec::new();
+            for b in 0..metas.len() {
+                let row = &mut logits_all[b * vocab..(b + 1) * vocab];
+                let hist = std::mem::take(&mut metas[b].history);
+                let next = metas[b].sampler.sample(row, &hist);
+                metas[b].history = hist;
+                metas[b].history.push(next);
+                if stops.contains(&next) {
+                    finished.push(b);
+                } else {
+                    metas[b].out_ids.push(next);
+                    metas[b].pending = next;
+                    if metas[b].out_ids.len() >= metas[b].max_tokens {
+                        finished.push(b);
+                    }
+                }
+            }
+            // Remove finished sequences (descending index keeps indices valid).
+            finished.sort_unstable_by(|a, b| b.cmp(a));
+            for b in finished {
+                let meta = metas.swap_remove(b);
+                let _ = states.swap_remove(b);
+                let text = tok.decode(&meta.out_ids, true);
+                let finish = if meta.out_ids.len() >= meta.max_tokens { "length" } else { "stop" };
+                let _ = meta.reply.send(Ok((text, meta.out_ids.len(), finish.to_string())));
+            }
+        }
+        Ok(())
+    }
+    if let Err(e) = run(c, tok_handle) {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
@@ -1264,6 +1631,7 @@ fn main() {
             }
             "bench" => cmd_bench(&c, tok_handle, encoder.as_ref()),
             "bench-batch" => cmd_bench_batch(&c, tok_handle, encoder.as_ref()),
+            "serve" => { cmd_serve(&c, tok_handle); Ok(()) }
             other => Err(format!("unknown command '{other}' (try --help)")),
         }
     };

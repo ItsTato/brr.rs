@@ -46,6 +46,9 @@ brr run --model model.gguf --ids 124894,597,5205,302,3980,355 --max-tokens 16
 brr run --model model.gguf --mmproj mmproj.gguf --image validation/images/shapes.png \
   --prompt "How many shapes are in the image? Answer with a number." --max-tokens 8 --greedy --repeat-penalty 1.0
 
+# Multi-user serving (batched decode; POST /completion, GET /health)
+brr serve --model LFM3-VL-2B-Q4_K_M.gguf --port 8080 --seqs 8 --ctx 2048 --threads 4
+
 # Throughput benchmark
 brr bench --model model.gguf --tokens 512 --max-tokens 64 --runs 2 --warmup 1 \
   --greedy --repeat-penalty 1.0 --ignore-eos --threads 4
@@ -59,7 +62,7 @@ brr info --model model.gguf --mmproj mmproj.gguf [--json]
 ```
 
 Useful flags: `--system`, `--default-system`, `--think/--no-think` (default `--no-think`), `--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`, `--seed`, `--ctx`, `--stop-ids`, `--stats`, `--json`, `--quiet`, `--dump-tokens`.
-Environment: `BRR_HEAD_FP=1` keeps the tied LM head in Q6_K instead of requantizing it to Q4_K; `BRR_PROFILE=1` prints per-op timings for `bench`; `BRR_VISION_SCALAR=1` forces the scalar vision path; `BRR_DRAFT_N`/`BRR_DRAFT_PMIN` tune speculative rounds (defaults 5/0); `BRR_NO_BLOCKED_ATTN=1` forces the scalar attention loop; `BRR_GPU=1` (or `BRR_GPU_FRAC=<pct>`) forces the optional runtime-loaded OpenCL GPU offload for vision GEMMs, `BRR_GPU=0`/`BRR_NO_GPU=1` disables it (auto-enabled only for vision with <=2 CPU threads); `BRR_NO_OVERLAP=1` disables startup load overlap (tokenizer/weights/vision); `--lookup` (or `BRR_LOOKUP=1`) enables prompt-lookup speculative drafting without draft weights.
+Environment: `BRR_HEAD_FP=1` keeps the tied LM head in Q6_K instead of requantizing it to Q4_K; `BRR_PROFILE=1` prints per-op timings for `bench`; `BRR_VISION_SCALAR=1` forces the scalar vision path; `BRR_DRAFT_N`/`BRR_DRAFT_PMIN` tune speculative rounds (defaults 5/0); `BRR_NO_BLOCKED_ATTN=1` forces the scalar attention loop; `BRR_GPU=1` (or `BRR_GPU_FRAC=<pct>`) forces the optional runtime-loaded OpenCL GPU offload for vision GEMMs, `BRR_GPU=0`/`BRR_NO_GPU=1` disables it (auto-enabled only for vision with <=2 CPU threads); `BRR_NO_OVERLAP=1` disables startup load overlap (tokenizer/weights/vision); `brr serve` batches concurrent sequences (measured 48.8 tok/s aggregate x8 clients vs Ollama 13.2 tok/s with its `-np 1` runner — see `notes/serving.md`); `--lookup` (or `BRR_LOOKUP=1`) enables prompt-lookup speculative drafting without draft weights.
 
 Recommended defaults: threads default to the physical core count (4 on this 4-core/8-thread laptop). SMT/8 logical threads consistently regress LM prefill/decode and vision encode (~5-18% slower), so all 8 logical threads are used only where they genuinely help: the one-time LM-head Q6_K->Q4_K requantization, parallel vision tensor loading, parallel GGUF read/repack, and overlapping model loading with vision encoding for image requests. Use greedy or the model-card sampler (`temp 0.1, top-k 50, top-p 1.0, min-p 0, repeat-penalty 1.1`).
 
