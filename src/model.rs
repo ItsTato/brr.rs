@@ -170,6 +170,80 @@ struct ConvState {
     hist: Vec<f32>,
 }
 
+/// Compact prefix snapshot for serve-mode KV reuse: KV rows for
+/// positions `0..pos` only (full-attention layers), whole ring buffers
+/// (sliding layers), and short-conv histories. Restoring it into a
+/// reset model reproduces the exact cache state after prefilling the
+/// same `pos` tokens, so a request sharing that token prefix can skip
+/// prefilling the prefix.
+pub struct PrefixSnap {
+    pub pos: usize,
+    /// (layer, compact k `[n_kv][pos][hd]`, compact v) for Full layers.
+    full: Vec<(usize, Vec<f32>, Vec<f32>)>,
+    /// (layer, whole ring k, whole ring v) for Sliding layers.
+    ring: Vec<(usize, Vec<f32>, Vec<f32>)>,
+    conv: Vec<Option<ConvState>>,
+}
+
+impl PrefixSnap {
+    /// Capture the model's current cache state (at `model.pos`).
+    pub fn capture(model: &Model) -> Self {
+        let pos = model.pos;
+        let hd = model.config.head_dim;
+        let nkv = model.config.n_head_kv;
+        let mut full = Vec::new();
+        let mut ring = Vec::new();
+        for (li, kind) in model.config.layer_kinds.iter().enumerate() {
+            match kind {
+                LayerKind::Full => {
+                    let c = model.kv[li].as_ref().unwrap();
+                    let mut k = Vec::with_capacity(nkv * pos * hd);
+                    let mut v = Vec::with_capacity(nkv * pos * hd);
+                    for hh in 0..nkv {
+                        let b = hh * c.cap * hd;
+                        k.extend_from_slice(&c.k[b..b + pos * hd]);
+                        v.extend_from_slice(&c.v[b..b + pos * hd]);
+                    }
+                    full.push((li, k, v));
+                }
+                LayerKind::Sliding => {
+                    let c = model.kv[li].as_ref().unwrap();
+                    ring.push((li, c.k.clone(), c.v.clone()));
+                }
+                LayerKind::Conv => {}
+            }
+        }
+        Self { pos, full, ring, conv: model.conv_states.clone() }
+    }
+
+    /// Restore into `model`: KV/conv buffers are fully overwritten for
+    /// captured layers and `pos` is set to the snapshot position.
+    pub fn restore(&self, model: &mut Model) {
+        let hd = model.config.head_dim;
+        let pos = self.pos;
+        for c in model.kv.iter_mut().flatten() {
+            c.k.fill(0.0);
+            c.v.fill(0.0);
+        }
+        for (li, k, v) in &self.full {
+            let c = model.kv[*li].as_mut().unwrap();
+            for hh in 0..model.config.n_head_kv {
+                let dst = hh * c.cap * hd;
+                let src = hh * pos * hd;
+                c.k[dst..dst + pos * hd].copy_from_slice(&k[src..src + pos * hd]);
+                c.v[dst..dst + pos * hd].copy_from_slice(&v[src..src + pos * hd]);
+            }
+        }
+        for (li, k, v) in &self.ring {
+            let c = model.kv[*li].as_mut().unwrap();
+            c.k.copy_from_slice(k);
+            c.v.copy_from_slice(v);
+        }
+        model.conv_states = self.conv.clone();
+        model.pos = pos;
+    }
+}
+
 /// Per-sequence state for batched decoding: independent KV caches and
 /// short-conv histories so many sequences can share one batched forward
 /// (weights streamed once per step for the whole batch).

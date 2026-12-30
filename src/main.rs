@@ -3,7 +3,7 @@
 use brr::chat::{self, ChatMessage, ChatOptions};
 use brr::draft::{greedy_verify, DraftModel};
 use brr::image::{self, RgbImage};
-use brr::model::{Config, Model, SeqState};
+use brr::model::{Config, Model, PrefixSnap, SeqState};
 use brr::sampler::{Sampler, SamplerConfig};
 use brr::tokenizer::Tokenizer;
 use brr::vision::{VisionEncoder, VisionImage};
@@ -1263,6 +1263,9 @@ struct PendingPrefill {
     prompt_ids: Vec<u32>,
     emb: Vec<f32>,
     offset: usize,
+    /// Planned prefix-cache restore point (0 = none; reset at first chunk).
+    restore_pos: usize,
+    restored: bool,
     max_tokens: usize,
     temperature: f32,
     top_k: usize,
@@ -1520,6 +1523,9 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
         let prefill_log = std::env::var_os("BRR_PREFILL_LOG").is_some();
         let serve_t0 = std::time::Instant::now();
         let embd = model.config.n_embd;
+        let prefix_cache_on = std::env::var("BRR_PREFIX_CACHE").map(|v| v != "0").unwrap_or(true);
+        let prefix_log = std::env::var_os("BRR_PREFIX_LOG").is_some();
+        let mut prefix_snaps: Vec<(Vec<u32>, PrefixSnap)> = Vec::new();
         let mut pending: std::collections::VecDeque<PendingPrefill> = std::collections::VecDeque::new();
         eprintln!("[brr] serve: chunked prefill enabled (chunk_tokens={prefill_chunk})");
 
@@ -1537,11 +1543,27 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                 if prompt_ids.is_empty() || prompt_ids.len() >= max_seq {
                     let _ = req.reply.send(Err(format!("prompt too long or empty ({} tokens, ctx {})", prompt_ids.len(), max_seq)));
                 } else {
+                    // Prefix-cache lookup: longest cached prefix matching
+                    // this prompt (nonempty suffix required for logits).
+                    let mut restore_pos = 0usize;
+                    if prefix_cache_on {
+                        prefix_snaps.retain(|(pre, _)| prompt_ids.len() >= pre.len() && prompt_ids[..pre.len()] == pre[..]);
+                        for (pre, snap) in &prefix_snaps {
+                            if snap.pos > restore_pos && snap.pos < prompt_ids.len() && prompt_ids[..snap.pos] == pre[..] {
+                                restore_pos = snap.pos;
+                            }
+                        }
+                        if restore_pos > 0 && prefix_log {
+                            eprintln!("[prefix] hit {} tok for prompt {} tok", restore_pos, prompt_ids.len());
+                        }
+                    }
                     let emb = model.embed_ids(&prompt_ids);
                     pending.push_back(PendingPrefill {
                         prompt_ids,
                         emb,
-                        offset: 0,
+                        offset: restore_pos,
+                        restore_pos,
+                        restored: false,
                         max_tokens: req.max_tokens,
                         temperature: req.temperature,
                         top_k: req.top_k,
@@ -1576,14 +1598,45 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
             // slices of the precomputed embedding matrix; forward appends
             // them at model.pos (== offset) and advances pos by the chunk.
             if !pending.is_empty() {
-                if pending[0].offset == 0 {
-                    model.reset();
+                if !pending[0].restored {
+                    pending[0].restored = true;
+                    if pending[0].restore_pos > 0 {
+                        let want = pending[0].restore_pos;
+                        let snap = prefix_snaps.iter().find(|(pre, snap)| snap.pos == want && pending[0].prompt_ids.len() > want && &pending[0].prompt_ids[..want] == &pre[..]);
+                        match snap {
+                            Some((_, snap)) => {
+                                snap.restore(&mut model);
+                                if prefix_log {
+                                    eprintln!("[prefix] restored {} tok", want);
+                                }
+                            }
+                            None => {
+                                model.reset();
+                                pending[0].offset = 0;
+                                pending[0].restore_pos = 0;
+                            }
+                        }
+                    } else {
+                        model.reset();
+                    }
                 }
                 assert_eq!(model.pos, pending[0].offset, "chunked prefill: model.pos drifted from pending offset");
                 let start = pending[0].offset;
                 let end = (start + prefill_chunk).min(pending[0].prompt_ids.len());
                 let mut logits = model.forward_embeddings(&pending[0].emb[start * embd..end * embd], end - start);
                 pending[0].offset = end;
+                if prefix_cache_on && end >= 128 && end <= 1024 && end % 128 == 0 {
+                    let prefix: Vec<u32> = pending[0].prompt_ids[..end].to_vec();
+                    if !prefix_snaps.iter().any(|(pre, snap)| snap.pos == end && *pre == prefix) {
+                        prefix_snaps.push((prefix, PrefixSnap::capture(&model)));
+                        while prefix_snaps.len() > 8 {
+                            prefix_snaps.remove(0);
+                        }
+                        if prefix_log {
+                            eprintln!("[prefix] snapshot at {} tok ({} cached)", end, prefix_snaps.len());
+                        }
+                    }
+                }
                 if prefill_log {
                     eprintln!("[chunked] t={:.2}s prefill {}/{} tok done (actives={}, pending={})", serve_t0.elapsed().as_secs_f64(), end, pending[0].prompt_ids.len(), metas.len(), pending.len());
                 }
