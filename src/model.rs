@@ -7,7 +7,7 @@
 //! against the checkpoint's GGUF tensors.
 
 use crate::gguf::{Gguf, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K};
-use crate::kernels::{dot_f32, Mat, MatData};
+use crate::kernels::{dot_f32, AlignedBytes, Mat, MatData};
 use crate::pool::Pool;
 use crate::quant::{read_f16, QK_K};
 use std::path::Path;
@@ -472,7 +472,7 @@ impl Model {
                 let blocks_per_row = d / QK_K;
                 let total_blocks = cfg.vocab * blocks_per_row;
                 assert_eq!(raw.len(), total_blocks * crate::quant::Q6_K_BLOCK_BYTES);
-                let mut packed = vec![0u8; total_blocks * crate::quant::Q4_K_PACKED_BYTES];
+                let mut packed = AlignedBytes::new(total_blocks * crate::quant::Q4_K_PACKED_BYTES);
                 let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(threads);
                 let nch = logical.min(8).max(1).min(total_blocks.max(1));
                 let paddr = packed.as_mut_ptr() as usize;

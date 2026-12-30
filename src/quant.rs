@@ -207,16 +207,20 @@ fn repack_blocks_scalar(src: &[u8], dst: &mut [u8]) {
     }
 }
 
-pub fn repack_q4k(src: &[u8]) -> Vec<u8> {
+pub fn repack_q4k(src: &[u8]) -> crate::kernels::AlignedBytes {
     repack_q4k_nt(src, 0)
 }
 
 /// `nthreads == 0` selects the physical-core default for large tensors;
 /// `1` forces single-threaded repacking (used when the caller already runs
 /// several tensors concurrently, to avoid nested oversubscription).
-pub fn repack_q4k_nt(src: &[u8], nthreads_req: usize) -> Vec<u8> {
+///
+/// The destination is a 2 MB-aligned, hugepage-hinted mapping (see
+/// `AlignedBytes`), so the repack writes fault transparent huge pages
+/// directly instead of leaving the weight stream backed by 4 KB pages.
+pub fn repack_q4k_nt(src: &[u8], nthreads_req: usize) -> crate::kernels::AlignedBytes {
     assert!(src.len() % Q4_K_BLOCK_BYTES == 0);
-    let mut dst = vec![0u8; src.len()];
+    let mut dst = crate::kernels::AlignedBytes::new(src.len());
     // Large tensors (hundreds of MB at load) repack in parallel across
     // block-aligned chunks; small ones stay single-threaded.
     let nthreads = if nthreads_req > 0 {
@@ -834,7 +838,7 @@ mod tests {
         repack_blocks(&src, &mut b);
         assert_eq!(a, b);
         // repack_q4k_nt single-threaded must match too.
-        assert_eq!(repack_q4k_nt(&src, 1), a);
+        assert_eq!(&*repack_q4k_nt(&src, 1), &a[..]);
     }
 
     #[test]

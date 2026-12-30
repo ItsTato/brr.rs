@@ -35,8 +35,8 @@ pub fn has_avx2() -> bool {
 
 pub enum MatData {
     F32(Vec<f32>),
-    Q4K(Vec<u8>),
-    Q6K(Vec<u8>),
+    Q4K(AlignedBytes),
+    Q6K(AlignedBytes),
 }
 
 /// Dynamically quantized int8 activations for all fast-path kernels.
@@ -579,6 +579,153 @@ fn hugepage_hint(ptr: *const u8, len: usize) {
 #[cfg(not(target_os = "linux"))]
 fn hugepage_hint(_ptr: *const u8, _len: usize) {}
 
+/// 2 MB-aligned, zero-initialized byte buffer for quantized weights.
+///
+/// On Linux the buffer is a private anonymous mapping trimmed to a 2 MB-aligned
+/// VMA with `MADV_HUGEPAGE` set *before* any writes, so the kernel populates
+/// it with transparent huge pages on first touch. The older flow (allocate
+/// `Vec<u8>`, write it, then call `madvise`) never got huge pages because the
+/// pages were already faulted as 4 KB and the VMA was not 2 MB-aligned; that
+/// left ~260k TLB entries per 1 GB weight stream. The mapping is zero-filled
+/// lazily by the kernel, so no zeroing memset is needed before the caller
+/// overwrites it.
+pub struct AlignedBytes {
+    #[cfg(target_os = "linux")]
+    ptr: *mut u8,
+    #[cfg(target_os = "linux")]
+    len: usize,
+    #[cfg(target_os = "linux")]
+    mapped: usize,
+    #[cfg(not(target_os = "linux"))]
+    v: Vec<u8>,
+}
+
+// The buffer owns its mapping and is only accessed through &self/&mut self.
+unsafe impl Send for AlignedBytes {}
+unsafe impl Sync for AlignedBytes {}
+
+#[cfg(target_os = "linux")]
+impl AlignedBytes {
+    const ALIGN: usize = 2 * 1024 * 1024;
+
+    /// Allocate a zero-initialized buffer of `len` bytes whose data pointer is
+    /// 2 MB aligned and whose VMA is `MADV_HUGEPAGE`-hinted before first touch.
+    pub fn new(len: usize) -> Self {
+        if len == 0 {
+            // Non-null dangling pointer is valid for empty slices; no mapping.
+            return Self { ptr: 1 as *mut u8, len: 0, mapped: 0 };
+        }
+        extern "C" {
+            fn mmap(addr: *mut core::ffi::c_void, length: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut core::ffi::c_void;
+            fn munmap(addr: *mut core::ffi::c_void, length: usize) -> i32;
+            fn madvise(addr: *mut core::ffi::c_void, length: usize, advice: i32) -> i32;
+        }
+        const PROT_READ: i32 = 1;
+        const PROT_WRITE: i32 = 2;
+        const MAP_PRIVATE: i32 = 0x02;
+        const MAP_ANONYMOUS: i32 = 0x20;
+        const MADV_HUGEPAGE: i32 = 14;
+        const PAGE: usize = 4096;
+        let mapped_len = (len + PAGE - 1) & !(PAGE - 1);
+        let total = mapped_len.checked_add(Self::ALIGN).expect("aligned buffer size overflow");
+        let p = unsafe { mmap(std::ptr::null_mut(), total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
+        if p.is_null() || p as usize == usize::MAX {
+            panic!("AlignedBytes: mmap({total}) failed");
+        }
+        let base = p as usize;
+        let aligned = (base + Self::ALIGN - 1) & !(Self::ALIGN - 1);
+        let mapped_end = base + total;
+        let aligned_end = aligned + mapped_len;
+        unsafe {
+            if aligned > base {
+                let _ = munmap(base as *mut core::ffi::c_void, aligned - base);
+            }
+            if mapped_end > aligned_end {
+                let _ = munmap(aligned_end as *mut core::ffi::c_void, mapped_end - aligned_end);
+            }
+        }
+        if len >= Self::ALIGN {
+            unsafe {
+                let _ = madvise(aligned as *mut core::ffi::c_void, len, MADV_HUGEPAGE);
+            }
+        }
+        Self { ptr: aligned as *mut u8, len, mapped: mapped_len }
+    }
+
+    /// Copy `src` into a fresh aligned, hugepage-backed buffer.
+    pub fn from_slice(src: &[u8]) -> Self {
+        let mut b = Self::new(src.len());
+        b.copy_from_slice(src);
+        b
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl AlignedBytes {
+    pub fn new(len: usize) -> Self {
+        Self { v: vec![0u8; len] }
+    }
+    pub fn from_slice(src: &[u8]) -> Self {
+        Self { v: src.to_vec() }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for AlignedBytes {
+    fn drop(&mut self) {
+        if self.mapped > 0 {
+            extern "C" {
+                fn munmap(addr: *mut core::ffi::c_void, length: usize) -> i32;
+            }
+            unsafe {
+                let _ = munmap(self.ptr as *mut core::ffi::c_void, self.mapped);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::ops::Deref for AlignedBytes {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        if self.len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(self.ptr, self.len) } }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::ops::DerefMut for AlignedBytes {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        if self.len == 0 { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) } }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl std::ops::Deref for AlignedBytes {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.v
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl std::ops::DerefMut for AlignedBytes {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.v
+    }
+}
+
+impl From<Vec<u8>> for AlignedBytes {
+    fn from(v: Vec<u8>) -> Self {
+        let mut b = Self::new(v.len());
+        b.copy_from_slice(&v);
+        b
+    }
+}
+
 pub struct Mat {
     pub rows: usize,
     pub cols: usize,
@@ -622,21 +769,21 @@ impl Mat {
         assert_eq!(cols % QK_K, 0);
         assert_eq!(raw.len(), rows * cols / QK_K * Q4_K_BLOCK_BYTES);
         let packed = repack_q4k_nt(raw, nthreads);
-        hugepage_hint(packed.as_ptr(), packed.len());
         Self { rows, cols, data: MatData::Q4K(packed) , panel: std::sync::OnceLock::new(), w8: std::sync::OnceLock::new() }
     }
     pub fn from_q6k_raw(rows: usize, cols: usize, raw: &[u8]) -> Self {
         assert_eq!(cols % QK_K, 0);
         assert_eq!(raw.len(), rows * cols / QK_K * Q6_K_BLOCK_BYTES);
-        let v = raw.to_vec();
-        hugepage_hint(v.as_ptr(), v.len());
+        let v = AlignedBytes::from_slice(raw);
         Self { rows, cols, data: MatData::Q6K(v) , panel: std::sync::OnceLock::new(), w8: std::sync::OnceLock::new() }
     }
-    /// Build a Q4_K matrix from an already-packed f32 quantization.
-    pub fn from_q4k_quantized(rows: usize, cols: usize, packed: Vec<u8>) -> Self {
+    /// Build a Q4_K matrix from an already-packed f32 quantization. Accepts
+    /// either an `AlignedBytes` buffer (no copy, hugepage-backed) or a `Vec`
+    /// (copied into an aligned hugepage-backed buffer).
+    pub fn from_q4k_quantized(rows: usize, cols: usize, packed: impl Into<AlignedBytes>) -> Self {
         assert_eq!(cols % QK_K, 0);
+        let packed = packed.into();
         assert_eq!(packed.len(), rows * cols / QK_K * Q4_K_PACKED_BYTES);
-        hugepage_hint(packed.as_ptr(), packed.len());
         Self { rows, cols, data: MatData::Q4K(packed) , panel: std::sync::OnceLock::new(), w8: std::sync::OnceLock::new() }
     }
 
