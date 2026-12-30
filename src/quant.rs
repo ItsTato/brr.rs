@@ -141,6 +141,52 @@ pub fn q4k_scale_min(block: &[u8]) -> ([f32; 8], [f32; 8]) {
 /// first 16 elements in the low nibbles and its last 16 in the high nibbles.
 /// Block size stays 144 bytes, so there is zero memory-bandwidth overhead.
 fn repack_blocks(src: &[u8], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("sse4.1") {
+            unsafe { repack_blocks_avx2(src, dst) };
+            return;
+        }
+    }
+    repack_blocks_scalar(src, dst)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,sse4.1")]
+unsafe fn repack_blocks_avx2(src: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::*;
+    assert_eq!(src.len(), dst.len());
+    assert!(src.len() % Q4_K_BLOCK_BYTES == 0);
+    let m0f = _mm_set1_epi8(0x0f);
+    for (sb, db) in src.chunks_exact(Q4_K_BLOCK_BYTES).zip(dst.chunks_exact_mut(Q4_K_BLOCK_BYTES)) {
+        db[..16].copy_from_slice(&sb[..16]);
+        let sq = &sb[16..144];
+        let dq = &mut db[16..144];
+        for p in 0..4 {
+            let pair = &sq[p * 32..p * 32 + 32];
+            let x0 = _mm_loadu_si128(pair.as_ptr() as *const __m128i);
+            let x1 = _mm_loadu_si128(pair.as_ptr().add(16) as *const __m128i);
+            // Packed first half: low nibbles of elements 0..16 | (low nibbles
+            // of elements 16..32 << 4). epi16 left shift is clean here
+            // because masked values are < 16 (no cross-byte contamination).
+            let p0 = _mm_or_si128(
+                _mm_and_si128(x0, m0f),
+                _mm_slli_epi16(_mm_and_si128(x1, m0f), 4),
+            );
+            // Packed second half: high nibbles similarly. srli_epi16 by 4
+            // pulls bits from the next byte into the high nibble, masked
+            // away by & 0x0f.
+            let p1 = _mm_or_si128(
+                _mm_and_si128(_mm_srli_epi16(x0, 4), m0f),
+                _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(x1, 4), m0f), 4),
+            );
+            _mm_storeu_si128(dq.as_mut_ptr().add(32 * p) as *mut __m128i, p0);
+            _mm_storeu_si128(dq.as_mut_ptr().add(32 * p + 16) as *const __m128i as *mut __m128i, p1);
+        }
+    }
+}
+
+fn repack_blocks_scalar(src: &[u8], dst: &mut [u8]) {
     assert_eq!(src.len(), dst.len());
     assert!(src.len() % Q4_K_BLOCK_BYTES == 0);
     for (sb, db) in src.chunks_exact(Q4_K_BLOCK_BYTES).zip(dst.chunks_exact_mut(Q4_K_BLOCK_BYTES)) {
@@ -723,6 +769,23 @@ mod tests {
                 assert_eq!(a[i].to_bits(), b[i].to_bits(), "q6 dequant mismatch at {i}");
             }
         }
+    }
+
+    #[test]
+    fn repack_matches_scalar() {
+        let mut st = 0xabcdef01u64;
+        let mut src = vec![0u8; Q4_K_BLOCK_BYTES * 257];
+        for b in src.iter_mut() {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (st >> 33) as u8;
+        }
+        let mut a = vec![0u8; src.len()];
+        let mut b = vec![0u8; src.len()];
+        repack_blocks_scalar(&src, &mut a);
+        repack_blocks(&src, &mut b);
+        assert_eq!(a, b);
+        // repack_q4k_nt single-threaded must match too.
+        assert_eq!(repack_q4k_nt(&src, 1), a);
     }
 
     #[test]
