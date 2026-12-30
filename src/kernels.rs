@@ -947,6 +947,72 @@ unsafe fn tile_8x4(
 }
 
 
+
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn tile_8x4_to_scratch(
+    w: &W8,
+    act: &ActB,
+    xq: &XQuant,
+    out: *mut f32,
+    wt: usize,
+    token0: usize,
+) {
+    // token0 is 4-aligned w.r.t. the ActB token tile.
+    // One 8-lane accumulator per token: lanes are rows 0..8 in order.
+    let nb = w.nb;
+    let ng = act.ng;
+    let tt = token0 / 4;
+    let mut acc = [_mm256_setzero_ps(); 4];
+    let a_wt = w.a.as_ptr().add(wt * nb * 8 * 256);
+    let si_wt = w.scale_i16.as_ptr().add(wt * nb * 8 * 16);
+    let wm_wt = w.wmin.as_ptr().add(wt * nb * 8 * 8);
+    let wd_wt = w.wd.as_ptr().add(wt * nb * 8);
+    let b_base_all = act.b.as_ptr();
+
+    for b in 0..nb {
+        // Per-row superblock scale d for all 8 tile rows in output order.
+        let wsv = _mm256_loadu_ps(wd_wt.add(b * 8));
+        for g in 0..8 {
+            let grp = b * 8 + g;
+            let a_grp = a_wt.add(grp * 256);
+            let b_grp = b_base_all.add((tt * ng + grp) * 128);
+            // e[i] holds 16 i16 = [row0p0,row0p1,row1p0,...,row7p0,row7p1].
+            let mut e = [_mm256_setzero_si256(); 4];
+            for c in 0..8 {
+                let aw = _mm256_loadu_si256(a_grp.add(c * 32) as *const __m256i);
+                let bp = b_grp.add(c * 16);
+                for i in 0..4 {
+                    let bv = _mm256_set1_epi32(std::ptr::read_unaligned(bp.add(i * 4) as *const i32));
+                    let p = _mm256_maddubs_epi16(aw, bv);
+                    if c == 0 {
+                        e[i] = p;
+                    } else {
+                        e[i] = _mm256_add_epi16(e[i], p);
+                    }
+                }
+            }
+            let si = _mm256_loadu_si256(si_wt.add(grp * 16) as *const __m256i);
+            let wmv = _mm256_loadu_ps(wm_wt.add(grp * 8));
+            for i in 0..4 {
+                let s = _mm256_madd_epi16(e[i], si);
+                let xs = *xq.s32.get_unchecked((token0 + i) * ng + grp);
+                let xsum = *xq.sum32.get_unchecked((token0 + i) * ng + grp);
+                acc[i] = _mm256_fmadd_ps(
+                    _mm256_cvtepi32_ps(s),
+                    _mm256_mul_ps(wsv, _mm256_set1_ps(xs)),
+                    acc[i],
+                );
+                acc[i] = _mm256_fnmadd_ps(wmv, _mm256_set1_ps(xsum), acc[i]);
+            }
+        }
+    }
+    for i in 0..4 {
+        _mm256_storeu_ps(out.add(i * 8), acc[i]);
+    }
+}
+
+
 /// 8-row x 4-token Q6_K tile on the `W6` repack. Integer math mirrors
 /// `tile_8x4`: per 16-group, `e` epi16 accumulates the two 8-wide chunks
 /// (pair sums |u*q| <= 2*63*127, two chunks <= 32004 < i16::MAX, so no
@@ -1039,6 +1105,64 @@ pub unsafe fn matmul_q6k_gemm8x4(pool: &Pool, w: &W6, act: &ActB, xq: &XQuant, _
     });
 }
 
+/// Fused gate+up GEMM epilogue: computes matching 8-row panels of `wg` and
+/// `wu` (same shape) and writes `silu(gate) * up` for their elements directly
+/// to `y` (`[t, rows]`), using the exact AVX2 expression of
+/// `silu_mul_avx2` on the same 8-lane groups as the unfused flat pass.
+/// Bit-identical to two GEMMs followed by `silu_mul`, while skipping the
+/// up output buffer and the extra f32 pass over both outputs.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn matmul_q4k_gemm8x8_silu_pair(pool: &Pool, wg: &W8, wu: &W8, act: &ActB, xq: &XQuant, yaddr: usize) {
+    debug_assert_eq!(wg.rows, wu.rows);
+    debug_assert_eq!(wg.nwt, wu.nwt);
+    debug_assert_eq!(wg.nb, wu.nb);
+    let rows = wg.rows;
+    let nwt = wg.nwt;
+    let npanels = nwt.div_ceil(8).max(1);
+    let nt = pool.threads().min(npanels);
+    let wgaddr = wg as *const W8 as usize;
+    let wuaddr = wu as *const W8 as usize;
+    let actaddr = act as *const ActB as usize;
+    let xaddr = xq as *const XQuant as usize;
+    pool.run(|idx| {
+        if idx >= nt {
+            return;
+        }
+        let (p0, p1) = split_range(npanels, nt, idx);
+        let wg = &*(wgaddr as *const W8);
+        let wu = &*(wuaddr as *const W8);
+        let act = &*(actaddr as *const ActB);
+        let xq = &*(xaddr as *const XQuant);
+        let yp = yaddr as *mut f32;
+        let zero = _mm256_setzero_ps();
+        let one = _mm256_set1_ps(1.0);
+        for p in p0..p1 {
+            let wt0 = p * 8;
+            let wt1 = (wt0 + 8).min(nwt);
+            for tt in 0..act.ntt {
+                for wt in wt0..wt1 {
+                    // Write the gate tile to y (its final location, hot in L1),
+                    // then compute the up tile into registers (no live gate
+                    // accumulators across the up GEMM, avoiding register
+                    // spills), and overwrite y in place with silu(gate)*up.
+                    tile_8x4(wg, act, xq, yp, wt, tt * 4);
+                    let mut up_tile = [0f32; 32];
+                    tile_8x4_to_scratch(wu, act, xq, up_tile.as_mut_ptr(), wt, tt * 4);
+                    for i in 0..4 {
+                        let gp = yp.add((tt * 4 + i) * rows + wt * 8);
+                        let gx = _mm256_loadu_ps(gp);
+                        let ux = _mm256_loadu_ps(up_tile.as_ptr().add(i * 8));
+                        let ex = avx2::exp_ps_avx2(_mm256_sub_ps(zero, gx));
+                        let denom = _mm256_add_ps(one, ex);
+                        let res = _mm256_div_ps(_mm256_mul_ps(gx, ux), denom);
+                        _mm256_storeu_ps(gp, res);
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Batched GEMM dispatch (NT=4 instantiation measured fastest).
 /// Requires t % 4 == 0, rows % 8 == 0, cols % 256 == 0 (gate in caller).
 #[target_feature(enable = "avx2,fma,f16c")]
@@ -1089,31 +1213,20 @@ pub unsafe fn matmul_q4k_gemm8x8_multi(pool: &Pool, ws: &[&W8], yaddrs: &[usize]
         return;
     }
     let nt = pool.threads().min(npanels);
-    // Balance by tiles, not panel count: the last panel of a matrix can be
-    // partial (e.g. 16-row attention gate = 2 tiles), and splitting panel
-    // count evenly can leave one worker with a full extra panel.
-    let mut loads = vec![0usize; nt];
-    let mut assigns: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); nt];
-    for &(mi, ps, pe) in &panels {
-        let mut best = 0usize;
-        for w in 1..nt {
-            if loads[w] < loads[best] {
-                best = w;
-            }
-        }
-        loads[best] += pe - ps;
-        assigns[best].push((mi, ps, pe));
-    }
     let wptrs: Vec<*const W8> = ws.iter().map(|w| *w as *const W8).collect();
+    let paddr = panels.as_ptr() as usize;
     let waddr = wptrs.as_ptr() as usize;
     let yaddr = yaddrs.as_ptr() as usize;
     pool.run(|idx| {
         if idx >= nt {
             return;
         }
+        let (a, b) = split_range(npanels, nt, idx);
+        let pbase = paddr as *const (usize, usize, usize);
         let wp = waddr as *const *const W8;
         let yp = yaddr as *const usize;
-        for &(mi, ps, pe) in &assigns[idx] {
+        for pi in a..b {
+            let (mi, ps, pe) = *pbase.add(pi);
             let w = &**wp.add(mi);
             let y = *yp.add(mi) as *mut f32;
             for tt in 0..act.ntt {
@@ -1326,6 +1439,89 @@ impl XQuant {
         });
         quantize_groups_par(x, t, cols, 16, &mut out.q16, &mut out.s16, &mut out.sum16, pool);
         fill_actb6_par(&out.q16, t, cols, ng16, ntt, pool, &mut out.actb6.b);
+        out
+    }
+    /// Fused `silu_mul(gate, up)` + [`XQuant::new_gemm8x8`] activation build:
+    /// bit-identical to calling `silu_mul` on `gate` and then building the
+    /// 8x8 GEMM activation, without materializing the intermediate f32 row.
+    pub fn new_gemm8x8_silu_mul(gate: &[f32], up: &[f32], t: usize, cols: usize, pool: &Pool) -> Self {
+        assert_eq!(gate.len(), t * cols);
+        assert_eq!(up.len(), t * cols);
+        let ng32 = cols / 32;
+        let tpad = (t + 7) / 8 * 8 + 8;
+        let ntt = (t + 3) / 4;
+        let mut out = XQuant {
+            t,
+            cols,
+            q32: Vec::new(),
+            q32_gm: Vec::new(),
+            actb: ActB::default(),
+            actb6: ActB::default(),
+            s32: Vec::new(),
+            sum32: Vec::new(),
+            q16: Vec::new(),
+            q16_gm: Vec::new(),
+            s16: Vec::new(),
+            sum16: Vec::new(),
+            s32_g: Vec::new(),
+            sum32_g: Vec::new(),
+            s16_g: Vec::new(),
+            sum16_g: Vec::new(),
+            ng32,
+            ng16: cols / 16,
+            tpad,
+        };
+        XQ_POOL.with(|p| {
+            let mut p = p.borrow_mut();
+            out.q32 = take_vec(&mut p.q32, t * cols);
+            out.s32 = take_vec(&mut p.s32, t * ng32);
+            out.sum32 = take_vec(&mut p.sum32, t * ng32);
+            out.actb = ActB { t, cols, ng: ng32, ntt, b: take_vec(&mut p.actb_b, ntt * ng32 * 128) };
+        });
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2() {
+            let qaddr = out.q32.as_mut_ptr() as usize;
+            let saddr = out.s32.as_mut_ptr() as usize;
+            let sumaddr = out.sum32.as_mut_ptr() as usize;
+            if t >= 8 && pool.threads() > 1 {
+                let nt = pool.threads().min(t);
+                let gaddr = gate.as_ptr() as usize;
+                let uaddr = up.as_ptr() as usize;
+                pool.run(|idx| {
+                    if idx >= nt {
+                        return;
+                    }
+                    let (t0, t1) = split_range(t, nt, idx);
+                    unsafe {
+                        let gs = std::slice::from_raw_parts((gaddr as *const f32).add(t0 * cols), (t1 - t0) * cols);
+                        let us = std::slice::from_raw_parts((uaddr as *const f32).add(t0 * cols), (t1 - t0) * cols);
+                        avx2::quantize_groups_silu_mul_avx2(
+                            gs,
+                            us,
+                            t1 - t0,
+                            ng32,
+                            cols,
+                            (qaddr as *mut i8).add(t0 * cols),
+                            (saddr as *mut f32).add(t0 * ng32),
+                            (sumaddr as *mut f32).add(t0 * ng32),
+                        );
+                    }
+                });
+            } else {
+                unsafe {
+                    avx2::quantize_groups_silu_mul_avx2(
+                        gate, up, t, ng32, cols,
+                        qaddr as *mut i8, saddr as *mut f32, sumaddr as *mut f32,
+                    );
+                }
+            }
+            fill_actb_par(&out.q32, t, cols, ng32, ntt, pool, &mut out.actb.b);
+            return out;
+        }
+        let mut tmp = gate.to_vec();
+        silu_mul(&mut tmp, up);
+        quantize_groups(&tmp, t, cols, 32, &mut out.q32, &mut out.s32, &mut out.sum32);
+        fill_actb_par(&out.q32, t, cols, ng32, ntt, pool, &mut out.actb.b);
         out
     }
 }
@@ -2335,6 +2531,63 @@ impl Mat {
 
     /// Batched matrix multiply: x is `[t, cols]`, y is `[t, rows]` row-major.
     /// y is overwritten.
+    /// Fused gate+up 8x8 Q4_K GEMMs with SwiGLU epilogue: writes
+    /// `gate_out = silu(gate_matmul) * up_matmul`, bit-identical to
+    /// `Mat::matmul_many([gate, up])` followed by `silu_mul(gate_out, up_out)`.
+    /// Returns `false` (without touching `gate_out`) when either matrix would
+    /// not take the 8x8 Q4_K path; caller then uses the unfused path.
+    pub fn matmul_many_gate_silu_mul(gate: &Mat, up: &Mat, x: &[f32], t: usize, gate_out: &mut [f32], pool: &Pool) -> bool {
+        if gate.rows != up.rows || gate.cols != up.cols {
+            return false;
+        }
+        assert_eq!(x.len(), t * gate.cols);
+        assert_eq!(gate_out.len(), t * gate.rows);
+        if !(t >= gemm8x8_min_t()
+            && t % 4 == 0
+            && gate.rows % 8 == 0
+            && gate.cols % 256 == 0
+            && matches!(gate.data, MatData::Q4K(_))
+            && matches!(up.data, MatData::Q4K(_))
+            && has_avx2()
+            && std::env::var_os("BRR_NO_GEMM8X8").is_none())
+        {
+            return false;
+        }
+        let (Some(wg), Some(wu)) = (gate.w8_with_pool(pool), up.w8_with_pool(pool)) else {
+            return false;
+        };
+        let xq = XQuant::new_gemm8x8(x, t, gate.cols, pool);
+        unsafe { matmul_q4k_gemm8x8_silu_pair(pool, wg, wu, &xq.actb, &xq, gate_out.as_mut_ptr() as usize) };
+        true
+    }
+
+    /// Fused SwiGLU + `self.matmul(gate, t, y)` for the 8x8 Q4_K GEMM path
+    /// only. Returns `false` (without touching `y` or consuming `gate`) when
+    /// `self` would not take that path; the caller must then run
+    /// `silu_mul_par(gate, up, pool)` followed by `self.matmul(...)`.
+    /// When it returns `true`, outputs are bit-identical to the unfused pair.
+    pub fn matmul_silu_mul(&self, gate: &[f32], up: &[f32], t: usize, y: &mut [f32], pool: &Pool) -> bool {
+        assert_eq!(gate.len(), t * self.cols);
+        assert_eq!(up.len(), t * self.cols);
+        assert_eq!(y.len(), t * self.rows);
+        if !(t >= gemm8x8_min_t()
+            && t % 4 == 0
+            && self.rows % 8 == 0
+            && self.cols % 256 == 0
+            && matches!(self.data, MatData::Q4K(_))
+            && has_avx2()
+            && std::env::var_os("BRR_NO_GEMM8X8").is_none())
+        {
+            return false;
+        }
+        let Some(w8) = self.w8_with_pool(pool) else {
+            return false;
+        };
+        let xq = XQuant::new_gemm8x8_silu_mul(gate, up, t, self.cols, pool);
+        unsafe { matmul_q4k_gemm8x8(pool, w8, &xq.actb, &xq, t, y) };
+        true
+    }
+
     pub fn matmul(&self, x: &[f32], t: usize, y: &mut [f32], pool: &Pool) {
         assert_eq!(x.len(), t * self.cols);
         assert_eq!(y.len(), t * self.rows);
@@ -3161,6 +3414,77 @@ pub mod avx2 {
                         let p8 = _mm_packs_epi16(lo, hi);
                         _mm_storeu_si128(dst as *mut __m128i, p8);
                     }
+                }
+            }
+        }
+    }
+
+    /// Fused SwiGLU + per-32-group dynamic int8 quantization. Computes the
+    /// exact same AVX2 SiLU-mul expression as `silu_mul_avx2` on the fly and
+    /// feeds those f32 values into the quantization math of
+    /// `quantize_groups_avx2`, producing byte-identical `q`/`s`/`sum` to
+    /// running `silu_mul` over a buffer then quantizing it, while skipping the
+    /// extra gate/up stream through memory.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn quantize_groups_silu_mul_avx2(
+        gate: &[f32],
+        up: &[f32],
+        t: usize,
+        ng: usize,
+        cols: usize,
+        qp: *mut i8,
+        sp: *mut f32,
+        sump: *mut f32,
+    ) {
+        debug_assert_eq!(gate.len(), t * cols);
+        debug_assert_eq!(up.len(), t * cols);
+        debug_assert_eq!(cols % 32, 0);
+        let lo_v = _mm256_set1_ps(-127.0);
+        let hi_v = _mm256_set1_ps(127.0);
+        let absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+        let idx = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        let zero = _mm256_setzero_si256();
+        let one = _mm256_set1_ps(1.0);
+        let zero_f = _mm256_setzero_ps();
+        for ti in 0..t {
+            let grow = gate.as_ptr().add(ti * cols);
+            let urow = up.as_ptr().add(ti * cols);
+            for g in 0..ng {
+                let xp = grow.add(g * 32);
+                let up_p = urow.add(g * 32);
+                let mut vs = [_mm256_setzero_ps(); 4];
+                for k in 0..4 {
+                    let gx = _mm256_loadu_ps(xp.add(k * 8));
+                    let ux = _mm256_loadu_ps(up_p.add(k * 8));
+                    let ex = exp_ps_avx2(_mm256_sub_ps(zero_f, gx));
+                    let denom = _mm256_add_ps(one, ex);
+                    vs[k] = _mm256_div_ps(_mm256_mul_ps(gx, ux), denom);
+                }
+                let v0 = vs[0];
+                let v1 = vs[1];
+                let v2 = vs[2];
+                let v3 = vs[3];
+                let m01 = _mm256_max_ps(_mm256_and_ps(v0, absmask), _mm256_and_ps(v1, absmask));
+                let m23 = _mm256_max_ps(_mm256_and_ps(v2, absmask), _mm256_and_ps(v3, absmask));
+                let mx = hmax256(_mm256_max_ps(m01, m23));
+                let sx = hsum256(_mm256_add_ps(_mm256_add_ps(v0, v1), _mm256_add_ps(v2, v3)));
+                *sump.add(ti * ng + g) = sx;
+                let dst = qp.add(ti * cols + g * 32);
+                if mx == 0.0 {
+                    *sp.add(ti * ng + g) = 0.0;
+                    _mm256_storeu_si256(dst as *mut __m256i, zero);
+                } else {
+                    *sp.add(ti * ng + g) = mx / 127.0;
+                    let inv = _mm256_set1_ps(127.0 / mx);
+                    let c0 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(v0, inv), lo_v), hi_v));
+                    let c1 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(v1, inv), lo_v), hi_v));
+                    let c2 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(v2, inv), lo_v), hi_v));
+                    let c3 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(v3, inv), lo_v), hi_v));
+                    let p16 = _mm256_packs_epi32(c0, c1);
+                    let p23 = _mm256_packs_epi32(c2, c3);
+                    let p8 = _mm256_packs_epi16(p16, p23);
+                    let out = _mm256_permutevar8x32_epi32(p8, idx);
+                    _mm256_storeu_si256(dst as *mut __m256i, out);
                 }
             }
         }
@@ -4307,8 +4631,8 @@ pub unsafe fn f32_kernel_1x16(x: *const f32, wp: *const f32, kc: usize, y: *mut 
         let qp7 = q.add(7 * q_stride + head_off);
         let j_hi = poses[7];
         let mut j = j_lo;
+        let mut slot = if sliding { j_lo % cap } else { j_lo };
         while j <= j_hi {
-            let slot = if sliding { j % cap } else { j };
             let kp = k_slab.add(slot * hd);
             let mut a0 = _mm256_setzero_ps();
             let mut a1 = _mm256_setzero_ps();
@@ -4341,6 +4665,10 @@ pub unsafe fn f32_kernel_1x16(x: *const f32, wp: *const f32, kc: usize, y: *mut 
             *scores.add(6 * scores_stride + idx) = if j >= j_lo_b[6] && j <= poses[6] { hsum256(a6) * scale } else { 0.0 };
             *scores.add(7 * scores_stride + idx) = if j >= j_lo_b[7] && j <= poses[7] { hsum256(a7) * scale } else { 0.0 };
             j += 1;
+            slot += 1;
+            if sliding && slot == cap {
+                slot = 0;
+            }
         }
     }
 
@@ -4375,8 +4703,8 @@ pub unsafe fn f32_kernel_1x16(x: *const f32, wp: *const f32, kc: usize, y: *mut 
             let mut o6 = _mm256_setzero_ps();
             let mut o7 = _mm256_setzero_ps();
             let mut j = j_lo;
+            let mut slot = if sliding { j_lo % cap } else { j_lo };
             while j <= j_hi {
-                let slot = if sliding { j % cap } else { j };
                 let vv = _mm256_loadu_ps(v_slab.add(slot * hd + c));
                 let idx = j - j_lo;
                 o0 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*scores.add(idx)), vv, o0);
@@ -4388,6 +4716,10 @@ pub unsafe fn f32_kernel_1x16(x: *const f32, wp: *const f32, kc: usize, y: *mut 
                 o6 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*scores.add(6 * scores_stride + idx)), vv, o6);
                 o7 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*scores.add(7 * scores_stride + idx)), vv, o7);
                 j += 1;
+                slot += 1;
+                if sliding && slot == cap {
+                    slot = 0;
+                }
             }
             _mm256_storeu_ps(out.add(head_off + c), o0);
             _mm256_storeu_ps(out.add(out_stride + head_off + c), o1);
@@ -4422,10 +4754,14 @@ pub unsafe fn f32_kernel_1x16(x: *const f32, wp: *const f32, kc: usize, y: *mut 
         npos: usize,
     ) {
         debug_assert_eq!(hd % 32, 0);
+        let mut slot = if sliding {
+            if j0 < cap { j0 } else { j0 % cap }
+        } else {
+            j0
+        };
         for idx in 0..npos {
             let j = j0 + idx;
             debug_assert!(j <= p);
-            let slot = if sliding { j % cap } else { j };
             let kp = k_slab.add(slot * hd);
             let mut a = [_mm256_setzero_ps(); 16];
             let mut c = 0usize;
@@ -4446,6 +4782,10 @@ pub unsafe fn f32_kernel_1x16(x: *const f32, wp: *const f32, kc: usize, y: *mut 
             for g in 0..4 {
                 *scores.add(g * npos + idx) =
                     hsum256(_mm256_add_ps(_mm256_add_ps(a[g * 4], a[g * 4 + 1]), _mm256_add_ps(a[g * 4 + 2], a[g * 4 + 3]))) * scale;
+            }
+            slot += 1;
+            if sliding && slot == cap {
+                slot = 0;
             }
         }
     }
@@ -5019,6 +5359,85 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn xquant_silu_mul_matches_unfused() {
+        if !has_avx2() {
+            return;
+        }
+        let mut st = 0xabcdef01u64;
+        let mut rnd = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((st >> 40) as f32) / ((1u64 << 24) as f32)) * 4.0 - 2.0
+        };
+        let t = 16usize;
+        let cols = 512usize;
+        let gate: Vec<f32> = (0..t * cols).map(|_| rnd()).collect();
+        let up: Vec<f32> = (0..t * cols).map(|_| rnd()).collect();
+        let pool = Pool::new(4);
+        let fused = XQuant::new_gemm8x8_silu_mul(&gate, &up, t, cols, &pool);
+        let mut tmp = gate.clone();
+        silu_mul(&mut tmp, &up);
+        let refq = XQuant::new_gemm8x8(&tmp, t, cols, &pool);
+        assert_eq!(fused.q32.len(), refq.q32.len());
+        assert_eq!(fused.q32, refq.q32, "q32 mismatch");
+        for i in 0..refq.s32.len() {
+            assert_eq!(fused.s32[i].to_bits(), refq.s32[i].to_bits(), "s32 mismatch at {i}");
+            assert_eq!(fused.sum32[i].to_bits(), refq.sum32[i].to_bits(), "sum32 mismatch at {i}");
+        }
+        assert_eq!(fused.actb.b, refq.actb.b, "actb mismatch");
+    }
+
+    #[test]
+    fn gemm8x8_silu_pair_matches_unfused() {
+        if !has_avx2() {
+            return;
+        }
+        let mut st = 0x31415926u64;
+        let mut rnd = move || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((st >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        };
+        let pool = Pool::new(4);
+        for &(rows, cols, t) in &[(32usize, 256usize, 16usize), (64, 512, 32)] {
+            let mut dg = Vec::new();
+            let mut du = Vec::new();
+            for _ in 0..rows {
+                let mut fr = vec![0f32; cols];
+                for v in fr.iter_mut() {
+                    *v = rnd() * 0.1;
+                }
+                dg.extend_from_slice(&crate::quant::quantize_q4k_row(&fr));
+                for v in fr.iter_mut() {
+                    *v = rnd() * 0.1;
+                }
+                du.extend_from_slice(&crate::quant::quantize_q4k_row(&fr));
+            }
+            let gate = Mat::from_q4k_quantized(rows, cols, dg);
+            let up = Mat::from_q4k_quantized(rows, cols, du);
+            let mut x = vec![0f32; t * cols];
+            for v in x.iter_mut() {
+                *v = rnd();
+            }
+            let xq = XQuant::new_gemm8x8(&x, t, cols, &pool);
+            let wg = gate.w8().unwrap();
+            let wu = up.w8().unwrap();
+            let mut got = vec![0f32; t * rows];
+            unsafe {
+                matmul_q4k_gemm8x8_silu_pair(&pool, wg, wu, &xq.actb, &xq, got.as_mut_ptr() as usize);
+            }
+            let mut yg = vec![0f32; t * rows];
+            let mut yu = vec![0f32; t * rows];
+            unsafe {
+                matmul_q4k_gemm8x8(&pool, wg, &xq.actb, &xq, t, &mut yg);
+                matmul_q4k_gemm8x8(&pool, wu, &xq.actb, &xq, t, &mut yu);
+            }
+            silu_mul(&mut yg, &yu);
+            for i in 0..got.len() {
+                assert_eq!(got[i].to_bits(), yg[i].to_bits(), "silu pair mismatch at {i} rows={rows} cols={cols} t={t}");
+            }
+        }
+    }
+
 }
 
 /// In-place softmax (max-subtracted). AVX2 polynomial exp on x86_64 with

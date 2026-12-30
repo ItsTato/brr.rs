@@ -1,6 +1,14 @@
 use brr::model::Model;
 use std::path::Path;
 
+fn print_prof(tag: &str) {
+    let names = ["conv_in","conv_out","qkv_gate","attn","o_proj","ffn_gate_up","ffn_down","lm_head","unused8","norm_attn","norm_post_attn","add","norm_ffn","norm_post_ffn","conv_loop","silu","pass1","pass2","embed"];
+    for (idx, ms) in brr::model::profile_take() {
+        let name = names.get(idx).copied().unwrap_or("other");
+        eprintln!("{tag} {name}: {:.2} ms", ms);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
@@ -36,6 +44,7 @@ fn main() {
     let t0 = std::time::Instant::now();
     let mut logits = model.prefill(&ids);
     eprintln!("prefill {} tokens in {:.2} ms", ids.len(), t0.elapsed().as_secs_f64() * 1000.0);
+    print_prof("PREF");
     let mut generated = Vec::new();
     for s in 0..steps {
         let mut top: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
@@ -61,9 +70,6 @@ fn main() {
             eprintln!("  decode in {:.2} ms", td.elapsed().as_secs_f64() * 1000.0);
         }
     }
-    for (idx, ms) in brr::model::profile_take() {
-        let name = ["conv_in","conv_out","qkv_gate","attn","o_proj","ffn_gate_up","ffn_down","lm_head"][idx.min(7)];
-        eprintln!("PROF {name}: {:.2} ms", ms);
-    }
+    print_prof("DEC");
     println!("{}", generated.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
 }

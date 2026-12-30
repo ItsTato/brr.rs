@@ -13,7 +13,9 @@ use crate::quant::{read_f16, QK_K};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub static PROF_NS: [AtomicU64; 12] = [
+pub static PROF_NS: [AtomicU64; 20] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
@@ -349,6 +351,10 @@ struct ForwardWs {
     logits_all: Vec<f32>,
     gated: Vec<f32>,
     conv_out: Vec<f32>,
+    rope_cos_full: Vec<f32>,
+    rope_sin_full: Vec<f32>,
+    rope_cos_swa: Vec<f32>,
+    rope_sin_swa: Vec<f32>,
 }
 
 fn ensure_len(v: &mut Vec<f32>, n: usize) {
@@ -915,10 +921,30 @@ impl Model {
             logits_all: mut logits_all_v,
             gated: mut gated_v,
             conv_out: mut conv_out_v,
+            rope_cos_full: mut rope_cos_full_v,
+            rope_sin_full: mut rope_sin_full_v,
+            rope_cos_swa: mut rope_cos_swa_v,
+            rope_sin_swa: mut rope_sin_swa_v,
         } = ws;
         ensure_len(&mut cur_v, t * d);
         cur_v[..t * d].copy_from_slice(input);
         let cur: &mut [f32] = &mut cur_v[..t * d];
+        // Precompute RoPE cos/sin once per forward for all attention layers.
+        ensure_len(&mut rope_cos_full_v, t * 32);
+        ensure_len(&mut rope_sin_full_v, t * 32);
+        ensure_len(&mut rope_cos_swa_v, t * 64);
+        ensure_len(&mut rope_sin_swa_v, t * 64);
+        fill_rope_tables(
+            start,
+            t,
+            &self.inv_freq_full,
+            &self.inv_freq_swa,
+            &mut rope_cos_full_v[..t * 32],
+            &mut rope_sin_full_v[..t * 32],
+            &mut rope_cos_swa_v[..t * 64],
+            &mut rope_sin_swa_v[..t * 64],
+            &self.pool,
+        );
         // Tap capture setup: tap_map[li] = slot k in tap_layers, if any.
         let n_tap = tap_layers.len();
         let mut tap_map: Vec<Option<usize>> = vec![None; self.config.n_layer];
@@ -954,7 +980,9 @@ impl Model {
             // ---- operator pre-norm ----
             ensure_len(&mut h_v, t * d);
             let h: &mut [f32] = &mut h_v[..t * d];
+            let tp_n = std::time::Instant::now();
             rmsnorm_rows_par(&cur, t, d, &self.layers[li].attn_norm, self.config.eps, &mut *h, &self.pool);
+            prof_add(9, tp_n);
 
             ensure_len(&mut op_out_v, t * d);
             let op_out: &mut [f32] = &mut op_out_v[..t * d];
@@ -971,111 +999,25 @@ impl Model {
                     let y: &mut [f32] = &mut y_v[..t * d];
                     let state = self.conv_states[li].as_mut().unwrap();
                     let ksize = self.config.l_cache;
-                    let km1 = ksize - 1;
-                    ensure_len(&mut gated_v, d);
-                    let gated: &mut [f32] = &mut gated_v[..d];
-                    ensure_len(&mut conv_out_v, d);
-                    let conv_out: &mut [f32] = &mut conv_out_v[..d];
-                    let nthreads = self.pool.threads();
-                    if t >= 16 && nthreads > 1 {
-                        // Prefill: split the short-conv elementwise work by
-                        // channel instead of running all tokens serially on the
-                        // main thread. Channels are fully independent; each
-                        // worker runs the same per-token recurrence on its slice
-                        // (identical arithmetic, bit-identical outputs).
-                        let nt = nthreads.min(d);
-                        let hist_addr = state.hist.as_mut_ptr() as usize;
-                        let bcx_addr = bcx.as_ptr() as usize;
-                        let y_addr = y.as_mut_ptr() as usize;
-                        let snap_addr = conv_snap.as_mut().map_or(0usize, |s| s.gated.as_mut_ptr() as usize);
-                        let cw_ref: &[f32] = &cw.conv_w;
-                        let pool = &self.pool;
-                        pool.run(|idx| {
-                            if idx >= nt {
-                                return;
-                            }
-                            let (j0, j1) = crate::pool::split_range(d, nt, idx);
-                            let chunk = j1 - j0;
-                            if chunk == 0 {
-                                return;
-                            }
-                            let mut gated = vec![0f32; chunk];
-                            for ti in 0..t {
-                                unsafe {
-                                    let row = (bcx_addr as *const f32).add(ti * 3 * d);
-                                    for jj in 0..chunk {
-                                        let j = j0 + jj;
-                                        gated[jj] = *row.add(j) * *row.add(2 * d + j);
-                                    }
-                                    if snap_addr != 0 {
-                                        let base = (conv_idx * t + ti) * d + j0;
-                                        std::slice::from_raw_parts_mut((snap_addr as *mut f32).add(base), chunk)
-                                            .copy_from_slice(&gated);
-                                    }
-                                    let hist = hist_addr as *mut f32;
-                                    let out = std::slice::from_raw_parts_mut((y_addr as *mut f32).add(ti * d + j0), chunk);
-                                    for x in out.iter_mut() {
-                                        *x = 0.0;
-                                    }
-                                    for k in 0..km1 {
-                                        let x = std::slice::from_raw_parts((hist as *const f32).add(k * d + j0), chunk);
-                                        let w = &cw_ref[k * d + j0..k * d + j1];
-                                        for jj in 0..chunk {
-                                            out[jj] += x[jj] * w[jj];
-                                        }
-                                    }
-                                    {
-                                        let w = &cw_ref[km1 * d + j0..km1 * d + j1];
-                                        for jj in 0..chunk {
-                                            out[jj] += gated[jj] * w[jj];
-                                        }
-                                    }
-                                    for jj in 0..chunk {
-                                        out[jj] = *row.add(d + j0 + jj) * out[jj];
-                                    }
-                                    for k in 0..km1 - 1 {
-                                        std::ptr::copy(
-                                            (hist as *const f32).add((k + 1) * d + j0),
-                                            hist.add(k * d + j0),
-                                            chunk,
-                                        );
-                                    }
-                                    std::ptr::copy(gated.as_ptr(), hist.add((km1 - 1) * d + j0), chunk);
-                                }
-                            }
-                        });
-                    } else {
-                        for ti in 0..t {
-                            let row = &bcx[ti * 3 * d..(ti + 1) * 3 * d];
-                            let b = &row[0..d];
-                            let c = &row[d..2 * d];
-                            let x = &row[2 * d..3 * d];
-                            for j in 0..d {
-                                gated[j] = b[j] * x[j];
-                            }
-                            if let Some(snap) = conv_snap.as_mut() {
-                                let base = (conv_idx * t + ti) * d;
-                                snap.gated[base..base + d].copy_from_slice(&gated);
-                            }
-                            // causal depthwise conv width K over [hist..., gated]
-                            // window: hist[0..km1] then gated
-                            conv_depthwise(
-                                &state.hist,
-                                &gated,
-                                &cw.conv_w,
-                                d,
-                                ksize,
-                                &mut *conv_out,
-                            );
-                            let ydst = &mut y[ti * d..(ti + 1) * d];
-                            for j in 0..d {
-                                ydst[j] = c[j] * conv_out[j];
-                            }
-                            // shift history: drop oldest row, append gated
-                            state.hist.copy_within(d..km1 * d, 0);
-                            state.hist[(km1 - 1) * d..].copy_from_slice(&gated);
-                        }
+                    ensure_len(&mut gated_v, t * d);
+                    let gated: &mut [f32] = &mut gated_v[..t * d];
+                    let tp_c = std::time::Instant::now();
+                    shortconv_prefill(
+                        &bcx,
+                        t,
+                        d,
+                        &cw.conv_w,
+                        ksize,
+                        &mut state.hist,
+                        gated,
+                        y,
+                        &self.pool,
+                    );
+                    if let Some(snap) = conv_snap.as_mut() {
+                        let base = conv_idx * t * d;
+                        snap.gated[base..base + t * d].copy_from_slice(&gated);
                     }
+                    prof_add(14, tp_c);
                     let tp = std::time::Instant::now();
                     cw.out_proj.matmul(&y, t, &mut *op_out, &self.pool);
                     prof_add(1, tp);
@@ -1106,15 +1048,18 @@ impl Model {
 
                     let tp_attn = std::time::Instant::now();
                     let sliding = layer.kind == LayerKind::Sliding;
-                    let inv = if sliding { &self.inv_freq_swa } else { &self.inv_freq_full };
                     let nrot = if sliding { 64 } else { 32 };
                     let win = self.config.sliding_window;
                     ensure_len(&mut attn_out_v, t * d);
                     let attn_out: &mut [f32] = &mut attn_out_v[..t * d];
-                    let mut cos = [0f32; 64];
-                    let mut sin = [0f32; 64];
+                    let tp_p1 = std::time::Instant::now();
                     // Pass 1: Q/K RMSNorm + RoPE, append K/V to the cache.
                     let pass1_par = t >= 8 && self.pool.threads() > 1;
+                    let (cos_tab, sin_tab): (&[f32], &[f32]) = if sliding {
+                        (&rope_cos_swa_v[..t * 64], &rope_sin_swa_v[..t * 64])
+                    } else {
+                        (&rope_cos_full_v[..t * 32], &rope_sin_full_v[..t * 32])
+                    };
                     if pass1_par {
                         let cache = self.kv[li].as_mut().unwrap();
                         let cap = cache.cap;
@@ -1126,6 +1071,8 @@ impl Model {
                         let vaddr = v.as_ptr() as usize;
                         let ckaddr = cache.k.as_mut_ptr() as usize;
                         let cvaddr = cache.v.as_mut_ptr() as usize;
+                        let cos_addr = cos_tab.as_ptr() as usize;
+                        let sin_addr = sin_tab.as_ptr() as usize;
                         let qn = aw.q_norm.as_slice();
                         let kn = aw.k_norm.as_slice();
                         // With a ring cache and t > cap, only the last cap
@@ -1140,38 +1087,37 @@ impl Model {
                                 return;
                             }
                             let (a, b) = crate::pool::split_range(t, nt, wid);
-                            let mut cos = [0f32; 64];
-                            let mut sin = [0f32; 64];
                             for ti in a..b {
                                 let p = start + ti;
-                                for i in 0..nrot {
-                                    let x = p as f32 * inv[i];
-                                    cos[i] = x.cos();
-                                    sin[i] = x.sin();
-                                }
+                                let cs = unsafe { std::slice::from_raw_parts((cos_addr as *const f32).add(ti * nrot), nrot) };
+                                let sn = unsafe { std::slice::from_raw_parts((sin_addr as *const f32).add(ti * nrot), nrot) };
                                 unsafe {
                                     let qbase = (qaddr as *mut f32).add(ti * nq);
+                                    let qrow = std::slice::from_raw_parts_mut(qbase, nq);
+                                    rmsnorm_heads8_inplace(qrow, nheads, hd, qn, eps);
                                     for hh in 0..nheads {
-                                        let qh = std::slice::from_raw_parts_mut(qbase.add(hh * hd), hd);
-                                        rmsnorm_vec_inplace(qh, qn, eps);
-                                        apply_rope(qh, &cos, &sin, nrot, hd);
+                                        apply_rope(&mut qrow[hh * hd..(hh + 1) * hd], cs, sn, nrot, hd);
                                     }
                                     if ti >= first_write {
                                         let kbase = (kaddr as *mut f32).add(ti * nkv);
+                                        let krow = std::slice::from_raw_parts_mut(kbase, nkv);
+                                        rmsnorm_heads8_inplace(krow, nkv_heads, hd, kn, eps);
                                         let slot = if sliding { p % cap } else { p };
                                         for hh in 0..nkv_heads {
-                                            let kh = std::slice::from_raw_parts_mut(kbase.add(hh * hd), hd);
-                                            rmsnorm_vec_inplace(kh, kn, eps);
-                                            apply_rope(kh, &cos, &sin, nrot, hd);
+                                            let kh = &mut krow[hh * hd..(hh + 1) * hd];
+                                            apply_rope(kh, cs, sn, nrot, hd);
                                             let kdst = (hh * cap + slot) * hd;
-                                            std::slice::from_raw_parts_mut((ckaddr as *mut f32).add(kdst), hd)
-                                                .copy_from_slice(kh);
-                                            let vsrc = std::slice::from_raw_parts(
-                                                (vaddr as *const f32).add(ti * nkv + hh * hd),
+                                            std::ptr::copy_nonoverlapping(
+                                                kh.as_ptr(),
+                                                (ckaddr as *mut f32).add(kdst),
                                                 hd,
                                             );
-                                            std::slice::from_raw_parts_mut((cvaddr as *mut f32).add(kdst), hd)
-                                                .copy_from_slice(vsrc);
+                                            let vsrc = (vaddr as *const f32).add(ti * nkv + hh * hd);
+                                            std::ptr::copy_nonoverlapping(
+                                                vsrc,
+                                                (cvaddr as *mut f32).add(kdst),
+                                                hd,
+                                            );
                                         }
                                     }
                                 }
@@ -1182,21 +1128,30 @@ impl Model {
                         let cap = cache.cap;
                         for ti in 0..t {
                             let p = start + ti;
-                            for i in 0..nrot {
-                                let a = p as f32 * inv[i];
-                                cos[i] = a.cos();
-                                sin[i] = a.sin();
-                            }
+                            let cs = &cos_tab[ti * nrot..(ti + 1) * nrot];
+                            let sn = &sin_tab[ti * nrot..(ti + 1) * nrot];
+                            rmsnorm_heads8_inplace(
+                                &mut q[ti * nq..(ti + 1) * nq],
+                                self.config.n_head,
+                                hd,
+                                &aw.q_norm,
+                                self.config.eps,
+                            );
                             for hh in 0..self.config.n_head {
                                 let qh = &mut q[ti * nq + hh * hd..ti * nq + (hh + 1) * hd];
-                                rmsnorm_vec_inplace(qh, &aw.q_norm, self.config.eps);
-                                apply_rope(qh, &cos, &sin, nrot, hd);
+                                apply_rope(qh, cs, sn, nrot, hd);
                             }
                             let slot = if sliding { p % cap } else { p };
+                            rmsnorm_heads8_inplace(
+                                &mut k[ti * nkv..(ti + 1) * nkv],
+                                self.config.n_head_kv,
+                                hd,
+                                &aw.k_norm,
+                                self.config.eps,
+                            );
                             for hh in 0..self.config.n_head_kv {
                                 let kh = &mut k[ti * nkv + hh * hd..ti * nkv + (hh + 1) * hd];
-                                rmsnorm_vec_inplace(kh, &aw.k_norm, self.config.eps);
-                                apply_rope(kh, &cos, &sin, nrot, hd);
+                                apply_rope(kh, cs, sn, nrot, hd);
                                 let kdst = (hh * cap + slot) * hd;
                                 cache.k[kdst..kdst + hd].copy_from_slice(kh);
                                 let vsrc = &v[ti * nkv + hh * hd..ti * nkv + (hh + 1) * hd];
@@ -1204,6 +1159,8 @@ impl Model {
                             }
                         }
                     }
+                    prof_add(16, tp_p1);
+                    let tp_p2 = std::time::Instant::now();
                     // Pass 2: attention, parallel over query positions for prefill.
                     {
                         let cache: &KvCache = self.kv[li].as_ref().unwrap();
@@ -1629,6 +1586,7 @@ impl Model {
                             worker_scalar(0, t);
                         }
                     }
+                    prof_add(17, tp_p2);
                     prof_add(3, tp_attn);
                     let tp = std::time::Instant::now();
                     aw.o_proj.matmul(&attn_out, t, &mut *op_out, &self.pool);
@@ -1637,15 +1595,16 @@ impl Model {
             }
 
             // sandwich post-attention norm + residual
-            ensure_len(&mut tmp_v, t * d);
-            let tmp: &mut [f32] = &mut tmp_v[..t * d];
-            rmsnorm_rows_par(&op_out, t, d, &layer.post_attn_norm, self.config.eps, &mut *tmp, &self.pool);
-            add_inplace_par(&mut *cur, &tmp, &self.pool);
+            let tp_n = std::time::Instant::now();
+            rmsnorm_add_rows_par(&op_out, t, d, &layer.post_attn_norm, self.config.eps, &mut *cur, &self.pool);
+            prof_add(10, tp_n);
 
             // ---- FFN ----
             ensure_len(&mut h2_v, t * d);
             let h2: &mut [f32] = &mut h2_v[..t * d];
+            let tp_n = std::time::Instant::now();
             rmsnorm_rows_par(&cur, t, d, &layer.ffn_norm, self.config.eps, &mut *h2, &self.pool);
+            prof_add(12, tp_n);
             let nf = self.config.n_ff;
             ensure_len(&mut gate_f_v, t * nf);
             let gate_f: &mut [f32] = &mut gate_f_v[..t * nf];
@@ -1660,16 +1619,17 @@ impl Model {
                 &self.pool,
             );
             prof_add(5, tp);
+            let tp_s = std::time::Instant::now();
             crate::kernels::silu_mul_par(&mut *gate_f, &up_f, &self.pool);
+            prof_add(15, tp_s);
             ensure_len(&mut down_v, t * d);
             let down: &mut [f32] = &mut down_v[..t * d];
             let tp = std::time::Instant::now();
             layer.ffn_down.matmul(&gate_f, t, &mut *down, &self.pool);
             prof_add(6, tp);
-            ensure_len(&mut tmp2_v, t * d);
-            let tmp2: &mut [f32] = &mut tmp2_v[..t * d];
-            rmsnorm_rows_par(&down, t, d, &layer.post_ffn_norm, self.config.eps, &mut *tmp2, &self.pool);
-            add_inplace_par(&mut *cur, &tmp2, &self.pool);
+            let tp_n = std::time::Instant::now();
+            rmsnorm_add_rows_par(&down, t, d, &layer.post_ffn_norm, self.config.eps, &mut *cur, &self.pool);
+            prof_add(13, tp_n);
         }
         self.pos += t;
 
@@ -1782,6 +1742,10 @@ impl Model {
             logits_all: logits_all_v,
             gated: gated_v,
             conv_out: conv_out_v,
+            rope_cos_full: rope_cos_full_v,
+            rope_sin_full: rope_sin_full_v,
+            rope_cos_swa: rope_cos_swa_v,
+            rope_sin_swa: rope_sin_swa_v,
         };
         ForwardExOut { logits, argmax_all, taps: taps_out, conv_snap }
     }
@@ -1837,6 +1801,10 @@ impl Model {
             logits_all: logits_all_v,
             gated: gated_v,
             conv_out: conv_out_v,
+            rope_cos_full: mut rope_cos_full_v,
+            rope_sin_full: mut rope_sin_full_v,
+            rope_cos_swa: mut rope_cos_swa_v,
+            rope_sin_swa: mut rope_sin_swa_v,
         } = ws;
         let mut cur_v = cur_v;
         let mut h_v = h_v;
@@ -1864,6 +1832,24 @@ impl Model {
         }
         let cur: &mut [f32] = &mut cur_v[..bsz * d];
         let positions: Vec<usize> = seqs.iter().map(|s| s.pos).collect();
+        // Precompute RoPE cos/sin per sequence once for all attention layers.
+        ensure_len(&mut rope_cos_full_v, bsz * 32);
+        ensure_len(&mut rope_sin_full_v, bsz * 32);
+        ensure_len(&mut rope_cos_swa_v, bsz * 64);
+        ensure_len(&mut rope_sin_swa_v, bsz * 64);
+        for b in 0..bsz {
+            let p = positions[b];
+            for i in 0..32 {
+                let a = p as f32 * self.inv_freq_full[i];
+                rope_cos_full_v[b * 32 + i] = a.cos();
+                rope_sin_full_v[b * 32 + i] = a.sin();
+            }
+            for i in 0..64 {
+                let a = p as f32 * self.inv_freq_swa[i];
+                rope_cos_swa_v[b * 64 + i] = a.cos();
+                rope_sin_swa_v[b * 64 + i] = a.sin();
+            }
+        }
         for li in 0..self.config.n_layer {
             let layer = &self.layers[li];
             ensure_len(&mut h_v, bsz * d);
@@ -1921,32 +1907,41 @@ impl Model {
                         &self.pool,
                     );
                     let sliding = layer.kind == LayerKind::Sliding;
-                    let inv = if sliding { &self.inv_freq_swa } else { &self.inv_freq_full };
                     let nrot = if sliding { 64 } else { 32 };
                     let win = self.config.sliding_window;
-                    let mut cos = [0f32; 64];
-                    let mut sin = [0f32; 64];
                     // Pass 1: per-seq Q/K norm + RoPE, append K/V to each seq cache.
                     for b in 0..bsz {
                         let p = positions[b];
-                        for i in 0..nrot {
-                            let a = p as f32 * inv[i];
-                            cos[i] = a.cos();
-                            sin[i] = a.sin();
-                        }
+                        let (cs, sn): (&[f32], &[f32]) = if sliding {
+                            (&rope_cos_swa_v[b * 64..(b + 1) * 64], &rope_sin_swa_v[b * 64..(b + 1) * 64])
+                        } else {
+                            (&rope_cos_full_v[b * 32..(b + 1) * 32], &rope_sin_full_v[b * 32..(b + 1) * 32])
+                        };
+                        rmsnorm_heads8_inplace(
+                            &mut q[b * nq..(b + 1) * nq],
+                            self.config.n_head,
+                            hd,
+                            &aw.q_norm,
+                            self.config.eps,
+                        );
                         for hh in 0..self.config.n_head {
                             let qh = &mut q[b * nq + hh * hd..b * nq + (hh + 1) * hd];
-                            rmsnorm_vec_inplace(qh, &aw.q_norm, self.config.eps);
-                            apply_rope(qh, &cos, &sin, nrot, hd);
+                            apply_rope(qh, cs, sn, nrot, hd);
                         }
                         let cache = seqs[b].kv[li].as_mut().unwrap();
                         let cap = cache.cap;
                         let slot = if sliding { p % cap } else { p };
                         assert!(slot < cap, "batch seq context overflow at pos {p} cap {cap}");
+                        rmsnorm_heads8_inplace(
+                            &mut k[b * nkv..(b + 1) * nkv],
+                            self.config.n_head_kv,
+                            hd,
+                            &aw.k_norm,
+                            self.config.eps,
+                        );
                         for hh in 0..self.config.n_head_kv {
                             let kh = &mut k[b * nkv + hh * hd..b * nkv + (hh + 1) * hd];
-                            rmsnorm_vec_inplace(kh, &aw.k_norm, self.config.eps);
-                            apply_rope(kh, &cos, &sin, nrot, hd);
+                            apply_rope(kh, cs, sn, nrot, hd);
                             let kdst = (hh * cap + slot) * hd;
                             cache.k[kdst..kdst + hd].copy_from_slice(kh);
                             let vsrc = &v[b * nkv + hh * hd..b * nkv + (hh + 1) * hd];
@@ -2032,10 +2027,7 @@ impl Model {
                     aw.o_proj.matmul(&attn_out[..bsz * d], bsz, &mut *op_out, &self.pool);
                 }
             }
-            ensure_len(&mut tmp_v, bsz * d);
-            let tmp: &mut [f32] = &mut tmp_v[..bsz * d];
-            rmsnorm_rows_par(op_out, bsz, d, &layer.post_attn_norm, self.config.eps, &mut *tmp, &self.pool);
-            add_inplace(&mut *cur, tmp);
+            rmsnorm_add_rows_par(op_out, bsz, d, &layer.post_attn_norm, self.config.eps, &mut *cur, &self.pool);
             ensure_len(&mut h2_v, bsz * d);
             let h2: &mut [f32] = &mut h2_v[..bsz * d];
             rmsnorm_rows_par(cur, bsz, d, &layer.ffn_norm, self.config.eps, &mut *h2, &self.pool);
@@ -2055,10 +2047,7 @@ impl Model {
             ensure_len(&mut down_v, bsz * d);
             let down: &mut [f32] = &mut down_v[..bsz * d];
             layer.ffn_down.matmul(gate_f, bsz, &mut *down, &self.pool);
-            ensure_len(&mut tmp2_v, bsz * d);
-            let tmp2: &mut [f32] = &mut tmp2_v[..bsz * d];
-            rmsnorm_rows_par(down, bsz, d, &layer.post_ffn_norm, self.config.eps, &mut *tmp2, &self.pool);
-            add_inplace(&mut *cur, tmp2);
+            rmsnorm_add_rows_par(down, bsz, d, &layer.post_ffn_norm, self.config.eps, &mut *cur, &self.pool);
         }
         for seq in seqs.iter_mut() {
             seq.pos += 1;
@@ -2096,6 +2085,10 @@ impl Model {
             logits_all: logits_all_v,
             gated: gated_v,
             conv_out: conv_out_v,
+            rope_cos_full: rope_cos_full_v,
+            rope_sin_full: rope_sin_full_v,
+            rope_cos_swa: rope_cos_swa_v,
+            rope_sin_swa: rope_sin_swa_v,
         };
     }
 
@@ -2148,6 +2141,43 @@ fn with_score_scratch(
         }
         f(&mut v[..need]);
     });
+}
+
+/// Accumulate `out[gi*hd..(gi+1)*hd] += scores[gi*npos+idx] * vj` for all
+/// `gi in 0..ng`. The common ng==4 case updates all four heads from one V
+/// load with the same per-element mul+add order as `axpy_f32` (bit-exact).
+#[inline]
+fn gqa_axpy_heads(out: &mut [f32], vj: &[f32], scores: &[f32], npos: usize, idx: usize, ng: usize, hd: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if ng == 4 && hd % 8 == 0 && crate::kernels::has_avx2() {
+        unsafe {
+            use std::arch::x86_64::*;
+            let o = out.as_mut_ptr();
+            let w0 = _mm256_set1_ps(*scores.get_unchecked(idx));
+            let w1 = _mm256_set1_ps(*scores.get_unchecked(npos + idx));
+            let w2 = _mm256_set1_ps(*scores.get_unchecked(2 * npos + idx));
+            let w3 = _mm256_set1_ps(*scores.get_unchecked(3 * npos + idx));
+            let vp = vj.as_ptr();
+            let mut c = 0usize;
+            while c + 8 <= hd {
+                let vv = _mm256_loadu_ps(vp.add(c));
+                let p0 = o.add(c);
+                let p1 = o.add(hd + c);
+                let p2 = o.add(2 * hd + c);
+                let p3 = o.add(3 * hd + c);
+                _mm256_storeu_ps(p0, _mm256_add_ps(_mm256_loadu_ps(p0), _mm256_mul_ps(w0, vv)));
+                _mm256_storeu_ps(p1, _mm256_add_ps(_mm256_loadu_ps(p1), _mm256_mul_ps(w1, vv)));
+                _mm256_storeu_ps(p2, _mm256_add_ps(_mm256_loadu_ps(p2), _mm256_mul_ps(w2, vv)));
+                _mm256_storeu_ps(p3, _mm256_add_ps(_mm256_loadu_ps(p3), _mm256_mul_ps(w3, vv)));
+                c += 8;
+            }
+            return;
+        }
+    }
+    for gi in 0..ng {
+        let w = scores[gi * npos + idx];
+        axpy_f32(&mut out[gi * hd..(gi + 1) * hd], vj, w);
+    }
 }
 
 /// Single-token decode attention for query heads `h0..h1` sharing KV head
@@ -2222,12 +2252,17 @@ fn attention_decode_gqa(
             *x = 0.0;
         }
     }
-    for (idx, j) in (j0..=p).enumerate() {
-        let vslot = j % cap;
+    let mut vslot = if sliding {
+        if j0 < cap { j0 } else { j0 % cap }
+    } else {
+        j0
+    };
+    for (idx, _j) in (j0..=p).enumerate() {
         let vj = &vslab[vslot * hd..(vslot + 1) * hd];
-        for gi in 0..ng {
-            let w = scores[gi * npos + idx];
-            axpy_f32(&mut out[gi * hd..(gi + 1) * hd], vj, w);
+        gqa_axpy_heads(out, vj, scores, npos, idx, ng, hd);
+        vslot += 1;
+        if sliding && vslot == cap {
+            vslot = 0;
         }
     }
     for gi in 0..ng {
@@ -2236,6 +2271,124 @@ fn attention_decode_gqa(
         for x in out[gi * hd..(gi + 1) * hd].iter_mut() {
             *x *= g;
         }
+    }
+}
+
+/// Prefill short convolution over `t` rows in one shot: phase A computes
+/// gated rows `b * x`, phase B runs the causal depthwise conv per output row
+/// (independent across tokens given the gated rows and starting history),
+/// and the history is advanced by `t` rows. Exact same per-element arithmetic
+/// order as the sequential per-token loop (`conv_depthwise` + history shift), so
+/// outputs and final history are bit-identical; rows and channels are
+/// parallelized across the pool.
+fn shortconv_prefill(
+    bcx: &[f32],
+    t: usize,
+    d: usize,
+    conv_w: &[f32],
+    ksize: usize,
+    hist: &mut [f32],
+    gated: &mut [f32],
+    y: &mut [f32],
+    pool: &Pool,
+) {
+    let km1 = ksize - 1;
+    debug_assert_eq!(hist.len(), km1 * d);
+    debug_assert_eq!(gated.len(), t * d);
+    debug_assert_eq!(y.len(), t * d);
+    debug_assert_eq!(bcx.len(), t * 3 * d);
+    debug_assert_eq!(conv_w.len(), ksize * d);
+    let nt = pool.threads();
+    let use_par = t >= 16 && nt > 1;
+    let tp = use_par.then(|| nt.min(t));
+    // Phase A: gated = b * x.
+    {
+        let gaddr = gated.as_mut_ptr() as usize;
+        let baddr = bcx.as_ptr() as usize;
+        let do_gated = |t0: usize, t1: usize| {
+            for ti in t0..t1 {
+                unsafe {
+                    let g = std::slice::from_raw_parts_mut((gaddr as *mut f32).add(ti * d), d);
+                    let row = std::slice::from_raw_parts((baddr as *const f32).add(ti * 3 * d), 3 * d);
+                    let b = &row[0..d];
+                    let x = &row[2 * d..3 * d];
+                    for j in 0..d {
+                        g[j] = b[j] * x[j];
+                    }
+                }
+            }
+        };
+        if let Some(nt) = tp {
+            pool.run(|wid| {
+                if wid >= nt {
+                    return;
+                }
+                let (a, b) = crate::pool::split_range(t, nt, wid);
+                do_gated(a, b);
+            });
+        } else {
+            do_gated(0, t);
+        }
+    }
+    // Phase B: causal depthwise conv over [hist ++ gated] then multiply by c.
+    {
+        let hist_addr = hist.as_ptr() as usize;
+        let gaddr = gated.as_ptr() as usize;
+        let baddr = bcx.as_ptr() as usize;
+        let yaddr = y.as_mut_ptr() as usize;
+        let w_addr = conv_w.as_ptr() as usize;
+        let do_conv = |t0: usize, t1: usize| {
+            for ti in t0..t1 {
+                unsafe {
+                    let ydst = std::slice::from_raw_parts_mut((yaddr as *mut f32).add(ti * d), d);
+                    for j in 0..d {
+                        ydst[j] = 0.0;
+                    }
+                    for k in 0..km1 {
+                        let s = ti + k;
+                        let xptr = if s < km1 {
+                            (hist_addr as *const f32).add(s * d)
+                        } else {
+                            (gaddr as *const f32).add((s - km1) * d)
+                        };
+                        let w = std::slice::from_raw_parts((w_addr as *const f32).add(k * d), d);
+                        let x = std::slice::from_raw_parts(xptr, d);
+                        for j in 0..d {
+                            ydst[j] += x[j] * w[j];
+                        }
+                    }
+                    {
+                        let w = std::slice::from_raw_parts((w_addr as *const f32).add(km1 * d), d);
+                        let x = std::slice::from_raw_parts((gaddr as *const f32).add(ti * d), d);
+                        for j in 0..d {
+                            ydst[j] += x[j] * w[j];
+                        }
+                    }
+                    let c = std::slice::from_raw_parts((baddr as *const f32).add(ti * 3 * d + d), d);
+                    for j in 0..d {
+                        ydst[j] = c[j] * ydst[j];
+                    }
+                }
+            }
+        };
+        if let Some(nt) = tp {
+            pool.run(|wid| {
+                if wid >= nt {
+                    return;
+                }
+                let (a, b) = crate::pool::split_range(t, nt, wid);
+                do_conv(a, b);
+            });
+        } else {
+            do_conv(0, t);
+        }
+    }
+    // Advance history: final km1 rows of [hist ++ gated].
+    if t >= km1 {
+        hist.copy_from_slice(&gated[(t - km1) * d..t * d]);
+    } else {
+        hist.copy_within(t * d..km1 * d, 0);
+        hist[(km1 - t) * d..].copy_from_slice(&gated[..t * d]);
     }
 }
 
@@ -2304,7 +2457,7 @@ fn add_inplace_par(a: &mut [f32], b: &[f32], pool: &Pool) {
     });
 }
 
-fn apply_rope(v: &mut [f32], cos: &[f32; 64], sin: &[f32; 64], nrot: usize, head_dim: usize) {
+fn apply_rope(v: &mut [f32], cos: &[f32], sin: &[f32], nrot: usize, head_dim: usize) {
     let half = head_dim / 2;
     for i in 0..nrot {
         let a = v[i];
@@ -2339,10 +2492,497 @@ pub fn rmsnorm_vec_inplace(x: &mut [f32], w: &[f32], eps: f32) {
 }
 
 
+/// Precompute RoPE cos/sin tables for positions `start..start+t` once per
+/// forward: `*_full` holds 32 rotated pairs per token, `*_swa` 64 pairs.
+/// Parallelized over positions for prefill; identical libm calls per
+/// coefficient as computing them inside each attention layer.
+fn fill_rope_tables(
+    start: usize,
+    t: usize,
+    inv_full: &[f32; 64],
+    inv_swa: &[f32; 64],
+    cos_f: &mut [f32],
+    sin_f: &mut [f32],
+    cos_s: &mut [f32],
+    sin_s: &mut [f32],
+    pool: &Pool,
+) {
+    let cf = cos_f.as_mut_ptr() as usize;
+    let sf = sin_f.as_mut_ptr() as usize;
+    let cs = cos_s.as_mut_ptr() as usize;
+    let ss = sin_s.as_mut_ptr() as usize;
+    let do_range = |t0: usize, t1: usize| {
+        for ti in t0..t1 {
+            let p = start + ti;
+            unsafe {
+                let cfp = (cf as *mut f32).add(ti * 32);
+                let sfp = (sf as *mut f32).add(ti * 32);
+                let csp = (cs as *mut f32).add(ti * 64);
+                let ssp = (ss as *mut f32).add(ti * 64);
+                for i in 0..32 {
+                    let a = p as f32 * inv_full[i];
+                    *cfp.add(i) = a.cos();
+                    *sfp.add(i) = a.sin();
+                }
+                for i in 0..64 {
+                    let a = p as f32 * inv_swa[i];
+                    *csp.add(i) = a.cos();
+                    *ssp.add(i) = a.sin();
+                }
+            }
+        }
+    };
+    if t >= 16 && pool.threads() > 1 {
+        let nt = pool.threads().min(t);
+        pool.run(|wid| {
+            if wid >= nt {
+                return;
+            }
+            let (a, b) = crate::pool::split_range(t, nt, wid);
+            do_range(a, b);
+        });
+    } else {
+        do_range(0, t);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn transpose8x8_ps(r: [std::arch::x86_64::__m256; 8]) -> [std::arch::x86_64::__m256; 8] {
+    use std::arch::x86_64::*;
+    let t0 = _mm256_unpacklo_ps(r[0], r[1]);
+    let t1 = _mm256_unpackhi_ps(r[0], r[1]);
+    let t2 = _mm256_unpacklo_ps(r[2], r[3]);
+    let t3 = _mm256_unpackhi_ps(r[2], r[3]);
+    let t4 = _mm256_unpacklo_ps(r[4], r[5]);
+    let t5 = _mm256_unpackhi_ps(r[4], r[5]);
+    let t6 = _mm256_unpacklo_ps(r[6], r[7]);
+    let t7 = _mm256_unpackhi_ps(r[6], r[7]);
+    let tt0 = _mm256_shuffle_ps::<0x44>(t0, t2);
+    let tt1 = _mm256_shuffle_ps::<0xEE>(t0, t2);
+    let tt2 = _mm256_shuffle_ps::<0x44>(t1, t3);
+    let tt3 = _mm256_shuffle_ps::<0xEE>(t1, t3);
+    let tt4 = _mm256_shuffle_ps::<0x44>(t4, t6);
+    let tt5 = _mm256_shuffle_ps::<0xEE>(t4, t6);
+    let tt6 = _mm256_shuffle_ps::<0x44>(t5, t7);
+    let tt7 = _mm256_shuffle_ps::<0xEE>(t5, t7);
+    [
+        _mm256_permute2f128_ps::<0x20>(tt0, tt4),
+        _mm256_permute2f128_ps::<0x20>(tt1, tt5),
+        _mm256_permute2f128_ps::<0x20>(tt2, tt6),
+        _mm256_permute2f128_ps::<0x20>(tt3, tt7),
+        _mm256_permute2f128_ps::<0x31>(tt0, tt4),
+        _mm256_permute2f128_ps::<0x31>(tt1, tt5),
+        _mm256_permute2f128_ps::<0x31>(tt2, tt6),
+        _mm256_permute2f128_ps::<0x31>(tt3, tt7),
+    ]
+}
+
+/// 1 / sqrt(mean(x^2) + eps) for 8 rows at once: each AVX2 lane holds one
+/// row and accumulates `ss += v*v` in the same element order as the scalar
+/// rmsnorm, using mul+add (no FMA) so the result is bit-identical.
+/// Requires `d % 8 == 0`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rmsnorm8_inv(base: *const f32, stride: usize, d: usize, eps: f32) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(d % 8, 0);
+    let mut acc = _mm256_setzero_ps();
+    let mut c = 0usize;
+    while c < d {
+        let cols = transpose8x8_ps([
+            _mm256_loadu_ps(base.add(c)),
+            _mm256_loadu_ps(base.add(stride + c)),
+            _mm256_loadu_ps(base.add(2 * stride + c)),
+            _mm256_loadu_ps(base.add(3 * stride + c)),
+            _mm256_loadu_ps(base.add(4 * stride + c)),
+            _mm256_loadu_ps(base.add(5 * stride + c)),
+            _mm256_loadu_ps(base.add(6 * stride + c)),
+            _mm256_loadu_ps(base.add(7 * stride + c)),
+        ]);
+        for &col in cols.iter() {
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(col, col));
+        }
+        c += 8;
+    }
+    let nv = _mm256_set1_ps(d as f32);
+    let epsv = _mm256_set1_ps(eps);
+    let one = _mm256_set1_ps(1.0);
+    _mm256_div_ps(one, _mm256_sqrt_ps(_mm256_add_ps(_mm256_div_ps(acc, nv), epsv)))
+}
+
+/// out = (x * inv) * w for 8 rows; `inv` holds one inverse-RMS lane per row.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rmsnorm8_apply_out(
+    x: *const f32,
+    out: *mut f32,
+    stride: usize,
+    d: usize,
+    w: *const f32,
+    inv: std::arch::x86_64::__m256,
+) {
+    use std::arch::x86_64::*;
+    let mut invs = [0f32; 8];
+    _mm256_storeu_ps(invs.as_mut_ptr(), inv);
+    for r in 0..8 {
+        let iv = _mm256_set1_ps(invs[r]);
+        let xr = x.add(r * stride);
+        let or = out.add(r * stride);
+        let mut i = 0usize;
+        while i + 8 <= d {
+            let xv = _mm256_loadu_ps(xr.add(i));
+            let wv = _mm256_loadu_ps(w.add(i));
+            let yv = _mm256_mul_ps(_mm256_mul_ps(xv, iv), wv);
+            _mm256_storeu_ps(or.add(i), yv);
+            i += 8;
+        }
+        while i < d {
+            let v = *xr.add(i);
+            *or.add(i) = v * invs[r] * *w.add(i);
+            i += 1;
+        }
+    }
+}
+
+/// cur += (x * inv) * w for 8 rows; identical rounding to computing the
+/// normed row into a scratch buffer and adding it to `cur`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rmsnorm8_apply_add(
+    x: *const f32,
+    cur: *mut f32,
+    stride: usize,
+    d: usize,
+    w: *const f32,
+    inv: std::arch::x86_64::__m256,
+) {
+    use std::arch::x86_64::*;
+    let mut invs = [0f32; 8];
+    _mm256_storeu_ps(invs.as_mut_ptr(), inv);
+    for r in 0..8 {
+        let iv = _mm256_set1_ps(invs[r]);
+        let xr = x.add(r * stride);
+        let cr = cur.add(r * stride);
+        let mut i = 0usize;
+        while i + 8 <= d {
+            let xv = _mm256_loadu_ps(xr.add(i));
+            let wv = _mm256_loadu_ps(w.add(i));
+            let tmp = _mm256_mul_ps(_mm256_mul_ps(xv, iv), wv);
+            let cv = _mm256_loadu_ps(cr.add(i));
+            _mm256_storeu_ps(cr.add(i), _mm256_add_ps(cv, tmp));
+            i += 8;
+        }
+        while i < d {
+            let tmp = *xr.add(i) * invs[r] * *w.add(i);
+            *cr.add(i) += tmp;
+            i += 1;
+        }
+    }
+}
+
+/// 4-row version of `rmsnorm8_inv` using 128-bit lanes (for tail rows and
+/// 4-head K norms); same exact accumulation order/rounding per row.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rmsnorm4_inv(base: *const f32, stride: usize, d: usize, eps: f32) -> std::arch::x86_64::__m128 {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(d % 4, 0);
+    let mut acc = _mm_setzero_ps();
+    let mut c = 0usize;
+    while c < d {
+        let r0 = _mm_loadu_ps(base.add(c));
+        let r1 = _mm_loadu_ps(base.add(stride + c));
+        let r2 = _mm_loadu_ps(base.add(2 * stride + c));
+        let r3 = _mm_loadu_ps(base.add(3 * stride + c));
+        let t0 = _mm_unpacklo_ps(r0, r1);
+        let t1 = _mm_unpackhi_ps(r0, r1);
+        let t2 = _mm_unpacklo_ps(r2, r3);
+        let t3 = _mm_unpackhi_ps(r2, r3);
+        let c0 = _mm_movelh_ps(t0, t2);
+        let c1 = _mm_movehl_ps(t2, t0);
+        let c2 = _mm_movelh_ps(t1, t3);
+        let c3 = _mm_movehl_ps(t3, t1);
+        for col in [c0, c1, c2, c3] {
+            acc = _mm_add_ps(acc, _mm_mul_ps(col, col));
+        }
+        c += 4;
+    }
+    let nv = _mm_set1_ps(d as f32);
+    let epsv = _mm_set1_ps(eps);
+    let one = _mm_set1_ps(1.0);
+    _mm_div_ps(one, _mm_sqrt_ps(_mm_add_ps(_mm_div_ps(acc, nv), epsv)))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rmsnorm4_apply_out(
+    x: *const f32,
+    out: *mut f32,
+    stride: usize,
+    d: usize,
+    w: *const f32,
+    inv: std::arch::x86_64::__m128,
+) {
+    use std::arch::x86_64::*;
+    let mut invs = [0f32; 4];
+    _mm_storeu_ps(invs.as_mut_ptr(), inv);
+    for r in 0..4 {
+        let iv = _mm256_set1_ps(invs[r]);
+        let xr = x.add(r * stride);
+        let or = out.add(r * stride);
+        let mut i = 0usize;
+        while i + 8 <= d {
+            let xv = _mm256_loadu_ps(xr.add(i));
+            let wv = _mm256_loadu_ps(w.add(i));
+            _mm256_storeu_ps(or.add(i), _mm256_mul_ps(_mm256_mul_ps(xv, iv), wv));
+            i += 8;
+        }
+        while i < d {
+            let v = *xr.add(i);
+            *or.add(i) = v * invs[r] * *w.add(i);
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rmsnorm4_apply_add(
+    x: *const f32,
+    cur: *mut f32,
+    stride: usize,
+    d: usize,
+    w: *const f32,
+    inv: std::arch::x86_64::__m128,
+) {
+    use std::arch::x86_64::*;
+    let mut invs = [0f32; 4];
+    _mm_storeu_ps(invs.as_mut_ptr(), inv);
+    for r in 0..4 {
+        let iv = _mm256_set1_ps(invs[r]);
+        let xr = x.add(r * stride);
+        let cr = cur.add(r * stride);
+        let mut i = 0usize;
+        while i + 8 <= d {
+            let xv = _mm256_loadu_ps(xr.add(i));
+            let wv = _mm256_loadu_ps(w.add(i));
+            let tmp = _mm256_mul_ps(_mm256_mul_ps(xv, iv), wv);
+            let cv = _mm256_loadu_ps(cr.add(i));
+            _mm256_storeu_ps(cr.add(i), _mm256_add_ps(cv, tmp));
+            i += 8;
+        }
+        while i < d {
+            let tmp = *xr.add(i) * invs[r] * *w.add(i);
+            *cr.add(i) += tmp;
+            i += 1;
+        }
+    }
+}
+
+/// RMSNorm + residual add in one pass (same per-element rounding as
+/// `rmsnorm_vec` into scratch followed by `cur += tmp`).
+pub fn rmsnorm_add_rows(x: &[f32], t: usize, d: usize, w: &[f32], eps: f32, cur: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::kernels::has_avx2() && d % 8 == 0 && d >= 8 {
+        unsafe {
+            let mut ti = 0usize;
+            while ti + 8 <= t {
+                let xp = x.as_ptr().add(ti * d);
+                let inv = rmsnorm8_inv(xp, d, d, eps);
+                rmsnorm8_apply_add(xp, cur.as_mut_ptr().add(ti * d), d, d, w.as_ptr(), inv);
+                ti += 8;
+            }
+            while ti + 4 <= t {
+                let xp = x.as_ptr().add(ti * d);
+                let inv = rmsnorm4_inv(xp, d, d, eps);
+                rmsnorm4_apply_add(xp, cur.as_mut_ptr().add(ti * d), d, d, w.as_ptr(), inv);
+                ti += 4;
+            }
+            while ti < t {
+                rmsnorm_vec_add(&x[ti * d..(ti + 1) * d], w, eps, &mut cur[ti * d..(ti + 1) * d]);
+                ti += 1;
+            }
+        }
+        return;
+    }
+    for ti in 0..t {
+        rmsnorm_vec_add(&x[ti * d..(ti + 1) * d], w, eps, &mut cur[ti * d..(ti + 1) * d]);
+    }
+}
+
+#[inline]
+fn rmsnorm_vec_add(x: &[f32], w: &[f32], eps: f32, cur: &mut [f32]) {
+    let n = x.len();
+    let mut ss = 0f32;
+    for &v in x {
+        ss += v * v;
+    }
+    let inv = 1.0 / (ss / n as f32 + eps).sqrt();
+    for i in 0..n {
+        let tmp = x[i] * inv * w[i];
+        cur[i] += tmp;
+    }
+}
+
+/// Parallel fused RMSNorm + residual add over token rows.
+pub fn rmsnorm_add_rows_par(x: &[f32], t: usize, d: usize, w: &[f32], eps: f32, cur: &mut [f32], pool: &Pool) {
+    let nt = pool.threads();
+    #[cfg(target_arch = "x86_64")]
+    if crate::kernels::has_avx2() && d % 8 == 0 && d >= 8 {
+        if t < 16 || nt <= 1 {
+            rmsnorm_add_rows(x, t, d, w, eps, cur);
+            return;
+        }
+        let nblk = t / 8;
+        let tail0 = nblk * 8;
+        let xaddr = x.as_ptr() as usize;
+        let caddr = cur.as_mut_ptr() as usize;
+        let waddr = w.as_ptr() as usize;
+        pool.run(|idx| {
+            if idx >= nt {
+                return;
+            }
+            let (b0, b1) = crate::pool::split_range(nblk, nt, idx);
+            unsafe {
+                for b in b0..b1 {
+                    let xp = (xaddr as *const f32).add(b * 8 * d);
+                    let cp = (caddr as *mut f32).add(b * 8 * d);
+                    let inv = rmsnorm8_inv(xp, d, d, eps);
+                    rmsnorm8_apply_add(xp, cp, d, d, waddr as *const f32, inv);
+                }
+            }
+            if idx == nt - 1 {
+                let mut ti = tail0;
+                while ti + 4 <= t {
+                    unsafe {
+                        let xp = (xaddr as *const f32).add(ti * d);
+                        let cp = (caddr as *mut f32).add(ti * d);
+                        let inv = rmsnorm4_inv(xp, d, d, eps);
+                        rmsnorm4_apply_add(xp, cp, d, d, waddr as *const f32, inv);
+                    }
+                    ti += 4;
+                }
+                while ti < t {
+                    unsafe {
+                        let xs = std::slice::from_raw_parts((xaddr as *const f32).add(ti * d), d);
+                        let cs = std::slice::from_raw_parts_mut((caddr as *mut f32).add(ti * d), d);
+                        rmsnorm_vec_add(xs, w, eps, cs);
+                    }
+                    ti += 1;
+                }
+            }
+        });
+        return;
+    }
+    if t < 8 || nt <= 1 {
+        rmsnorm_add_rows(x, t, d, w, eps, cur);
+        return;
+    }
+    let xaddr = x.as_ptr() as usize;
+    let caddr = cur.as_mut_ptr() as usize;
+    pool.run(|idx| {
+        if idx >= nt {
+            return;
+        }
+        let (a, b) = crate::pool::split_range(t, nt, idx);
+        for ti in a..b {
+            unsafe {
+                let xs = std::slice::from_raw_parts((xaddr as *const f32).add(ti * d), d);
+                let cs = std::slice::from_raw_parts_mut((caddr as *mut f32).add(ti * d), d);
+                rmsnorm_vec_add(xs, w, eps, cs);
+            }
+        }
+    });
+}
+
+/// In-place RMSNorm over `nheads` contiguous heads (each `hd` values, same
+/// weight vector). Processes 8 heads at a time with 8-row AVX2 lanes,
+/// bit-identical to calling `rmsnorm_vec_inplace` per head.
+pub(crate) fn rmsnorm_heads8_inplace(x: &mut [f32], nheads: usize, hd: usize, w: &[f32], eps: f32) {
+    debug_assert_eq!(x.len(), nheads * hd);
+    #[cfg(target_arch = "x86_64")]
+    if crate::kernels::has_avx2() && hd % 8 == 0 && hd >= 8 {
+        unsafe {
+            let mut hh = 0usize;
+            while hh + 8 <= nheads {
+                let base = x.as_mut_ptr().add(hh * hd);
+                let inv = rmsnorm8_inv(base as *const f32, hd, hd, eps);
+                rmsnorm8_apply_out(base as *const f32, base, hd, hd, w.as_ptr(), inv);
+                hh += 8;
+            }
+            while hh + 4 <= nheads {
+                let base = x.as_mut_ptr().add(hh * hd);
+                let inv = rmsnorm4_inv(base as *const f32, hd, hd, eps);
+                rmsnorm4_apply_out(base as *const f32, base, hd, hd, w.as_ptr(), inv);
+                hh += 4;
+            }
+            while hh < nheads {
+                rmsnorm_vec_inplace(&mut x[hh * hd..(hh + 1) * hd], w, eps);
+                hh += 1;
+            }
+        }
+        return;
+    }
+    for hh in 0..nheads {
+        rmsnorm_vec_inplace(&mut x[hh * hd..(hh + 1) * hd], w, eps);
+    }
+}
+
 /// RMSNorm over token rows, parallel over rows for larger `t` (falls back to
 /// the serial loop for small `t` where a pool barrier would dominate).
+/// AVX2 path processes 8 rows at a time with lane-per-row accumulation that
+/// preserves the scalar sequential `ss += v*v` order bit-for-bit.
 pub fn rmsnorm_rows_par(x: &[f32], t: usize, d: usize, w: &[f32], eps: f32, out: &mut [f32], pool: &Pool) {
     let nt = pool.threads();
+    #[cfg(target_arch = "x86_64")]
+    if crate::kernels::has_avx2() && d % 8 == 0 && d >= 8 {
+        if t < 16 || nt <= 1 {
+            rmsnorm_rows(x, t, d, w, eps, out);
+            return;
+        }
+        let nblk = t / 8;
+        let tail0 = nblk * 8;
+        let xaddr = x.as_ptr() as usize;
+        let oaddr = out.as_mut_ptr() as usize;
+        let waddr = w.as_ptr() as usize;
+        pool.run(|idx| {
+            if idx >= nt {
+                return;
+            }
+            let (b0, b1) = crate::pool::split_range(nblk, nt, idx);
+            unsafe {
+                for b in b0..b1 {
+                    let xp = (xaddr as *const f32).add(b * 8 * d);
+                    let op = (oaddr as *mut f32).add(b * 8 * d);
+                    let inv = rmsnorm8_inv(xp, d, d, eps);
+                    rmsnorm8_apply_out(xp, op, d, d, waddr as *const f32, inv);
+                }
+            }
+            if idx == nt - 1 {
+                let mut ti = tail0;
+                while ti + 4 <= t {
+                    unsafe {
+                        let xp = (xaddr as *const f32).add(ti * d);
+                        let op = (oaddr as *mut f32).add(ti * d);
+                        let inv = rmsnorm4_inv(xp, d, d, eps);
+                        rmsnorm4_apply_out(xp, op, d, d, waddr as *const f32, inv);
+                    }
+                    ti += 4;
+                }
+                while ti < t {
+                    unsafe {
+                        let xs = std::slice::from_raw_parts((xaddr as *const f32).add(ti * d), d);
+                        let os = std::slice::from_raw_parts_mut((oaddr as *mut f32).add(ti * d), d);
+                        rmsnorm_vec(xs, w, eps, os);
+                    }
+                    ti += 1;
+                }
+            }
+        });
+        return;
+    }
     if t < 8 || nt <= 1 {
         rmsnorm_rows(x, t, d, w, eps, out);
         return;
@@ -2365,6 +3005,29 @@ pub fn rmsnorm_rows_par(x: &[f32], t: usize, d: usize, w: &[f32], eps: f32, out:
 }
 
 pub fn rmsnorm_rows(x: &[f32], t: usize, d: usize, w: &[f32], eps: f32, out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::kernels::has_avx2() && d % 8 == 0 && d >= 8 {
+        unsafe {
+            let mut ti = 0usize;
+            while ti + 8 <= t {
+                let xp = x.as_ptr().add(ti * d);
+                let inv = rmsnorm8_inv(xp, d, d, eps);
+                rmsnorm8_apply_out(xp, out.as_mut_ptr().add(ti * d), d, d, w.as_ptr(), inv);
+                ti += 8;
+            }
+            while ti + 4 <= t {
+                let xp = x.as_ptr().add(ti * d);
+                let inv = rmsnorm4_inv(xp, d, d, eps);
+                rmsnorm4_apply_out(xp, out.as_mut_ptr().add(ti * d), d, d, w.as_ptr(), inv);
+                ti += 4;
+            }
+            while ti < t {
+                rmsnorm_vec(&x[ti * d..(ti + 1) * d], w, eps, &mut out[ti * d..(ti + 1) * d]);
+                ti += 1;
+            }
+        }
+        return;
+    }
     for ti in 0..t {
         rmsnorm_vec(&x[ti * d..(ti + 1) * d], w, eps, &mut out[ti * d..(ti + 1) * d]);
     }
@@ -2458,6 +3121,167 @@ mod tests {
                 assert_eq!(got[i].to_bits(), want[i].to_bits(), "hd={hd} mismatch at {i} (cap={cap} sliding={sliding})");
             }
         }
+        }
+    }
+    fn test_rnd(state: &mut u64) -> f32 {
+        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (((*state >> 40) as f32) / ((1u64 << 24) as f32)) * 2.0 - 1.0
+    }
+
+    fn rmsnorm_rows_scalar_ref(x: &[f32], t: usize, d: usize, w: &[f32], eps: f32, out: &mut [f32]) {
+        for ti in 0..t {
+            let xs = &x[ti * d..(ti + 1) * d];
+            let os = &mut out[ti * d..(ti + 1) * d];
+            let mut ss = 0f32;
+            for &v in xs {
+                ss += v * v;
+            }
+            let inv = 1.0 / (ss / d as f32 + eps).sqrt();
+            for i in 0..d {
+                os[i] = xs[i] * inv * w[i];
+            }
+        }
+    }
+
+    /// 8-row AVX2 RMSNorm (parallel and serial) must be bit-identical to the
+    /// scalar per-row loop, including non-multiple-of-8 tails.
+    #[test]
+    fn rmsnorm_rows8_bit_parity() {
+        let mut st = 0x1234_5678_9abc_def0u64;
+        for &(t, d) in &[(19usize, 128usize), (23usize, 128usize), (32usize, 2048usize), (8usize, 96usize)] {
+            let x: Vec<f32> = (0..t * d).map(|_| test_rnd(&mut st)).collect();
+            let w: Vec<f32> = (0..d).map(|_| 0.5 + test_rnd(&mut st) * 0.5).collect();
+            let eps = 1e-5f32;
+            let mut want = vec![0f32; t * d];
+            rmsnorm_rows_scalar_ref(&x, t, d, &w, eps, &mut want);
+            let mut got = vec![0f32; t * d];
+            rmsnorm_rows(&x, t, d, &w, eps, &mut got);
+            for i in 0..want.len() {
+                assert_eq!(got[i].to_bits(), want[i].to_bits(), "serial norm mismatch at {i} (t={t}, d={d})");
+            }
+            let pool = Pool::new(4);
+            got.fill(0.0);
+            rmsnorm_rows_par(&x, t, d, &w, eps, &mut got, &pool);
+            for i in 0..want.len() {
+                assert_eq!(got[i].to_bits(), want[i].to_bits(), "par norm mismatch at {i} (t={t}, d={d})");
+            }
+            // Fused norm + residual add must match norm-into-scratch then add.
+            let cur0: Vec<f32> = (0..t * d).map(|_| test_rnd(&mut st)).collect();
+            let mut want_add = cur0.clone();
+            for i in 0..want_add.len() {
+                want_add[i] += want[i];
+            }
+            let mut got_add = cur0.clone();
+            rmsnorm_add_rows(&x, t, d, &w, eps, &mut got_add);
+            for i in 0..want_add.len() {
+                assert_eq!(got_add[i].to_bits(), want_add[i].to_bits(), "serial norm+add mismatch at {i}");
+            }
+            got_add = cur0.clone();
+            rmsnorm_add_rows_par(&x, t, d, &w, eps, &mut got_add, &pool);
+            for i in 0..want_add.len() {
+                assert_eq!(got_add[i].to_bits(), want_add[i].to_bits(), "par norm+add mismatch at {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn rmsnorm_heads8_bit_parity() {
+        let mut st = 0x0fed_cba9_8765_4321u64;
+        for &(nheads, hd) in &[(16usize, 128usize), (12usize, 128usize)] {
+            let x: Vec<f32> = (0..nheads * hd).map(|_| test_rnd(&mut st)).collect();
+            let w: Vec<f32> = (0..hd).map(|_| 0.5 + test_rnd(&mut st) * 0.5).collect();
+            let eps = 1e-5f32;
+            let mut want = x.clone();
+            for hh in 0..nheads {
+                rmsnorm_vec_inplace(&mut want[hh * hd..(hh + 1) * hd], &w, eps);
+            }
+            let mut got = x.clone();
+            rmsnorm_heads8_inplace(&mut got, nheads, hd, &w, eps);
+            for i in 0..want.len() {
+                assert_eq!(got[i].to_bits(), want[i].to_bits(), "heads norm mismatch at {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn rope_tables_bit_parity() {
+        let mut st = 0xdead_beef_cafe_babeu64;
+        let mut inv_full = [0f32; 64];
+        let mut inv_swa = [0f32; 64];
+        for i in 0..64 {
+            inv_full[i] = 0.5 + (i as f32) * 0.01;
+            inv_swa[i] = 0.25 + (i as f32) * 0.005;
+        }
+        let start = 37usize;
+        let t = 33usize;
+        let mut cf = vec![0f32; t * 32];
+        let mut sf = vec![0f32; t * 32];
+        let mut cs = vec![0f32; t * 64];
+        let mut ss = vec![0f32; t * 64];
+        let pool = Pool::new(4);
+        fill_rope_tables(start, t, &inv_full, &inv_swa, &mut cf, &mut sf, &mut cs, &mut ss, &pool);
+        for ti in 0..t {
+            let p = start + ti;
+            for i in 0..32 {
+                let a = p as f32 * inv_full[i];
+                assert_eq!(cf[ti * 32 + i].to_bits(), a.cos().to_bits());
+                assert_eq!(sf[ti * 32 + i].to_bits(), a.sin().to_bits());
+            }
+            for i in 0..64 {
+                let a = p as f32 * inv_swa[i];
+                assert_eq!(cs[ti * 64 + i].to_bits(), a.cos().to_bits());
+                assert_eq!(ss[ti * 64 + i].to_bits(), a.sin().to_bits());
+            }
+        }
+        let _ = test_rnd(&mut st);
+    }
+
+    #[test]
+    fn shortconv_prefill_bit_parity() {
+        let mut st = 0x55aa_55aa_1234_9876u64;
+        let d = 64usize;
+        let ksize = 7usize;
+        let km1 = ksize - 1;
+        for &t in &[7usize, 23usize] {
+            let bcx: Vec<f32> = (0..t * 3 * d).map(|_| test_rnd(&mut st)).collect();
+            let conv_w: Vec<f32> = (0..ksize * d).map(|_| test_rnd(&mut st)).collect();
+            let hist0: Vec<f32> = (0..km1 * d).map(|_| test_rnd(&mut st)).collect();
+            // Sequential reference using the original per-token loop.
+            let mut hist_ref = hist0.clone();
+            let mut y_ref = vec![0f32; t * d];
+            let mut gated_ref = vec![0f32; t * d];
+            for ti in 0..t {
+                let row = &bcx[ti * 3 * d..(ti + 1) * 3 * d];
+                let (b, c, x) = (&row[0..d], &row[d..2 * d], &row[2 * d..3 * d]);
+                let g = &mut gated_ref[ti * d..(ti + 1) * d];
+                for j in 0..d {
+                    g[j] = b[j] * x[j];
+                }
+                let mut conv_out = vec![0f32; d];
+                conv_depthwise(&hist_ref, g, &conv_w, d, ksize, &mut conv_out);
+                let ydst = &mut y_ref[ti * d..(ti + 1) * d];
+                for j in 0..d {
+                    ydst[j] = c[j] * conv_out[j];
+                }
+                hist_ref.copy_within(d..km1 * d, 0);
+                hist_ref[(km1 - 1) * d..].copy_from_slice(g);
+            }
+            for &threads in &[1usize, 4usize] {
+                let pool = Pool::new(threads);
+                let mut hist = hist0.clone();
+                let mut gated = vec![0f32; t * d];
+                let mut y = vec![0f32; t * d];
+                shortconv_prefill(&bcx, t, d, &conv_w, ksize, &mut hist, &mut gated, &mut y, &pool);
+                for i in 0..y.len() {
+                    assert_eq!(y[i].to_bits(), y_ref[i].to_bits(), "conv y mismatch i={i} t={t} th={threads}");
+                }
+                for i in 0..hist.len() {
+                    assert_eq!(hist[i].to_bits(), hist_ref[i].to_bits(), "conv hist mismatch i={i} t={t}");
+                }
+                for i in 0..gated.len() {
+                    assert_eq!(gated[i].to_bits(), gated_ref[i].to_bits(), "conv gated mismatch i={i} t={t}");
+                }
+            }
         }
     }
 }

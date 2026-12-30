@@ -57,6 +57,13 @@ use crate::quant::{
 };
 use std::path::Path;
 
+thread_local! {
+    /// Per-thread draft attention score scratch, reused across layers and
+    /// drafting rounds (size grows with context; avoids reallocating every
+    /// layer).
+    static DRAFT_ATTN_SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Architecture / layout parameters read from the drafter GGUF.
 #[derive(Clone, Debug)]
 pub struct DraftConfig {
@@ -740,9 +747,8 @@ impl DraftModel {
         }
         let g: &mut [f32] = &mut g_v[..n_pos * d];
         matmul_rows(&self.fc, x, n_pos, g, &self.pool, self.fast_gemm);
-        for r in 0..n_pos {
-            rmsnorm_inplace(&mut g[r * d..(r + 1) * d], &self.enc_norm, c.eps);
-        }
+        let g_norm_in = g.to_vec();
+        crate::model::rmsnorm_rows(&g_norm_in, n_pos, d, &self.enc_norm, c.eps, g);
 
         // Per-layer K/V projection + cache write.
         let nkv = c.n_head_kv * hd;
@@ -766,9 +772,10 @@ impl DraftModel {
             for r in 0..n_pos {
                 let p = pos0 + r;
                 let slot = p % cap;
+                let krow_all = &mut kbuf[r * nkv..(r + 1) * nkv];
+                crate::model::rmsnorm_heads8_inplace(krow_all, c.n_head_kv, hd, &layer.k_norm, c.eps);
                 for kvh in 0..c.n_head_kv {
-                    let krow = &mut kbuf[r * nkv + kvh * hd..r * nkv + (kvh + 1) * hd];
-                    rmsnorm_inplace(krow, &layer.k_norm, c.eps);
+                    let krow = &mut krow_all[kvh * hd..(kvh + 1) * hd];
                     rope_apply(krow, p, cap, &self.rope_cos, &self.rope_sin, &self.inv_freq);
                     let dst = (kvh * cap + slot) * hd;
                     kc[dst..dst + hd].copy_from_slice(krow);
@@ -846,17 +853,24 @@ impl DraftModel {
         let cap = self.cap;
         let ctx_lo = self.ctx_len.saturating_sub(cap);
         let n_ctx = self.ctx_len - ctx_lo;
+        // Reused per-layer scratch (avoids ~50 zero-initialized allocations
+        // per drafting pass; every buffer is fully overwritten or zeroed).
+        let nf = c.n_ff;
+        let mut h = vec![0f32; n_block * d];
+        let mut q = vec![0f32; n_block * nq];
+        let mut k = vec![0f32; n_block * nkv];
+        let mut v = vec![0f32; n_block * nkv];
+        let mut attn = vec![0f32; n_block * nq];
+        let mut op = vec![0f32; n_block * d];
+        let mut h2 = vec![0f32; n_block * d];
+        let mut gate = vec![0f32; n_block * nf];
+        let mut up = vec![0f32; n_block * nf];
+        let mut down = vec![0f32; n_block * d];
         for l in 0..c.n_layer {
             let layer = &self.layers[l];
 
             // pre-attn norm + q/k/v projections
-            let mut h = vec![0f32; n_block * d];
-            for i in 0..n_block {
-                rmsnorm_into(&cur[i * d..(i + 1) * d], &layer.attn_norm, c.eps, &mut h[i * d..(i + 1) * d]);
-            }
-            let mut q = vec![0f32; n_block * nq];
-            let mut k = vec![0f32; n_block * nkv];
-            let mut v = vec![0f32; n_block * nkv];
+            crate::model::rmsnorm_rows(&cur, n_block, d, &layer.attn_norm, c.eps, &mut h);
             matmul_rows(&layer.wq, &h, n_block, &mut q, &self.pool, self.fast_gemm);
             matmul_rows(&layer.wk, &h, n_block, &mut k, &self.pool, self.fast_gemm);
             matmul_rows(&layer.wv, &h, n_block, &mut v, &self.pool, self.fast_gemm);
@@ -864,14 +878,16 @@ impl DraftModel {
             // per-head q/k RMSNorm + full NeoX RoPE at pos+i
             for i in 0..n_block {
                 let p = pos + i;
+                let qrow = &mut q[i * nq..(i + 1) * nq];
+                crate::model::rmsnorm_heads8_inplace(qrow, c.n_head, hd, &layer.q_norm, c.eps);
                 for hh in 0..c.n_head {
-                    let qh = &mut q[i * nq + hh * hd..i * nq + (hh + 1) * hd];
-                    rmsnorm_inplace(qh, &layer.q_norm, c.eps);
+                    let qh = &mut qrow[hh * hd..(hh + 1) * hd];
                     rope_apply(qh, p, cap, &self.rope_cos, &self.rope_sin, &self.inv_freq);
                 }
+                let krow = &mut k[i * nkv..(i + 1) * nkv];
+                crate::model::rmsnorm_heads8_inplace(krow, c.n_head_kv, hd, &layer.k_norm, c.eps);
                 for kvh in 0..c.n_head_kv {
-                    let kh = &mut k[i * nkv + kvh * hd..i * nkv + (kvh + 1) * hd];
-                    rmsnorm_inplace(kh, &layer.k_norm, c.eps);
+                    let kh = &mut krow[kvh * hd..(kvh + 1) * hd];
                     rope_apply(kh, p, cap, &self.rope_cos, &self.rope_sin, &self.inv_freq);
                 }
             }
@@ -883,7 +899,7 @@ impl DraftModel {
             // re-scanned the whole context). Parallel over KV heads.
             let kc = &self.kv_k[l];
             let vc = &self.kv_v[l];
-            let mut attn = vec![0f32; n_block * nq];
+            attn.fill(0.0);
             {
                 let npos = n_ctx + n_block;
                 let nt = self.pool.threads().min(c.n_head_kv).max(1);
@@ -899,7 +915,13 @@ impl DraftModel {
                     }
                     let (kvh0, kvh1) = split_range(c.n_head_kv, nt, wid);
                     let nrows = n_block * nrep;
-                    let mut scores = vec![0f32; nrows * npos];
+                    DRAFT_ATTN_SCORES.with(|cell| {
+                    let mut scores_buf = cell.borrow_mut();
+                    let need = nrows * npos;
+                    if scores_buf.len() < need {
+                        scores_buf.resize(need, 0.0);
+                    }
+                    let scores: &mut [f32] = &mut scores_buf[..need];
                     for kvh in kvh0..kvh1 {
                         let kb = kvh * cap * hd;
                         // Scores for ctx positions.
@@ -963,31 +985,21 @@ impl DraftModel {
                             }
                         }
                     }
+                    });
                 });
             }
 
             // output projection + residual
-            let mut op = vec![0f32; n_block * d];
             matmul_rows(&layer.wo, &attn, n_block, &mut op, &self.pool, self.fast_gemm);
             for (x, y) in cur.iter_mut().zip(op.iter()) {
                 *x += *y;
             }
 
             // FFN: pre-norm -> silu(gate) * up -> down + residual
-            let mut h2 = vec![0f32; n_block * d];
-            for i in 0..n_block {
-                rmsnorm_into(&cur[i * d..(i + 1) * d], &layer.ffn_norm, c.eps, &mut h2[i * d..(i + 1) * d]);
-            }
-            let nf = c.n_ff;
-            let mut gate = vec![0f32; n_block * nf];
-            let mut up = vec![0f32; n_block * nf];
+            crate::model::rmsnorm_rows(&cur, n_block, d, &layer.ffn_norm, c.eps, &mut h2);
             matmul_rows(&layer.ffn_gate, &h2, n_block, &mut gate, &self.pool, self.fast_gemm);
             matmul_rows(&layer.ffn_up, &h2, n_block, &mut up, &self.pool, self.fast_gemm);
-            for i in 0..n_block * nf {
-                let g = gate[i];
-                gate[i] = (g / (1.0 + (-g).exp())) * up[i];
-            }
-            let mut down = vec![0f32; n_block * d];
+            crate::kernels::silu_mul_par(&mut gate, &up, &self.pool);
             matmul_rows(&layer.ffn_down, &gate, n_block, &mut down, &self.pool, self.fast_gemm);
             for (x, y) in cur.iter_mut().zip(down.iter()) {
                 *x += *y;
@@ -998,9 +1010,7 @@ impl DraftModel {
 
         // 3. Final norm for every block slot.
         let mut hfin = vec![0f32; n_block * d];
-        for i in 0..n_block {
-            rmsnorm_into(&cur[i * d..(i + 1) * d], &self.out_norm, c.eps, &mut hfin[i * d..(i + 1) * d]);
-        }
+        crate::model::rmsnorm_rows(&cur, n_block, d, &self.out_norm, c.eps, &mut hfin);
         let t_norm = t_start.elapsed();
 
         // 4. Shared LM head on the draft-yielding slots -> base logits [n_draft, vocab].

@@ -1239,7 +1239,7 @@ fn cmd_bench(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
             }
         }
         if std::env::var_os("BRR_PROFILE").is_some() {
-            let names = ["conv_in", "conv_out", "qkv_gate", "attn", "o_proj", "ffn_gate_up", "ffn_down", "lm_head"];
+            let names = ["conv_in", "conv_out", "qkv_gate", "attn", "o_proj", "ffn_gate_up", "ffn_down", "lm_head", "unused8", "norm_attn", "norm_post_attn", "add", "norm_ffn", "norm_post_ffn", "conv_loop", "silu", "pass1", "pass2", "embed"];
             let mut line = String::from("[prof]");
             for (idx, ms) in brr::model::profile_take() {
                 line.push_str(&format!(" {}={:.1}ms", names.get(idx).copied().unwrap_or("other"), ms));

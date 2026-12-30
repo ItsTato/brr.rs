@@ -38,8 +38,10 @@ still trails (see README performance table).
 - `SeqState`: per-sequence KV caches + short-conv histories + pos.
   `Model::forward_batch_step(seqs, tokens)` advances every sequence by one
   token in a single forward: fused QKV/gate+up matmuls at `t = B`,
-  per-sequence RoPE/KV append in pass 1, attention parallel over
-  (sequence x head) tasks in pass 2, LM head over `[B, vocab]`.
+  per-sequence RoPE/KV append in pass 1 (RoPE tables once per forward),
+  attention parallel over `(sequence x kv_head)` GQA tasks in pass 2 (each
+  task streams K/V rows once for its head group, exact per-head order),
+  LM head over `[B, vocab]`.
 - Scheduler (owns the model on one thread): admits requests while
   `active < --seqs`; admission = tokenize (raw completion, BOS prepended),
   single-sequence prefill, clone KV/conv state into a `SeqState`, sample
