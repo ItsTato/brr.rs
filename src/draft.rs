@@ -442,27 +442,6 @@ fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
-fn softmax_inplace(v: &mut [f32]) {
-    if v.is_empty() {
-        return;
-    }
-    let mut m = f32::NEG_INFINITY;
-    for &x in v.iter() {
-        if x > m {
-            m = x;
-        }
-    }
-    let mut s = 0f32;
-    for x in v.iter_mut() {
-        let e = (*x - m).exp();
-        *x = e;
-        s += e;
-    }
-    let inv = 1.0 / s;
-    for x in v.iter_mut() {
-        *x *= inv;
-    }
-}
 
 impl DraftModel {
     /// Load the drafter GGUF. `max_seq` bounds the feature-derived context KV
@@ -801,49 +780,94 @@ impl DraftModel {
                 }
             }
 
-            // Non-causal attention over [context 0..ctx_len) + whole block.
+            // Non-causal attention over [context 0..ctx_len) + whole block,
+            // organized by KV head: each K/V row is streamed from DRAM once
+            // per KV head and reused from cache for all block queries and
+            // query heads in the group (previously every (token,head) task
+            // re-scanned the whole context). Parallel over KV heads.
             let kc = &self.kv_k[l];
             let vc = &self.kv_v[l];
             let mut attn = vec![0f32; n_block * nq];
-            let mut scores = vec![0f32; n_ctx + n_block];
-            for i in 0..n_block {
-                for hh in 0..c.n_head {
-                    let kvh = hh / nrep;
-                    let qh = &q[i * nq + hh * hd..i * nq + (hh + 1) * hd];
-                    let kb = kvh * cap * hd;
-                    let mut ns = 0usize;
-                    for j in ctx_lo..self.ctx_len {
-                        let slot = j % cap;
-                        let kj = &kc[kb + slot * hd..kb + (slot + 1) * hd];
-                        scores[ns] = dot_f32(qh, kj) * scale;
-                        ns += 1;
+            {
+                let npos = n_ctx + n_block;
+                let nt = self.pool.threads().min(c.n_head_kv).max(1);
+                let out_addr = attn.as_mut_ptr() as usize;
+                let q_ref: &[f32] = &q;
+                let k_ref: &[f32] = &k;
+                let v_ref: &[f32] = &v;
+                let ctx_len = self.ctx_len;
+                let pool = &self.pool;
+                pool.run(|wid| {
+                    if wid >= nt {
+                        return;
                     }
-                    for i2 in 0..n_block {
-                        let kj = &k[i2 * nkv + kvh * hd..i2 * nkv + (kvh + 1) * hd];
-                        scores[ns] = dot_f32(qh, kj) * scale;
-                        ns += 1;
-                    }
-                    softmax_inplace(&mut scores[..ns]);
-                    let outh = &mut attn[i * nq + hh * hd..i * nq + (hh + 1) * hd];
-                    let mut si = 0usize;
-                    for j in ctx_lo..self.ctx_len {
-                        let w = scores[si];
-                        si += 1;
-                        let slot = j % cap;
-                        let vj = &vc[kb + slot * hd..kb + (slot + 1) * hd];
-                        for x in 0..hd {
-                            outh[x] += w * vj[x];
+                    let (kvh0, kvh1) = split_range(c.n_head_kv, nt, wid);
+                    let nrows = n_block * nrep;
+                    let mut scores = vec![0f32; nrows * npos];
+                    for kvh in kvh0..kvh1 {
+                        let kb = kvh * cap * hd;
+                        // Scores for ctx positions.
+                        for (idx, j) in (ctx_lo..ctx_len).enumerate() {
+                            let slot = j % cap;
+                            let kj = &kc[kb + slot * hd..kb + (slot + 1) * hd];
+                            for i in 0..n_block {
+                                for hl in 0..nrep {
+                                    let hh = kvh * nrep + hl;
+                                    let qh = &q_ref[i * nq + hh * hd..i * nq + (hh + 1) * hd];
+                                    scores[(i * nrep + hl) * npos + idx] = dot_f32(qh, kj) * scale;
+                                }
+                            }
+                        }
+                        // Scores for block positions.
+                        for i2 in 0..n_block {
+                            let idx = n_ctx + i2;
+                            let kj = &k_ref[i2 * nkv + kvh * hd..i2 * nkv + (kvh + 1) * hd];
+                            for i in 0..n_block {
+                                for hl in 0..nrep {
+                                    let hh = kvh * nrep + hl;
+                                    let qh = &q_ref[i * nq + hh * hd..i * nq + (hh + 1) * hd];
+                                    scores[(i * nrep + hl) * npos + idx] = dot_f32(qh, kj) * scale;
+                                }
+                            }
+                        }
+                        for row in scores.chunks_mut(npos) {
+                            crate::kernels::softmax_inplace(row);
+                        }
+                        // Weighted V accumulation (attn is zero-initialized).
+                        for (idx, j) in (ctx_lo..ctx_len).enumerate() {
+                            let slot = j % cap;
+                            let vj = &vc[kb + slot * hd..kb + (slot + 1) * hd];
+                            for i in 0..n_block {
+                                for hl in 0..nrep {
+                                    let hh = kvh * nrep + hl;
+                                    let w = scores[(i * nrep + hl) * npos + idx];
+                                    let outh = unsafe {
+                                        std::slice::from_raw_parts_mut((out_addr as *mut f32).add(i * nq + hh * hd), hd)
+                                    };
+                                    for x in 0..hd {
+                                        outh[x] += w * vj[x];
+                                    }
+                                }
+                            }
+                        }
+                        for i2 in 0..n_block {
+                            let idx = n_ctx + i2;
+                            let vj = &v_ref[i2 * nkv + kvh * hd..i2 * nkv + (kvh + 1) * hd];
+                            for i in 0..n_block {
+                                for hl in 0..nrep {
+                                    let hh = kvh * nrep + hl;
+                                    let w = scores[(i * nrep + hl) * npos + idx];
+                                    let outh = unsafe {
+                                        std::slice::from_raw_parts_mut((out_addr as *mut f32).add(i * nq + hh * hd), hd)
+                                    };
+                                    for x in 0..hd {
+                                        outh[x] += w * vj[x];
+                                    }
+                                }
+                            }
                         }
                     }
-                    for i2 in 0..n_block {
-                        let w = scores[si];
-                        si += 1;
-                        let vj = &v[i2 * nkv + kvh * hd..i2 * nkv + (kvh + 1) * hd];
-                        for x in 0..hd {
-                            outh[x] += w * vj[x];
-                        }
-                    }
-                }
+                });
             }
 
             // output projection + residual
