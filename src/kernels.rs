@@ -376,7 +376,7 @@ impl Mat {
                                 // (e.g. t=6,10 verify) does not pay padded-row
                                 // compute in the 8-token kernel.
                                 let rem = t - tt;
-                                let nt = if rem >= 8 { 8 } else if rem >= 4 { 4 } else if rem >= 2 { 2 } else { 1 };
+                                let nt = if rem >= 8 { 8 } else if rem == 7 { 7 } else if rem == 6 { 6 } else if rem == 5 { 5 } else if rem >= 4 { 4 } else if rem == 3 { 3 } else if rem >= 2 { 2 } else { 1 };
                                 for r in rb..rb + nr {
                                     let row = &w[r * stride..(r + 1) * stride];
                                     match nt {
@@ -384,6 +384,18 @@ impl Mat {
                                             let mut out = [0f32; 8];
                                             avx2::dot_q4k_row_q8_8t(row, xq, tt, &mut out);
                                             for k in 0..8 {
+                                                *yp.add((tt + k) * rows + r) = out[k];
+                                            }
+                                        }
+                                        7 | 6 | 5 | 3 => {
+                                            let mut out = [0f32; 8];
+                                            match nt {
+                                                7 => avx2::dot_q4k_row_q8_nt::<7>(row, xq, tt, &mut out),
+                                                6 => avx2::dot_q4k_row_q8_nt::<6>(row, xq, tt, &mut out),
+                                                5 => avx2::dot_q4k_row_q8_nt::<5>(row, xq, tt, &mut out),
+                                                _ => avx2::dot_q4k_row_q8_nt::<3>(row, xq, tt, &mut out),
+                                            }
+                                            for k in 0..nt {
                                                 *yp.add((tt + k) * rows + r) = out[k];
                                             }
                                         }
@@ -427,10 +439,9 @@ impl Mat {
                     #[cfg(target_arch = "x86_64")]
                     {
                         // Cache-blocked fused kernel: each weight row is unpacked
-                        // once and applied to 8 tokens at a time. For tails
-                        // smaller than 8 tokens (e.g. spec verify t=9/10 or
-                        // t=5/6/7) use exact per-token dots instead of a padded
-                        // 8-token tile, which otherwise computes 2-4x wasted rows.
+                        // once and applied to 8 tokens at a time. Tails
+                        // smaller than 8 tokens use exact-size nt kernels
+                        // (one unpack pass) instead of padded 8t tiles.
                         let x_tile = 8 * cols;
                         let budget = 176 * 1024usize;
                         let rb_max = ((budget.saturating_sub(x_tile) / stride).max(4) / 4 * 4).min(64);
@@ -450,11 +461,26 @@ impl Mat {
                                         }
                                     }
                                     tt += 8;
+                                } else if rem == 1 {
+                                    for r in rb..rb + nr {
+                                        let row = &w[r * stride..(r + 1) * stride];
+                                        *yp.add(tt * rows + r) = dot_q6k_row_q8(row, xq, tt);
+                                    }
+                                    tt += 1;
                                 } else {
                                     for r in rb..rb + nr {
                                         let row = &w[r * stride..(r + 1) * stride];
+                                        let mut out = [0f32; 8];
+                                        match rem {
+                                            7 => avx2::dot_q6k_row_q8_nt::<7>(row, xq, tt, &mut out),
+                                            6 => avx2::dot_q6k_row_q8_nt::<6>(row, xq, tt, &mut out),
+                                            5 => avx2::dot_q6k_row_q8_nt::<5>(row, xq, tt, &mut out),
+                                            4 => avx2::dot_q6k_row_q8_nt::<4>(row, xq, tt, &mut out),
+                                            3 => avx2::dot_q6k_row_q8_nt::<3>(row, xq, tt, &mut out),
+                                            _ => avx2::dot_q6k_row_q8_nt::<2>(row, xq, tt, &mut out),
+                                        }
                                         for k in 0..rem {
-                                            *yp.add((tt + k) * rows + r) = dot_q6k_row_q8(row, xq, tt + k);
+                                            *yp.add((tt + k) * rows + r) = out[k];
                                         }
                                     }
                                     tt += rem;
@@ -1254,6 +1280,61 @@ pub mod avx2 {
         out[7] = hsum256(a7) + mn[7];
     }
 
+
+    /// Fused Q4_K dot for `NT` tokens (2..=7; padded XQuant rows). Same
+    /// unpack-once structure as the 8t kernel; used for exact tail tiles so
+    /// odd token counts (t=3,5,6,7 verify/prefill tails) do not re-unpack
+    /// weight rows over multiple 4t/2t/1t passes. Only `out[..NT]` is written.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_q4k_row_q8_nt<const NT: usize>(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 8]) {
+        debug_assert!((2..=7).contains(&NT));
+        let cols = row.len() / Q4_K_PACKED_BYTES * QK_K;
+        let nblk = row.len() / Q4_K_PACKED_BYTES;
+        let tpad = xq.tpad;
+        let mask0f = _mm_set1_epi8(0x0f);
+        let ones16 = _mm256_set1_epi16(1);
+        let mut acc = [_mm256_setzero_ps(); 8];
+        let mut minv = _mm256_setzero_ps();
+        let xq_base = xq.q32.as_ptr();
+        let s_g = xq.s32_g.as_ptr();
+        let sum_g = xq.sum32_g.as_ptr();
+        let mut boff = 0usize;
+        for b in 0..nblk {
+            let block = row.as_ptr().add(boff);
+            boff += Q4_K_PACKED_BYTES;
+            let mut sc_blk = [0f32; 8];
+            let mut mn_blk = [0f32; 8];
+            let (scales, mins) = q4k_header_f32(block);
+            _mm256_storeu_ps(sc_blk.as_mut_ptr(), scales);
+            _mm256_storeu_ps(mn_blk.as_mut_ptr(), mins);
+            for j in 0..8 {
+                let g = b * 8 + j;
+                let xg = g * 32;
+                let bytes = _mm_loadu_si128(block.add(16 + j * 16) as *const __m128i);
+                let q = _mm256_set_m128i(
+                    _mm_and_si128(_mm_srli_epi16(bytes, 4), mask0f),
+                    _mm_and_si128(bytes, mask0f),
+                );
+                let xsum8 = _mm256_loadu_ps(sum_g.add(g * tpad + t0));
+                minv = _mm256_fnmadd_ps(_mm256_set1_ps(*mn_blk.get_unchecked(j)), xsum8, minv);
+                let xs8 = _mm256_loadu_ps(s_g.add(g * tpad + t0));
+                let mut sc_arr = [0f32; 8];
+                _mm256_storeu_ps(sc_arr.as_mut_ptr(), _mm256_mul_ps(xs8, _mm256_set1_ps(*sc_blk.get_unchecked(j))));
+                for k in 0..NT {
+                    let xk = _mm256_loadu_si256(xq_base.add((t0 + k) * cols + xg) as *const __m256i);
+                    let pk = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q, xk), ones16));
+                    let a = acc.get_unchecked_mut(k);
+                    *a = _mm256_fmadd_ps(pk, _mm256_broadcast_ss(sc_arr.get_unchecked(k)), *a);
+                }
+            }
+        }
+        let mut mn = [0f32; 8];
+        _mm256_storeu_ps(mn.as_mut_ptr(), minv);
+        for k in 0..NT {
+            out[k] = hsum256(*acc.get_unchecked(k)) + mn[k];
+        }
+    }
+
     /// Fused Q4_K dot for 4 tokens. See `dot_q4k_row_q8_8t`; used for
     /// tail tiles so odd token counts (e.g. t=6 verify = 4+2) do not pay
     /// padded-row compute in the 8-token kernel.
@@ -1589,6 +1670,109 @@ pub mod avx2 {
         out[7] = hsum256(a7) + mn[7];
     }
 
+
+    /// Fused Q6_K dot for `NT` tokens (1..=7; padded XQuant rows). Same
+    /// unpack-once structure as the 8t kernel; used for exact tail tiles so
+    /// odd token counts do not re-unpack weight rows per token. Only
+    /// `out[..NT]` is written.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_q6k_row_q8_nt<const NT: usize>(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 8]) {
+        debug_assert!((1..=7).contains(&NT));
+        let cols = row.len() / Q6_K_BLOCK_BYTES * QK_K;
+        let nblk = row.len() / Q6_K_BLOCK_BYTES;
+        let tpad = xq.tpad;
+        let m0f = _mm256_set1_epi8(0x0f);
+        let m3 = _mm256_set1_epi8(0x03);
+        let ones16 = _mm256_set1_epi16(1);
+        let mut acc = [_mm256_setzero_ps(); 8];
+        let mut minv = _mm256_setzero_ps();
+        let xq_base = xq.q16.as_ptr();
+        let s_g = xq.s16_g.as_ptr();
+        let sum_g = xq.sum16_g.as_ptr();
+        let mut boff = 0usize;
+        for b in 0..nblk {
+            let block = row.as_ptr().add(boff);
+            boff += Q6_K_BLOCK_BYTES;
+            let d = read_f16(std::slice::from_raw_parts(block.add(208), 2));
+            let sc = block.add(192);
+            let mut dsc = [0f32; 16];
+            for g in 0..16 {
+                dsc[g] = d * (*sc.add(g) as i8 as f32);
+            }
+            for half in 0..2 {
+                let gbase = b * 16 + half * 8;
+                let ql = block.add(half * 64);
+                let qh = block.add(128 + half * 32);
+                let ql0 = _mm256_loadu_si256(ql as *const __m256i);
+                let ql1 = _mm256_loadu_si256(ql.add(32) as *const __m256i);
+                let qhb = _mm256_loadu_si256(qh as *const __m256i);
+                let q1 = _mm256_or_si256(_mm256_and_si256(ql0, m0f), _mm256_slli_epi16(_mm256_and_si256(qhb, m3), 4));
+                let q2 = _mm256_or_si256(
+                    _mm256_and_si256(ql1, m0f),
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhb, 2), m3), 4),
+                );
+                let q3 = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16(ql0, 4), m0f),
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhb, 4), m3), 4),
+                );
+                let q4 = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16(ql1, 4), m0f),
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhb, 6), m3), 4),
+                );
+                let mut comb = [0f32; 64];
+                for gg in 0..8 {
+                    let g = gbase + gg;
+                    let xs8 = _mm256_loadu_ps(s_g.add(g * tpad + t0));
+                    let dscg = *dsc.get_unchecked(half * 8 + gg);
+                    _mm256_storeu_ps(comb.as_mut_ptr().add(gg * 8), _mm256_mul_ps(xs8, _mm256_set1_ps(dscg)));
+                    let xsum8 = _mm256_loadu_ps(sum_g.add(g * tpad + t0));
+                    minv = _mm256_fnmadd_ps(_mm256_set1_ps(32.0 * dscg), xsum8, minv);
+                }
+                for k in 0..NT {
+                    let xb = xq_base.add((t0 + k) * cols);
+                    let a = acc.get_unchecked_mut(k);
+                    let x1 = _mm256_loadu_si256(xb.add(gbase * 16) as *const __m256i);
+                    let p1 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q1, x1), ones16));
+                    let sv1 = _mm256_insertf128_ps(
+                        _mm256_castps128_ps256(_mm_set1_ps(*comb.get_unchecked(k))),
+                        _mm_set1_ps(*comb.get_unchecked(8 + k)),
+                        1,
+                    );
+                    *a = _mm256_fmadd_ps(p1, sv1, *a);
+                    let x2 = _mm256_loadu_si256(xb.add((gbase + 2) * 16) as *const __m256i);
+                    let p2 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q2, x2), ones16));
+                    let sv2 = _mm256_insertf128_ps(
+                        _mm256_castps128_ps256(_mm_set1_ps(*comb.get_unchecked(16 + k))),
+                        _mm_set1_ps(*comb.get_unchecked(24 + k)),
+                        1,
+                    );
+                    *a = _mm256_fmadd_ps(p2, sv2, *a);
+                    let x3 = _mm256_loadu_si256(xb.add((gbase + 4) * 16) as *const __m256i);
+                    let p3 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q3, x3), ones16));
+                    let sv3 = _mm256_insertf128_ps(
+                        _mm256_castps128_ps256(_mm_set1_ps(*comb.get_unchecked(32 + k))),
+                        _mm_set1_ps(*comb.get_unchecked(40 + k)),
+                        1,
+                    );
+                    *a = _mm256_fmadd_ps(p3, sv3, *a);
+                    let x4 = _mm256_loadu_si256(xb.add((gbase + 6) * 16) as *const __m256i);
+                    let p4 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q4, x4), ones16));
+                    let sv4 = _mm256_insertf128_ps(
+                        _mm256_castps128_ps256(_mm_set1_ps(*comb.get_unchecked(48 + k))),
+                        _mm_set1_ps(*comb.get_unchecked(56 + k)),
+                        1,
+                    );
+                    *a = _mm256_fmadd_ps(p4, sv4, *a);
+                }
+            }
+        }
+        let mut mn = [0f32; 8];
+        _mm256_storeu_ps(mn.as_mut_ptr(), minv);
+        for k in 0..NT {
+            out[k] = hsum256(*acc.get_unchecked(k)) + mn[k];
+        }
+    }
+
     /// Blocked attention scores: 8 consecutive query rows (same head) share
     /// every K row load. Query b's head slice starts at
     /// `q + b*q_stride + head_off`; K row for position j is at
@@ -1758,6 +1942,67 @@ mod tests {
             maxdiff = maxdiff.max((out[k] - r).abs());
         }
         assert!(maxdiff <= 1e-3 + 1e-4 * maxref, "q6k 8t maxdiff {maxdiff} vs maxref {maxref}");
+    }
+
+
+    #[test]
+    fn fused_nt_matches_single_token() {
+        if !has_avx2() {
+            return;
+        }
+        let mut s = 0x5eed1234u64;
+        let cols = 2048usize;
+        // Q6_K row
+        let nblk6 = cols / QK_K;
+        let mut row6 = vec![0u8; nblk6 * Q6_K_BLOCK_BYTES];
+        for b in row6.iter_mut() {
+            *b = (lcg(&mut s) & 0xff) as u8;
+        }
+        for blk in 0..nblk6 {
+            row6[blk * Q6_K_BLOCK_BYTES + 208..blk * Q6_K_BLOCK_BYTES + 210].copy_from_slice(&0x3800u16.to_le_bytes());
+        }
+        // Q4_K packed row
+        let nblk4 = cols / QK_K;
+        let mut raw4 = vec![0u8; nblk4 * Q4_K_BLOCK_BYTES];
+        for b in raw4.iter_mut() {
+            *b = (lcg(&mut s) & 0xff) as u8;
+        }
+        for blk in 0..nblk4 {
+            let o = blk * Q4_K_BLOCK_BYTES;
+            raw4[o..o + 2].copy_from_slice(&0x3800u16.to_le_bytes());
+            raw4[o + 2..o + 4].copy_from_slice(&0x3400u16.to_le_bytes());
+        }
+        let row4 = repack_q4k(&raw4);
+        let mut x = vec![0f32; 16 * cols];
+        for v in x.iter_mut() {
+            *v = ((lcg(&mut s) as f32) / (1u64 << 31) as f32) * 2.0 - 1.0;
+        }
+        let xq4 = XQuant::new(&x, 16, cols, true, false);
+        let xq6 = XQuant::new(&x, 16, cols, false, true);
+        macro_rules! check_nt {
+            ($nt:literal, $t0:expr) => {{
+                let mut out = [0f32; 8];
+                unsafe { avx2::dot_q4k_row_q8_nt::<$nt>(&row4, &xq4, $t0, &mut out) };
+                for k in 0..$nt {
+                    let r = dot_q4k_row_q8(&row4, &xq4, $t0 + k);
+                    assert!((out[k] - r).abs() <= 1e-3 + 1e-4 * r.abs(), "q4k nt={} t0={} k={} diff {}", $nt, $t0, k, (out[k] - r).abs());
+                }
+                let mut out6 = [0f32; 8];
+                unsafe { avx2::dot_q6k_row_q8_nt::<$nt>(&row6, &xq6, $t0, &mut out6) };
+                for k in 0..$nt {
+                    let r = dot_q6k_row_q8(&row6, &xq6, $t0 + k);
+                    assert!((out6[k] - r).abs() <= 1e-3 + 1e-4 * r.abs(), "q6k nt={} t0={} k={} diff {}", $nt, $t0, k, (out6[k] - r).abs());
+                }
+            }};
+        }
+        for &t0 in &[0usize, 3, 8] {
+            check_nt!(3, t0);
+            check_nt!(5, t0);
+            check_nt!(6, t0);
+            check_nt!(7, t0);
+            check_nt!(2, t0);
+            check_nt!(4, t0);
+        }
     }
 
     #[test]
