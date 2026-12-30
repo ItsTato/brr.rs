@@ -553,9 +553,9 @@ impl VisionEncoder {
         let threads = self.threads;
 
         // Patch embedding + embedding RMSNorm.
-        let mut hidden = std::mem::take(&mut ws.hidden);
-        ensure(&mut hidden, n * HIDDEN);
-        let hidden = &mut hidden[..n * HIDDEN];
+        let mut hidden_v = std::mem::take(&mut ws.hidden);
+        ensure(&mut hidden_v, n * HIDDEN);
+        let hidden = &mut hidden_v[..n * HIDDEN];
         gemm(x0, n, PATCH_DIM, &self.patch_w, HIDDEN, hidden, threads, self.gpu.as_deref());
         rmsnorm_inplace(hidden, &self.embed_norm, self.norm_eps, threads);
         hook(usize::MAX, hidden);
@@ -651,7 +651,7 @@ impl VisionEncoder {
         }
 
         let out = self.project(hidden, gh, gw, threads, &mut ws.merged, &mut ws.z);
-        ws.hidden = hidden.to_vec();
+        ws.hidden = hidden_v;
         out
     }
 

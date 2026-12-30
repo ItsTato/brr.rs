@@ -244,6 +244,13 @@ pub struct DraftModel {
     /// Per layer: `[n_head_kv][cap][head_dim]`, K already normed + RoPE'd.
     kv_k: Vec<Vec<f32>>,
     kv_v: Vec<Vec<f32>>,
+    /// Reusable scratch buffers (base logits are vocab-sized per draft).
+    ws_base: Vec<f32>,
+    ws_bias: Vec<f32>,
+    ws_m: Vec<f32>,
+    ws_g: Vec<f32>,
+    ws_kbuf: Vec<f32>,
+    ws_vbuf: Vec<f32>,
 }
 
 fn load_vec(g: &Gguf, name: &str, expect_len: usize) -> Result<Vec<f32>, String> {
@@ -555,6 +562,12 @@ impl DraftModel {
             inv_freq,
             kv_k,
             kv_v,
+            ws_base: Vec::new(),
+            ws_bias: Vec::new(),
+            ws_m: Vec::new(),
+            ws_g: Vec::new(),
+            ws_kbuf: Vec::new(),
+            ws_vbuf: Vec::new(),
         })
     }
 
@@ -645,8 +658,12 @@ impl DraftModel {
         };
 
         // Feature fusion: fc -> enc.output_norm. g: [n_pos, d].
-        let mut g = vec![0f32; n_pos * d];
-        matmul_rows(&self.fc, x, n_pos, &mut g, &self.pool, self.fast_gemm);
+        let mut g_v = std::mem::take(&mut self.ws_g);
+        if g_v.len() < n_pos * d {
+            g_v.resize(n_pos * d, 0.0);
+        }
+        let g: &mut [f32] = &mut g_v[..n_pos * d];
+        matmul_rows(&self.fc, x, n_pos, g, &self.pool, self.fast_gemm);
         for r in 0..n_pos {
             rmsnorm_inplace(&mut g[r * d..(r + 1) * d], &self.enc_norm, c.eps);
         }
@@ -654,12 +671,20 @@ impl DraftModel {
         // Per-layer K/V projection + cache write.
         let nkv = c.n_head_kv * hd;
         let cap = self.cap;
-        let mut kbuf = vec![0f32; n_pos * nkv];
-        let mut vbuf = vec![0f32; n_pos * nkv];
+        let mut kbuf_v = std::mem::take(&mut self.ws_kbuf);
+        if kbuf_v.len() < n_pos * nkv {
+            kbuf_v.resize(n_pos * nkv, 0.0);
+        }
+        let mut vbuf_v = std::mem::take(&mut self.ws_vbuf);
+        if vbuf_v.len() < n_pos * nkv {
+            vbuf_v.resize(n_pos * nkv, 0.0);
+        }
+        let kbuf: &mut [f32] = &mut kbuf_v[..n_pos * nkv];
+        let vbuf: &mut [f32] = &mut vbuf_v[..n_pos * nkv];
         for l in 0..c.n_layer {
             let layer = &self.layers[l];
-            matmul_rows(&layer.wk, &g, n_pos, &mut kbuf, &self.pool, self.fast_gemm);
-            matmul_rows(&layer.wv, &g, n_pos, &mut vbuf, &self.pool, self.fast_gemm);
+            matmul_rows(&layer.wk, g, n_pos, &mut *kbuf, &self.pool, self.fast_gemm);
+            matmul_rows(&layer.wv, g, n_pos, &mut *vbuf, &self.pool, self.fast_gemm);
             let inv_freq = &self.inv_freq;
             let kc = &mut self.kv_k[l];
             let vc = &mut self.kv_v[l];
@@ -677,6 +702,9 @@ impl DraftModel {
                 }
             }
         }
+        self.ws_g = g_v;
+        self.ws_kbuf = kbuf_v;
+        self.ws_vbuf = vbuf_v;
         self.ctx_len += n_pos;
         Ok(())
     }
@@ -857,10 +885,14 @@ impl DraftModel {
 
         // 4. Shared LM head on the draft-yielding slots -> base logits [n_draft, vocab].
         let vocab = c.vocab;
-        let mut base = vec![0f32; n_draft * vocab];
+        let mut base_v = std::mem::take(&mut self.ws_base);
+        if base_v.len() < n_draft * vocab {
+            base_v.resize(n_draft * vocab, 0.0);
+        }
+        let base: &mut [f32] = &mut base_v[..n_draft * vocab];
         {
             let hsel = &hfin[first_slot * d..(first_slot + n_draft) * d];
-            matmul_rows(lm_head, hsel, n_draft, &mut base, &self.pool, self.fast_gemm);
+            matmul_rows(lm_head, hsel, n_draft, base, &self.pool, self.fast_gemm);
         }
         let t_lm = t_start.elapsed();
 
@@ -868,17 +900,25 @@ impl DraftModel {
         let mut tokens = Vec::with_capacity(n_draft);
         let mut conf = Vec::with_capacity(n_draft);
         let mut prev = anchor_id;
-        let mut m = vec![0f32; c.markov_rank];
-        let mut bias = vec![0f32; vocab];
+        let mut m_v = std::mem::take(&mut self.ws_m);
+        if m_v.len() < c.markov_rank {
+            m_v.resize(c.markov_rank, 0.0);
+        }
+        let m: &mut [f32] = &mut m_v[..c.markov_rank];
+        let mut bias_v = std::mem::take(&mut self.ws_bias);
+        if bias_v.len() < vocab {
+            bias_v.resize(vocab, 0.0);
+        }
+        let bias: &mut [f32] = &mut bias_v[..vocab];
         for k in 0..n_draft {
             let slot = k + first_slot;
             // m = markov_w1[prev]
             if prev as usize >= c.vocab {
                 return Err("draft::draft: prev token out of vocab range".into());
             }
-            dequant_row_into(&self.markov_w1, prev as usize, &mut m);
+            dequant_row_into(&self.markov_w1, prev as usize, &mut *m);
             // bias = markov_w2 * m (+ optional bias)
-            self.markov_w2.matvec(&m, &mut bias, &self.pool);
+            self.markov_w2.matvec(m, &mut *bias, &self.pool);
             if let Some(b) = &self.markov_w2_b {
                 for vi in 0..vocab {
                     bias[vi] += b[vi];
@@ -930,6 +970,9 @@ impl DraftModel {
                 (t_end - t_lm).as_secs_f32() * 1e3
             );
         }
+        self.ws_base = base_v;
+        self.ws_bias = bias_v;
+        self.ws_m = m_v;
         Ok(DraftOutput { tokens, conf })
     }
 }
