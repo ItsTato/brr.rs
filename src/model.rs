@@ -262,12 +262,36 @@ impl Model {
         let head_q4 = std::env::var("BRR_HEAD_FP").is_err();
         if head_q4 {
             let t0h = std::time::Instant::now();
-            let mut frow = vec![0f32; d];
             let row_bytes = d / 256 * crate::quant::Q4_K_BLOCK_BYTES;
+            // Scalar dequant+requant of 128k rows took ~0.6s; split rows
+            // across threads (each thread owns a contiguous row range and
+            // concatenates its packed output in row order).
+            let nch = threads.max(1).min(cfg.vocab.max(1));
+            let chunk_rows = cfg.vocab.div_ceil(nch);
+            let parts: Vec<Vec<u8>> = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for ci in 0..nch {
+                    let r0 = ci * chunk_rows;
+                    let r1 = ((ci + 1) * chunk_rows).min(cfg.vocab);
+                    if r0 >= r1 {
+                        continue;
+                    }
+                    let emb = &token_embd;
+                    handles.push(scope.spawn(move || {
+                        let mut frow = vec![0f32; d];
+                        let mut out = Vec::with_capacity((r1 - r0) * row_bytes);
+                        for r in r0..r1 {
+                            emb.dequant_row(r, &mut frow);
+                            out.extend_from_slice(&crate::quant::quantize_q4k_row(&frow));
+                        }
+                        out
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
             let mut packed = Vec::with_capacity(cfg.vocab * row_bytes);
-            for r in 0..cfg.vocab {
-                token_embd.dequant_row(r, &mut frow);
-                packed.extend_from_slice(&crate::quant::quantize_q4k_row(&frow));
+            for p in &parts {
+                packed.extend_from_slice(p);
             }
             token_embd = Mat::from_q4k_quantized(cfg.vocab, d, packed);
             eprintln!("[brr] tied LM head requantized Q6_K -> Q4_K in {:.2}s", t0h.elapsed().as_secs_f32());

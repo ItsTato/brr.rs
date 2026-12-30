@@ -829,7 +829,7 @@ impl Tokenizer {
             }
         }
 
-        let mut syms: Vec<u32> = bytes
+        let syms: Vec<u32> = bytes
             .iter()
             .map(|&b| self.byte_to_id[b as usize])
             .collect();

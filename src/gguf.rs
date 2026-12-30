@@ -225,10 +225,65 @@ impl Gguf {
     /// Load GGUF metadata and the tensor data section. Tokenizer arrays are
     /// skipped to keep metadata memory small.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         let file_len = f.metadata().map_err(|e| e.to_string())?.len() as usize;
-        let mut head = Vec::new();
-        f.read_to_end(&mut head).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let mut head: Vec<u8> = Vec::new();
+        // Large files (the 1.1 GB model) are read in parallel segments with
+        // pread; the single-threaded read_to_end is ~2.5 GB/s from page
+        // cache, parallel segments saturate memory bandwidth.
+        #[cfg(unix)]
+        let parallel_read_ok = file_len >= (32 << 20);
+        #[cfg(not(unix))]
+        let parallel_read_ok = false;
+        if parallel_read_ok {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileExt;
+                // SAFETY: the buffer is fully overwritten by the parallel
+                // readers below before any byte is read; on the error path
+                // it is dropped unread (u8 has no drop glue).
+                head.reserve_exact(file_len);
+                unsafe {
+                    head.set_len(file_len);
+                }
+                let nth = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
+                let chunk = file_len.div_ceil(nth.max(1));
+                let read_res: Result<(), String> = std::thread::scope(|scope| {
+                    let fr = &f;
+                    let mut handles = Vec::new();
+                    for (i, seg) in head.chunks_mut(chunk).enumerate() {
+                        let base = (i * chunk) as u64;
+                        handles.push(scope.spawn(move || -> Result<(), String> {
+                            let mut filled = 0usize;
+                            let mut off = base;
+                            while filled < seg.len() {
+                                match fr.read_at(&mut seg[filled..], off) {
+                                    Ok(0) => return Err(format!("short read on {}", path.display())),
+                                    Ok(n) => {
+                                        filled += n;
+                                        off += n as u64;
+                                    }
+                                    Err(e) => return Err(format!("read {}: {e}", path.display())),
+                                }
+                            }
+                            Ok(())
+                        }));
+                    }
+                    for h in handles {
+                        h.join().map_err(|_| "read thread panicked".to_string())??;
+                    }
+                    Ok(())
+                });
+                read_res?;
+            }
+            #[cfg(not(unix))]
+            {
+                unreachable!()
+            }
+        } else {
+            let mut f = &f;
+            f.read_to_end(&mut head).map_err(|e| format!("read {}: {e}", path.display()))?;
+        }
         if head.len() < 24 || &head[0..4] != b"GGUF" {
             return Err("not a GGUF file".into());
         }

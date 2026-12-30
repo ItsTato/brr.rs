@@ -140,10 +140,11 @@ pub fn q4k_scale_min(block: &[u8]) -> ([f32; 8], [f32; 8]) {
 /// and reorder the nibbles so each 32-value sub-block is 16 bytes with its
 /// first 16 elements in the low nibbles and its last 16 in the high nibbles.
 /// Block size stays 144 bytes, so there is zero memory-bandwidth overhead.
-pub fn repack_q4k(src: &[u8]) -> Vec<u8> {
+fn repack_blocks(src: &[u8], dst: &mut [u8]) {
+    assert_eq!(src.len(), dst.len());
     assert!(src.len() % Q4_K_BLOCK_BYTES == 0);
-    let mut dst = src.to_vec();
     for (sb, db) in src.chunks_exact(Q4_K_BLOCK_BYTES).zip(dst.chunks_exact_mut(Q4_K_BLOCK_BYTES)) {
+        db[..16].copy_from_slice(&sb[..16]);
         let sq = &sb[16..144];
         let dq = &mut db[16..144];
         for p in 0..4 {
@@ -158,6 +159,29 @@ pub fn repack_q4k(src: &[u8]) -> Vec<u8> {
             }
         }
     }
+}
+
+pub fn repack_q4k(src: &[u8]) -> Vec<u8> {
+    assert!(src.len() % Q4_K_BLOCK_BYTES == 0);
+    let mut dst = vec![0u8; src.len()];
+    // Large tensors (hundreds of MB at load) repack in parallel across
+    // block-aligned chunks; small ones stay single-threaded.
+    let nthreads = if src.len() >= (4 << 20) {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8)
+    } else {
+        1
+    };
+    if nthreads <= 1 {
+        repack_blocks(src, &mut dst);
+        return dst;
+    }
+    let nblocks = src.len() / Q4_K_BLOCK_BYTES;
+    let chunk_bytes = nblocks.div_ceil(nthreads) * Q4_K_BLOCK_BYTES;
+    std::thread::scope(|scope| {
+        for (s, d) in src.chunks(chunk_bytes).zip(dst.chunks_mut(chunk_bytes)) {
+            scope.spawn(move || repack_blocks(s, d));
+        }
+    });
     dst
 }
 
