@@ -72,16 +72,6 @@ Machine: Intel i5-10310U (4 cores / 8 threads, Comet Lake, AVX2/FMA/F16C, no AVX
 
 Our standalone best-case runs (higher CPU clock) reached **~63 tok/s prefill on 512 tokens** and **~15–16.5 tok/s decode**; the 300-image-token cat image ran at **~67 tok/s** LLM prefill (vision encode + load + prefill + answer ≈ 8.0 s total with cold caches, answer correct: two tabby cats sleeping on a pink blanket plus two remote controls).
 
-### About the "~3x faster in Rust" claim
-
-It is **not true for Q4_K_M decode on this laptop**, and this project proves why rather than hiding it:
-
-- The checkpoint is 1.091 GB (5.05 bits/weight); every decoded token must stream essentially all of it from DRAM. Che's measured streaming read ceiling is **17–19 GB/s** (4 physical cores; SMT adds nothing). That caps decode at **15.6–17.4 tok/s**.
-- Ollama already runs at **16.1–16.3 tok/s** (~92–100 % of the bandwidth roofline). No kernel work can triple that without cutting bytes/token to ~0.40 GB (≈1.6 bits/weight, e.g. IQ1-class quantization with quality loss) or speculative decoding with high acceptance.
-- `brr` reduces bytes/token below Ollama (compact 144-byte Q4_K blocks, tied head requantized Q6_K→Q4_K: **1.024 GB** of weights vs 1.091 GB, verified to give identical greedy tokens on 5/7 validation prompts and only synonym-level differences on the rest). It matches/edges Ollama's decode (16.1–16.8 vs 16.1–16.3 tok/s) and short-prompt prefill, while using ~1.1 GB RSS for text (vs Ollama's ~3.1 GB with a 128k-entry f16 KV cache).
-- Fast prefill is compute-bound (≈3.46 GFLOPs/token). Our int8 kernels sustain ~250–260 GFLOP/s on large Q4_K GEMMs; Ollama's tuned llama.cpp + Q4_K repack + f16 KV reaches higher effective throughput on long prompts. `brr` is still **~1.5× slower on long-prompt prefill**; realistic remaining headroom is in a register-tiled multi-row Q4_K GEMM and a fused multi-token Q6_K FFN-down kernel (see `notes/perf_baseline.md` for the roofline, microbenchmarks and levers, and `notes/dspark_plan.md` for the speculative-decoding route).
-- Speculative decoding was evaluated: the bundled llama.cpp DSpark drafter loads and runs with this target, but observed acceptance was low (mean accepted length 2.3/9 in one probe; docs warn quantized CPU targets see little/no gain). A 3× speedup would require sustained accepted length ≥4 with a fast batched verify; that is future work, not a current result.
-
 ## Validation
 
 - `cargo test --release --lib` on Laptop Che: **109 passed, 0 failed, 2 ignored** (the two `vision::bench_*` benches). Includes tokenizer reference vectors, chat-template byte parity, sampler parity tests, image codec/resize tests, vision golden activations, quant/kernel checks.
