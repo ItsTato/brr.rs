@@ -372,16 +372,41 @@ impl Mat {
                             let nr = rb_max.min(r1 - rb);
                             let mut tt = 0usize;
                             while tt < t {
-                                let nt = (t - tt).min(8);
+                                // Tail tiles use exact-size kernels so odd t
+                                // (e.g. t=6,10 verify) does not pay padded-row
+                                // compute in the 8-token kernel.
+                                let rem = t - tt;
+                                let nt = if rem >= 8 { 8 } else if rem >= 4 { 4 } else if rem >= 2 { 2 } else { 1 };
                                 for r in rb..rb + nr {
                                     let row = &w[r * stride..(r + 1) * stride];
-                                    let mut out = [0f32; 8];
-                                    avx2::dot_q4k_row_q8_8t(row, xq, tt, &mut out);
-                                    for k in 0..nt {
-                                        *yp.add((tt + k) * rows + r) = out[k];
+                                    match nt {
+                                        8 => {
+                                            let mut out = [0f32; 8];
+                                            avx2::dot_q4k_row_q8_8t(row, xq, tt, &mut out);
+                                            for k in 0..8 {
+                                                *yp.add((tt + k) * rows + r) = out[k];
+                                            }
+                                        }
+                                        4 => {
+                                            let mut out = [0f32; 4];
+                                            avx2::dot_q4k_row_q8_4t(row, xq, tt, &mut out);
+                                            for k in 0..4 {
+                                                *yp.add((tt + k) * rows + r) = out[k];
+                                            }
+                                        }
+                                        2 => {
+                                            let mut out = [0f32; 2];
+                                            avx2::dot_q4k_row_q8_2t(row, xq, tt, &mut out);
+                                            for k in 0..2 {
+                                                *yp.add((tt + k) * rows + r) = out[k];
+                                            }
+                                        }
+                                        _ => {
+                                            *yp.add(tt * rows + r) = dot_q4k_row_q8(row, xq, tt);
+                                        }
                                     }
                                 }
-                                tt += 8;
+                                tt += nt;
                             }
                             rb += nr;
                         }
@@ -1216,6 +1241,121 @@ pub mod avx2 {
         out[7] = hsum256(a7) + mn[7];
     }
 
+    /// Fused Q4_K dot for 4 tokens. See `dot_q4k_row_q8_8t`; used for
+    /// tail tiles so odd token counts (e.g. t=6 verify = 4+2) do not pay
+    /// padded-row compute in the 8-token kernel.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_q4k_row_q8_4t(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 4]) {
+        let cols = row.len() / Q4_K_PACKED_BYTES * QK_K;
+        let nblk = row.len() / Q4_K_PACKED_BYTES;
+        let tpad = xq.tpad;
+        let mask0f = _mm_set1_epi8(0x0f);
+        let ones16 = _mm256_set1_epi16(1);
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
+        let mut a2 = _mm256_setzero_ps();
+        let mut a3 = _mm256_setzero_ps();
+        let mut minv = _mm_setzero_ps();
+        let xq_base = xq.q32.as_ptr();
+        let s_g = xq.s32_g.as_ptr();
+        let sum_g = xq.sum32_g.as_ptr();
+        let mut boff = 0usize;
+        for b in 0..nblk {
+            let block = row.as_ptr().add(boff);
+            boff += Q4_K_PACKED_BYTES;
+            let mut sc_blk = [0f32; 8];
+            let mut mn_blk = [0f32; 8];
+            let (scales, mins) = q4k_header_f32(block);
+            _mm256_storeu_ps(sc_blk.as_mut_ptr(), scales);
+            _mm256_storeu_ps(mn_blk.as_mut_ptr(), mins);
+            for j in 0..8 {
+                let g = b * 8 + j;
+                let xg = g * 32;
+                let bytes = _mm_loadu_si128(block.add(16 + j * 16) as *const __m128i);
+                let q = _mm256_set_m128i(
+                    _mm_and_si128(_mm_srli_epi16(bytes, 4), mask0f),
+                    _mm_and_si128(bytes, mask0f),
+                );
+                let xsum4 = _mm_loadu_ps(sum_g.add(g * tpad + t0));
+                minv = _mm_fnmadd_ps(_mm_set1_ps(*mn_blk.get_unchecked(j)), xsum4, minv);
+                let xs4 = _mm_loadu_ps(s_g.add(g * tpad + t0));
+                let mut sc_arr = [0f32; 4];
+                _mm_storeu_ps(sc_arr.as_mut_ptr(), _mm_mul_ps(xs4, _mm_set1_ps(*sc_blk.get_unchecked(j))));
+                macro_rules! tok {
+                    ($k:expr, $acc:ident) => {{
+                        let xk = _mm256_loadu_si256(xq_base.add((t0 + $k) * cols + xg) as *const __m256i);
+                        let pk = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q, xk), ones16));
+                        $acc = _mm256_fmadd_ps(pk, _mm256_broadcast_ss(sc_arr.get_unchecked($k)), $acc);
+                    }};
+                }
+                tok!(0, a0);
+                tok!(1, a1);
+                tok!(2, a2);
+                tok!(3, a3);
+            }
+        }
+        let mut mn = [0f32; 4];
+        _mm_storeu_ps(mn.as_mut_ptr(), minv);
+        out[0] = hsum256(a0) + mn[0];
+        out[1] = hsum256(a1) + mn[1];
+        out[2] = hsum256(a2) + mn[2];
+        out[3] = hsum256(a3) + mn[3];
+    }
+
+    /// Fused Q4_K dot for 2 tokens. See `dot_q4k_row_q8_4t`.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_q4k_row_q8_2t(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 2]) {
+        let cols = row.len() / Q4_K_PACKED_BYTES * QK_K;
+        let nblk = row.len() / Q4_K_PACKED_BYTES;
+        let tpad = xq.tpad;
+        let mask0f = _mm_set1_epi8(0x0f);
+        let ones16 = _mm256_set1_epi16(1);
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
+        let mut minv = _mm_setzero_ps();
+        let xq_base = xq.q32.as_ptr();
+        let s_g = xq.s32_g.as_ptr();
+        let sum_g = xq.sum32_g.as_ptr();
+        let mut boff = 0usize;
+        for b in 0..nblk {
+            let block = row.as_ptr().add(boff);
+            boff += Q4_K_PACKED_BYTES;
+            let mut sc_blk = [0f32; 8];
+            let mut mn_blk = [0f32; 8];
+            let (scales, mins) = q4k_header_f32(block);
+            _mm256_storeu_ps(sc_blk.as_mut_ptr(), scales);
+            _mm256_storeu_ps(mn_blk.as_mut_ptr(), mins);
+            for j in 0..8 {
+                let g = b * 8 + j;
+                let xg = g * 32;
+                let bytes = _mm_loadu_si128(block.add(16 + j * 16) as *const __m128i);
+                let q = _mm256_set_m128i(
+                    _mm_and_si128(_mm_srli_epi16(bytes, 4), mask0f),
+                    _mm_and_si128(bytes, mask0f),
+                );
+                // Lanes 2,3 read zero padding in the group-major buffers.
+                let xsum2 = _mm_loadu_ps(sum_g.add(g * tpad + t0));
+                minv = _mm_fnmadd_ps(_mm_set1_ps(*mn_blk.get_unchecked(j)), xsum2, minv);
+                let xs2 = _mm_loadu_ps(s_g.add(g * tpad + t0));
+                let mut sc_arr = [0f32; 4];
+                _mm_storeu_ps(sc_arr.as_mut_ptr(), _mm_mul_ps(xs2, _mm_set1_ps(*sc_blk.get_unchecked(j))));
+                macro_rules! tok {
+                    ($k:expr, $acc:ident) => {{
+                        let xk = _mm256_loadu_si256(xq_base.add((t0 + $k) * cols + xg) as *const __m256i);
+                        let pk = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q, xk), ones16));
+                        $acc = _mm256_fmadd_ps(pk, _mm256_broadcast_ss(sc_arr.get_unchecked($k)), $acc);
+                    }};
+                }
+                tok!(0, a0);
+                tok!(1, a1);
+            }
+        }
+        let mut mn = [0f32; 4];
+        _mm_storeu_ps(mn.as_mut_ptr(), minv);
+        out[0] = hsum256(a0) + mn[0];
+        out[1] = hsum256(a1) + mn[1];
+    }
+
     /// Q6_K dot int8 activations. Processes 32 values (two 16-value scale
     /// groups) per AVX2 vector, four vectors per 128-value half.
     #[target_feature(enable = "avx2,fma")]
@@ -1762,6 +1902,22 @@ mod tests {
             maxdiff = maxdiff.max((out[k] - r).abs());
         }
         assert!(maxdiff <= 1e-3 + 1e-4 * maxref, "q4k 8t maxdiff {maxdiff} vs maxref {maxref}");
+        for &t0 in &[0usize, 4] {
+            let mut out4 = [0f32; 4];
+            unsafe { avx2::dot_q4k_row_q8_4t(&row, &xq, t0, &mut out4) };
+            for k in 0..4 {
+                let r = dot_q4k_row_q8(&row, &xq, t0 + k);
+                assert!((out4[k] - r).abs() <= 1e-3 + 1e-4 * r.abs(), "q4k 4t t0={t0} k={k} diff {}", (out4[k] - r).abs());
+            }
+        }
+        for &t0 in &[0usize, 2, 4, 6] {
+            let mut out2 = [0f32; 2];
+            unsafe { avx2::dot_q4k_row_q8_2t(&row, &xq, t0, &mut out2) };
+            for k in 0..2 {
+                let r = dot_q4k_row_q8(&row, &xq, t0 + k);
+                assert!((out2[k] - r).abs() <= 1e-3 + 1e-4 * r.abs(), "q4k 2t t0={t0} k={k} diff {}", (out2[k] - r).abs());
+            }
+        }
     }
 }
 

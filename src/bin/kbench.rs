@@ -156,7 +156,7 @@ fn main() {
     }
 
     // Large FFN-sized matmul 7680x2048, 4 threads
-    for &t in &[64usize, 130, 512] {
+    for &t in &[6usize, 10, 64, 130, 512] {
         let rows = 7680usize;
         let mat = Mat::from_q4k_raw(rows, 2048, &raw4[..rows * native_row]);
         let mut xm = vec![0f32; t * 2048];
@@ -168,7 +168,7 @@ fn main() {
         let pool = brr::pool::Pool::new(4);
         let mut ym = vec![0f32; t * rows];
         mat.matmul(&xm, t, &mut ym, &pool);
-        let iters = if t == 512 { 2 } else { 4 };
+        let iters = if t == 512 { 2 } else if t <= 10 { 50 } else { 4 };
         let t0 = std::time::Instant::now();
         let mut sink = 0f32;
         for _ in 0..iters {
