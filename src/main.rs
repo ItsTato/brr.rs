@@ -3,6 +3,7 @@
 use brr::chat::{self, ChatMessage, ChatOptions};
 use brr::draft::{greedy_verify, DraftModel};
 use brr::image::{self, RgbImage};
+use brr::lookup::PromptLookup;
 use brr::model::{Config, Model, PrefixSnap, SeqState};
 use brr::sampler::{Sampler, SamplerConfig};
 use brr::tokenizer::Tokenizer;
@@ -110,8 +111,8 @@ USAGE:
 COMMON OPTIONS:
     --model <path>            Language model GGUF (required)
     --mmproj <path>           Vision projector GGUF (required for --image)
-    --draft <path>            DSpark drafter GGUF for speculative decoding (greedy only)
-    --lookup                  Prompt-lookup speculative drafting (exact verify; greedy only)
+    --draft <path>            DSpark drafter GGUF for speculative decoding (greedy, any penalty)
+    --lookup                  Prompt-lookup drafting (exact verify; auto in greedy mode)
     --prompt <text>           User prompt (chat mode) or raw text (--raw)
     --system <text>           Optional system message
     --default-system          Use Liquid's default system message
@@ -368,12 +369,14 @@ fn build_embeddings(model: &Model, p: &PromptInfo, tok: &Tokenizer) -> Vec<f32> 
     emb
 }
 
-/// Speculative decoding is exact only for greedy argmax verification;
-/// repetition penalty != 1.0 would change the target argmax per token, so
-/// those configurations fall back to plain decoding.
+/// Speculative decoding is exact for greedy argmax verification, including
+/// with repetition/presence/frequency penalties: each verification row is
+/// sampled greedily against the exact token history up to that row (see
+/// `Sampler::greedy_verify_rows`), so speculative ids are identical to plain
+/// greedy decoding under any penalty configuration. Non-greedy sampling falls
+/// back to plain decoding.
 fn spec_eligible(c: &Common) -> bool {
-    let greedy = c.greedy || !(c.temperature > 0.0) || !c.temperature.is_finite();
-    greedy && c.repetition_penalty == 1.0
+    c.greedy || !(c.temperature > 0.0) || !c.temperature.is_finite()
 }
 
 fn draft_n() -> usize {
@@ -392,10 +395,17 @@ fn draft_pmin() -> f32 {
 }
 
 fn lookup_requested(c: &Common) -> bool {
-    c.lookup
-        || std::env::var("BRR_LOOKUP")
-            .map(|v| v != "0" && !v.is_empty())
-            .unwrap_or(false)
+    if c.lookup {
+        return true;
+    }
+    match std::env::var("BRR_LOOKUP") {
+        Ok(v) => v != "0" && !v.is_empty(),
+        // Exact greedy decoding: prompt-lookup drafting is free (each draft
+        // token is verified against the target by the normal greedy verify
+        // pass) and early-disables on prompts without repeated spans, so
+        // enable it automatically for greedy runs. BRR_LOOKUP=0 opts out.
+        Err(_) => spec_eligible(c),
+    }
 }
 
 fn lookup_max_n() -> usize {
@@ -410,29 +420,14 @@ fn lookup_max_n() -> usize {
         .clamp(1, 16)
 }
 
-/// Prompt-lookup drafting: find the longest suffix of `history` (len>=3)
-/// that occurred earlier in `history`, and return the tokens that followed
-/// that earlier occurrence (at least 3, capped at `max_n`). Exactness is
-/// guaranteed by the caller's greedy target verification; a bad guess only
-/// costs one batched verify round (and disables lookup after repeated misses).
-fn prompt_lookup(history: &[u32], max_n: usize) -> Option<Vec<u32>> {
-    let n = history.len();
-    if n < 6 || max_n < 3 {
-        return None;
-    }
-    let max_l = 8usize.min(n - 1);
-    for l in (3..=max_l).rev() {
-        let suffix = &history[n - l..];
-        for j in (0..n - l).rev() {
-            if &history[j..j + l] == suffix {
-                let cont_end = (j + l + max_n).min(n);
-                if cont_end >= j + l + 3 {
-                    return Some(history[j + l..cont_end].to_vec());
-                }
-            }
-        }
-    }
-    None
+/// Consecutive prompt-lookup attempts without any repeated-span candidate
+/// before lookup is early-disabled for the rest of the generation. Avoids
+/// any per-round lookup overhead on non-repetitive prose. Env overrides.
+fn lookup_miss_limit() -> u32 {
+    std::env::var("BRR_LOOKUP_MISSES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3)
 }
 
 /// One speculative-decoding session: owns the target/draft borrows and the
@@ -457,6 +452,14 @@ struct SpecGen<'a> {
     ds_accepted: u64,
     dspark_off: bool,
     lookup_off: bool,
+    /// Hash index for prompt-lookup over the append-only history.
+    lookup_index: PromptLookup,
+    lk_misses: u32,
+    /// Miss/attempt limits cached from env at session start.
+    lk_miss_limit: u32,
+    lk_n: usize,
+    ds_cap: usize,
+    pmin: f32,
     /// Adaptive DSpark draft length: starts at `draft_n()`, shrinks to
     /// `accepted+1` after a partial rejection, regrows by 1 on full
     /// acceptance (capped at `draft_n()`). Acceptance is bimodal in
@@ -472,6 +475,7 @@ impl<'a> SpecGen<'a> {
             .as_ref()
             .map(|d| d.config.target_layers.clone())
             .unwrap_or_default();
+        let ds_cap = draft_n();
         Self {
             model,
             draft,
@@ -488,15 +492,23 @@ impl<'a> SpecGen<'a> {
             ds_accepted: 0,
             dspark_off: false,
             lookup_off: false,
-            ds_n: draft_n(),
+            lookup_index: PromptLookup::new(),
+            lk_misses: 0,
+            lk_miss_limit: lookup_miss_limit(),
+            lk_n: lookup_max_n(),
+            ds_cap,
+            pmin: draft_pmin(),
+            ds_n: ds_cap,
         }
     }
 
     /// One round: draft via lookup or DSpark, verify with one batched target
     /// forward, roll back to the accepted prefix + bonus, and inject taps.
     /// Falls back to a single-token verify (plain decode) when no drafter
-    /// source is available/enabled. Returns tokens to emit.
-    fn step(&mut self, anchor: u32, history: &[u32]) -> Result<Vec<u32>, String> {
+    /// source is available/enabled. Returns tokens to emit. `sampler` must
+    /// be in greedy mode and supplies the exact penalty-aware argmax for
+    /// verification (the plain-decode fallback uses `sampler.sample`).
+    fn step(&mut self, anchor: u32, history: &[u32], sampler: &mut Sampler) -> Result<Vec<u32>, String> {
         let p = self.model.pos;
         if let Some(d) = &self.draft {
             if !self.dspark_off {
@@ -508,30 +520,38 @@ impl<'a> SpecGen<'a> {
         if room == 0 {
             return Ok(Vec::new());
         }
-        let want = match &self.draft {
-            Some(d) => self.ds_n.min(d.config.block_size),
-            None => lookup_max_n(),
-        }
-        .min(room);
-        if want == 0 {
-            return Ok(Vec::new());
-        }
+        let ds_want = match &self.draft {
+            Some(d) => self.ds_n.min(d.config.block_size).min(room),
+            None => 0,
+        };
+        let lk_want = self.lk_n.min(room);
 
         let mut draft_tokens: Option<Vec<u32>> = None;
         let mut from_lookup = false;
-        if self.lookup && !self.lookup_off {
-            if let Some(cand) = prompt_lookup(history, want) {
+        if self.lookup && !self.lookup_off && lk_want >= 3 {
+            if let Some(cand) = self.lookup_index.propose(history, lk_want) {
                 if cand.len() >= 3 {
                     draft_tokens = Some(cand);
                     from_lookup = true;
+                    self.lk_misses = 0;
                 }
             }
         }
-        if draft_tokens.is_none() && self.draft.is_some() && !self.dspark_off {
-            let pmin = draft_pmin();
+        if self.lookup && !self.lookup_off && !from_lookup {
+            self.lk_misses += 1;
+            // Without a drafter, early-disable lookup on prompts with no
+            // repeated spans so the fallback is plain decode with no scan
+            // overhead. With DSpark active a missed lookup is a single hash
+            // probe per round, so keep it enabled for late repetitions.
+            if self.draft.is_none() && self.lk_misses >= self.lk_miss_limit {
+                self.lookup_off = true;
+            }
+        }
+        if draft_tokens.is_none() && self.draft.is_some() && !self.dspark_off && ds_want > 0 {
+            let pmin = self.pmin;
             let outd = {
                 let d = self.draft.as_deref_mut().unwrap();
-                d.draft(self.model.token_embd(), self.model.token_embd(), anchor, p, want, pmin)?
+                d.draft(self.model.token_embd(), self.model.token_embd(), anchor, p, ds_want, pmin)?
             };
             let dlen = if pmin > 0.0 {
                 outd.tokens
@@ -552,13 +572,19 @@ impl<'a> SpecGen<'a> {
             if self.draft.is_none() || self.dspark_off {
                 // No drafter will be consulted again (none present, or
                 // early-disabled): plain decode without tap capture/inject.
-                let logits = self.model.decode_one(anchor);
-                return Ok(vec![brr::sampler::argmax(&logits)]);
+                let mut logits = self.model.decode_one(anchor);
+                return Ok(vec![sampler.sample(&mut logits, history)]);
             }
             // DSpark still active: one-row verify keeps model/draft
             // positions in sync (captures taps for injection).
             let vo = self.model.forward_verify(&[anchor], &self.tap_layers);
-            let ids = vec![vo.argmax_all[0]];
+            let tok = if sampler.greedy_penalties_active() {
+                let (_, ids) = sampler.greedy_verify_rows(self.model.last_logits_all(1), &[], history);
+                ids[0]
+            } else {
+                vo.argmax_all[0]
+            };
+            let ids = vec![tok];
             let snap = vo.conv_snap.as_ref().expect("verify captures conv snapshot");
             self.model.rollback_to(p + 1, snap, 1);
             if let Some(d) = self.draft.as_deref_mut() {
@@ -583,7 +609,12 @@ impl<'a> SpecGen<'a> {
         let want_taps = self.draft.is_some() && !self.dspark_off;
         let tap_arg: &[usize] = if want_taps { &self.tap_layers } else { &[] };
         let vo = self.model.forward_verify(&verify_in, tap_arg);
-        let (accepted, ids) = greedy_verify(&draft_tokens, &vo.argmax_all);
+        let (accepted, ids) = if sampler.greedy_penalties_active() {
+            let t = verify_in.len();
+            sampler.greedy_verify_rows(self.model.last_logits_all(t), &draft_tokens, history)
+        } else {
+            greedy_verify(&draft_tokens, &vo.argmax_all)
+        };
         self.accepted += accepted as u64;
         if from_lookup {
             self.lk_accepted += accepted as u64;
@@ -603,7 +634,7 @@ impl<'a> SpecGen<'a> {
         // partial acceptance sets n = accepted+1 (the first rejected
         // position), zero acceptance collapses to n=1.
         if !from_lookup {
-            let cap = draft_n();
+            let cap = self.ds_cap;
             if accepted >= dlen {
                 self.ds_n = (self.ds_n + 1).min(cap);
             } else {
@@ -622,10 +653,13 @@ impl<'a> SpecGen<'a> {
             self.dspark_off = true;
         }
         if from_lookup
-            && ((self.lk_rounds >= 2 && self.lk_drafted >= 6 && self.lk_accepted == 0)
+            && ((self.lk_rounds >= 1 && self.lk_drafted >= 3 && self.lk_accepted == 0)
+                || (self.lk_rounds >= 2
+                    && self.lk_drafted >= 6
+                    && (self.lk_accepted as f64) < 0.34 * (self.lk_drafted as f64))
                 || (self.lk_rounds >= 4
                     && self.lk_drafted >= 8
-                    && (self.lk_accepted as f64) < 0.25 * (self.lk_drafted as f64)))
+                    && (self.lk_accepted as f64) < 0.5 * (self.lk_drafted as f64)))
         {
             self.lookup_off = true;
         }
@@ -664,7 +698,7 @@ fn load_draft(c: &Common, max_seq: usize) -> Result<Option<DraftModel>, String> 
         None => Ok(None),
         Some(p) => {
             if !spec_eligible(c) {
-                eprintln!("[brr] warning: --draft needs greedy sampling with --repeat-penalty 1.0; using plain decoding");
+                eprintln!("[brr] warning: --draft needs greedy sampling (--greedy or --temp 0); using plain decoding");
                 return Ok(None);
             }
             let dthreads = std::env::var("BRR_DRAFT_THREADS")
@@ -885,7 +919,7 @@ fn cmd_run(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, Str
             let mut spec = SpecGen::new(&mut model, draft_model.as_mut(), lookup_on);
             'spec_loop: while generated.len() < c.max_tokens {
                 let td = std::time::Instant::now();
-                let ids = spec.step(anchor, &all_ids)?;
+                let ids = spec.step(anchor, &all_ids, &mut sampler)?;
                 decode_s += td.elapsed().as_secs_f64();
                 if ids.is_empty() {
                     break 'spec_loop;
@@ -904,7 +938,9 @@ fn cmd_run(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, Str
                     stream_print(&tok, &generated, &mut printed_len, &mut shown, c.quiet, c.json);
                 }
             }
-            eprintln!("{}", spec.stats_line());
+            if spec.drafted > 0 || spec.draft.is_some() {
+                eprintln!("{}", spec.stats_line());
+            }
         }
     } else {
         for step in 0..c.max_tokens {
@@ -1159,7 +1195,7 @@ fn cmd_bench(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                 let mut spec = SpecGen::new(&mut model, draft_model.as_mut(), lookup_on);
                 'spec_bench: while gen < c.max_tokens {
                     let td = std::time::Instant::now();
-                    let ids = spec.step(anchor, &all_ids)?;
+                    let ids = spec.step(anchor, &all_ids, &mut sampler)?;
                     decode_s += td.elapsed().as_secs_f64();
                     if ids.is_empty() {
                         break 'spec_bench;
@@ -1177,7 +1213,9 @@ fn cmd_bench(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                         anchor = id;
                     }
                 }
-                eprintln!("{}", spec.stats_line());
+                if spec.drafted > 0 || spec.draft.is_some() {
+                    eprintln!("{}", spec.stats_line());
+                }
             }
         } else {
             for step in 0..c.max_tokens {

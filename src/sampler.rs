@@ -179,6 +179,8 @@ pub struct Sampler {
     candidates: Vec<(u32, f32)>,
     /// Softmax probabilities parallel to `candidates[..keep]`.
     probs: Vec<f32>,
+    /// Reusable row buffer for speculative greedy verification.
+    verify_scratch: Vec<f32>,
 }
 
 impl Sampler {
@@ -194,12 +196,80 @@ impl Sampler {
             touched: Vec::new(),
             candidates: Vec::new(),
             probs: Vec::new(),
+            verify_scratch: Vec::new(),
         }
     }
 
     /// The active configuration.
     pub fn config(&self) -> &SamplerConfig {
         &self.config
+    }
+
+    /// Whether the configured penalties can change greedy argmax (same
+    /// enable conditions as [`Sampler::apply_penalties`]).
+    pub fn greedy_penalties_active(&self) -> bool {
+        let c = &self.config;
+        let rep = c.repetition_penalty;
+        let rep_on = rep.is_finite() && rep > 0.0 && rep != 1.0;
+        let freq_on = c.frequency_penalty.is_finite() && c.frequency_penalty != 0.0;
+        let pres_on = c.presence_penalty.is_finite() && c.presence_penalty != 0.0;
+        rep_on || freq_on || pres_on
+    }
+
+    /// Exact greedy verification of a speculative draft for arbitrary
+    /// repetition/presence/frequency penalties.
+    ///
+    /// `logits_rows` holds `draft.len() + 1` contiguous raw target logits
+    /// rows of `vocab` entries: row `r` is the model output after `history`
+    /// followed by `draft[..r]` (so row 0 is the anchor row). Each row is
+    /// evaluated with the same greedy sampling rule as [`Sampler::sample`]
+    /// (penalties applied against the full token history through that row,
+    /// then argmax). Returns `(accepted, ids)` with the same contract as
+    /// `draft::greedy_verify`: `accepted` leading drafts that match, then
+    /// the target's own next token (bonus or correction); `ids.len() ==
+    /// accepted + 1`. This is identical to sampling the rows sequentially
+    /// with a fresh sampler state and accepts a draft prefix only while it
+    /// matches the true greedy trajectory.
+    pub fn greedy_verify_rows(&mut self, logits_rows: &[f32], draft: &[u32], history: &[u32]) -> (usize, Vec<u32>) {
+        let rows = draft.len() + 1;
+        assert!(rows > 0 && logits_rows.len() % rows == 0, "greedy_verify_rows: bad row layout");
+        let vocab = logits_rows.len() / rows;
+        let greedy = self.config.greedy
+            || !(self.config.temperature > 0.0)
+            || !self.config.temperature.is_finite();
+        assert!(greedy, "greedy_verify_rows requires greedy sampling");
+        let mut accepted = 0usize;
+        let mut ids = Vec::with_capacity(rows);
+        if !self.greedy_penalties_active() {
+            for r in 0..rows {
+                let tok = argmax(&logits_rows[r * vocab..(r + 1) * vocab]);
+                ids.push(tok);
+                if r < draft.len() && tok == draft[r] {
+                    accepted += 1;
+                } else {
+                    break;
+                }
+            }
+            return (accepted, ids);
+        }
+        let mut ctx: Vec<u32> = Vec::with_capacity(history.len() + draft.len());
+        ctx.extend_from_slice(history);
+        let mut scratch = std::mem::take(&mut self.verify_scratch);
+        scratch.resize(vocab, 0.0);
+        for r in 0..rows {
+            let row = &logits_rows[r * vocab..(r + 1) * vocab];
+            scratch.copy_from_slice(row);
+            let tok = self.sample(&mut scratch, &ctx);
+            ids.push(tok);
+            if r < draft.len() && tok == draft[r] {
+                accepted += 1;
+                ctx.push(tok);
+            } else {
+                break;
+            }
+        }
+        self.verify_scratch = scratch;
+        (accepted, ids)
     }
 
     /// Replace the configuration. The PRNG is re-seeded from the new
@@ -1546,5 +1616,124 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn greedy_verify_rows_matches_sequential_penalized_greedy() {
+        let vocab = 48usize;
+        let mut x = 0xDEAD_BEEF_CAFE_1234u64;
+        let mut rng = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let configs = [
+            SamplerConfig { greedy: true, repetition_penalty: 1.0, ..SamplerConfig::default() },
+            SamplerConfig { greedy: true, repetition_penalty: 1.1, ..SamplerConfig::default() },
+            SamplerConfig { greedy: true, repetition_penalty: 1.75, ..SamplerConfig::default() },
+            SamplerConfig { greedy: false, temperature: 0.0, repetition_penalty: 1.1, ..SamplerConfig::default() },
+            SamplerConfig {
+                greedy: true,
+                repetition_penalty: 1.1,
+                presence_penalty: 0.4,
+                frequency_penalty: 0.15,
+                ..SamplerConfig::default()
+            },
+            SamplerConfig { greedy: true, repetition_penalty: 0.8, ..SamplerConfig::default() },
+        ];
+        for (ci, cfg) in configs.iter().enumerate() {
+            let penalties = {
+                let s = Sampler::new(cfg.clone());
+                s.greedy_penalties_active()
+            };
+            assert_eq!(penalties, ci != 0, "config {ci} penalty detection");
+            for case in 0..60 {
+                let hist_len = (rng() as usize) % 20;
+                let history: Vec<u32> = (0..hist_len).map(|_| (rng() as usize % 14) as u32).collect();
+                let dlen = (rng() as usize) % 6;
+                let rows = dlen + 1;
+                // Random rows; bias a few entries upward so tokens repeat and
+                // history penalties matter for argmax.
+                let mut logits = vec![0f32; rows * vocab];
+                for r in 0..rows {
+                    for v in 0..vocab {
+                        let raw = ((rng() >> 33) as f32 / (1u64 << 31) as f32) * 4.0 - 2.0;
+                        logits[r * vocab + v] = raw;
+                    }
+                    for _ in 0..3 {
+                        let v = (rng() as usize) % 14;
+                        logits[r * vocab + v] += 2.5;
+                    }
+                }
+                // Sequential greedy reference: row r sees history + tokens[..r].
+                let mut seq = Sampler::new(cfg.clone());
+                let mut ctx = history.clone();
+                let mut target = Vec::new();
+                for r in 0..rows {
+                    let mut row = logits[r * vocab..(r + 1) * vocab].to_vec();
+                    let tok = seq.sample(&mut row, &ctx);
+                    target.push(tok);
+                    if r + 1 < rows {
+                        ctx.push(tok);
+                    }
+                }
+                // Pick a draft that matches the true prefix partially, then
+                // diverges: matches for a random k leading rows (clamped to
+                // dlen), with the rest random.
+                let match_k = (rng() as usize) % (dlen + 1);
+                let mut draft: Vec<u32> = (0..dlen)
+                    .map(|i| if i < match_k { target[i] } else { (rng() as usize % 14) as u32 })
+                    .collect();
+                // Make a mismatch where expected so acceptance is exact.
+                if match_k < dlen {
+                    let mut wrong = (rng() as usize % 14) as u32;
+                    while wrong == target[match_k] {
+                        wrong = (rng() as usize % 14) as u32;
+                    }
+                    draft[match_k] = wrong;
+                }
+                let mut accepted_ref = 0usize;
+                while accepted_ref < dlen && draft[accepted_ref] == target[accepted_ref] {
+                    accepted_ref += 1;
+                }
+                let mut want_ids: Vec<u32> = draft[..accepted_ref].to_vec();
+                want_ids.push(target[accepted_ref]);
+
+                let mut ver = Sampler::new(cfg.clone());
+                let rng_before = ver.rng.state;
+                let (acc, ids) = ver.greedy_verify_rows(&logits, &draft, &history);
+                assert_eq!(ver.rng.state, rng_before, "greedy verify must not consume RNG");
+                assert_eq!(acc, accepted_ref, "config {ci} case {case} accepted");
+                assert_eq!(ids, want_ids, "config {ci} case {case} ids");
+            }
+        }
+    }
+
+    #[test]
+    fn greedy_verify_rows_penalty_changes_acceptance() {
+        // vocab 3. Row 0 raw argmax is token 0 (3.0), but history contains
+        // token 0 => with repeat penalty 2.0 it becomes 1.5 < 2.0 (token 1).
+        // Draft guesses token 0, so it must be rejected and corrected to 1.
+        let cfg = SamplerConfig {
+            greedy: true,
+            repetition_penalty: 2.0,
+            ..SamplerConfig::default()
+        };
+        let rows = [3.0f32, 2.0, 1.0, 3.0, 2.0, 1.0];
+        let mut s = Sampler::new(cfg.clone());
+        let (acc, ids) = s.greedy_verify_rows(&rows, &[0], &[0]);
+        assert_eq!(acc, 0);
+        assert_eq!(ids, vec![1]);
+        // Without the penalty, token 0 is accepted.
+        let mut s = Sampler::new(SamplerConfig { repetition_penalty: 1.0, ..cfg.clone() });
+        let (acc, ids) = s.greedy_verify_rows(&rows, &[0], &[0]);
+        assert_eq!(acc, 1);
+        assert_eq!(ids, vec![0, 0]);
+        // Empty draft: just the bonus token from row 0.
+        let mut s = Sampler::new(cfg);
+        let (acc, ids) = s.greedy_verify_rows(&[3.0f32, 2.0, 1.0], &[], &[0]);
+        assert_eq!(acc, 0);
+        assert_eq!(ids, vec![1]);
     }
 }

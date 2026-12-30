@@ -7,6 +7,7 @@ pub mod draft;
 pub mod gguf;
 pub mod image;
 pub mod kernels;
+pub mod lookup;
 pub mod model;
 pub mod opencl;
 pub mod pool;

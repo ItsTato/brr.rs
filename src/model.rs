@@ -787,6 +787,16 @@ impl Model {
         self.forward_embeddings_ex(&emb, ids.len(), tap_layers, true, true)
     }
 
+    /// Raw logits for every row `[t, vocab]` of the most recent all-rows
+    /// forward (i.e. the last `forward_verify` call with `t == ids.len()`).
+    /// Borrowed from the reusable forward workspace; valid until the next
+    /// forward pass. Used by penalty-aware exact speculative verification.
+    pub fn last_logits_all(&self, t: usize) -> &[f32] {
+        let n = t * self.config.vocab;
+        assert!(self.ws.logits_all.len() >= n, "last_logits_all: no all-rows logits of t={t}");
+        &self.ws.logits_all[..n]
+    }
+
     /// Roll the caches back to `new_pos` after a verify forward: attention
     /// KV slots at positions >= new_pos are stale and overwritten on the
     /// next append; short-conv histories are rebuilt from the snapshot's
