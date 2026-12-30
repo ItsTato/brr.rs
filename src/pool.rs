@@ -4,21 +4,32 @@
 //! calling thread is worker 0, helper threads are 1..n. The closure may borrow
 //! from the caller's stack, and `run` does not return until every worker has
 //! finished. Spawning happens once at pool construction, so repeated small
-//! parallel regions (one per matvec) cost only a condvar round trip.
+//! parallel regions (one per matvec) cost only a wakeup round trip.
+//!
+//! Wakeup uses a generation counter: helpers spin briefly (`spin_loop`) on
+//! the atomic generation so back-to-back parallel regions (the inference
+//! loop issues ~150 per token) avoid futex sleep/wake latency, then fall
+//! back to a condvar sleep. The caller likewise spins briefly for the done
+//! counter before condvar-waiting. The spin budgets are bounded (~tens of
+//! microseconds) so idle helpers never busy-wait indefinitely.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
+/// PAUSE iterations before sleeping/waiting (~1000 pauses ≈ 50µs on Comet
+/// Lake at ~2.8GHz; the exact budget is not critical, only boundedness).
+const SPIN: usize = 2000;
+
 struct State {
-    generation: u64,
-    done: usize,
     func: (usize, usize), // fat pointer to dyn Fn(usize) + Sync, split into words
     shutdown: bool,
 }
 
 struct Inner {
     n_helpers: usize,
+    generation: AtomicU64,
+    done: AtomicUsize,
     state: Mutex<State>,
     start_cv: Condvar,
     done_cv: Condvar,
@@ -32,7 +43,8 @@ pub struct Pool {
 }
 
 // The raw function pointer stored in `State` is only ever invoked while the
-// caller of `run` is blocked waiting for all helpers, so Send/Sync are sound.
+// caller of `run` is blocked (spinning or waiting) for all helpers, so
+// Send/Sync are sound.
 unsafe impl Send for Pool {}
 unsafe impl Sync for Pool {}
 
@@ -55,7 +67,9 @@ impl Pool {
         let n_helpers = n - 1;
         let inner = Arc::new(Inner {
             n_helpers,
-            state: Mutex::new(State { generation: 0, done: 0, func: (0, 0), shutdown: false }),
+            generation: AtomicU64::new(0),
+            done: AtomicUsize::new(0),
+            state: Mutex::new(State { func: (0, 0), shutdown: false }),
             start_cv: Condvar::new(),
             done_cv: Condvar::new(),
         });
@@ -88,13 +102,23 @@ impl Pool {
             let mut st = self.inner.state.lock().unwrap();
             let fp: *const (dyn Fn(usize) + Sync) = &f;
             st.func = split_fat(fp);
-            st.done = 0;
-            st.generation = st.generation.wrapping_add(1);
-            self.inner.start_cv.notify_all();
+            self.inner.done.store(0, Ordering::Relaxed);
+            // Release the new generation only after the func pointer is
+            // published under the mutex; workers lock the mutex before
+            // reading it, which orders the accesses.
+            self.inner.generation.fetch_add(1, Ordering::AcqRel);
         }
+        self.inner.start_cv.notify_all();
         f(0);
+        // Spin briefly for helpers to finish, then condvar-wait.
+        for _ in 0..SPIN {
+            if self.inner.done.load(Ordering::Acquire) >= self.inner.n_helpers {
+                return;
+            }
+            std::hint::spin_loop();
+        }
         let mut st = self.inner.state.lock().unwrap();
-        while st.done < self.inner.n_helpers {
+        while self.inner.done.load(Ordering::Acquire) < self.inner.n_helpers {
             st = self.inner.done_cv.wait(st).unwrap();
         }
     }
@@ -105,32 +129,49 @@ impl Pool {
     }
 }
 
+/// Wait until the generation differs from `my_gen`. Returns true on shutdown.
+fn wait_new_gen(inner: &Inner, my_gen: u64) -> bool {
+    // Spin phase: catch back-to-back runs without sleeping.
+    for _ in 0..SPIN {
+        if inner.generation.load(Ordering::Acquire) != my_gen {
+            return false;
+        }
+        std::hint::spin_loop();
+    }
+    // Sleep phase: condvar, rechecking the atomic generation under the lock
+    // (the caller bumps the generation while holding the lock, then
+    // notifies, so no wakeup can be missed).
+    let mut st = inner.state.lock().unwrap();
+    loop {
+        if st.shutdown {
+            return true;
+        }
+        if inner.generation.load(Ordering::Acquire) != my_gen {
+            return false;
+        }
+        st = inner.start_cv.wait(st).unwrap();
+    }
+}
+
 fn worker_loop(inner: Arc<Inner>, worker_idx: usize) {
     let mut my_gen: u64 = 0;
     loop {
-        let (data, vtable, func_gen);
-        {
-            let mut st = inner.state.lock().unwrap();
-            loop {
-                if st.shutdown {
-                    return;
-                }
-                if st.generation != my_gen {
-                    break;
-                }
-                st = inner.start_cv.wait(st).unwrap();
-            }
-            my_gen = st.generation;
-            func_gen = st.generation;
-            data = st.func.0;
-            vtable = st.func.1;
+        if wait_new_gen(&inner, my_gen) {
+            return;
         }
-        let _ = func_gen;
+        my_gen = inner.generation.load(Ordering::Acquire);
+        let (data, vtable) = {
+            let st = inner.state.lock().unwrap();
+            if st.shutdown {
+                return;
+            }
+            (st.func.0, st.func.1)
+        };
         let fp = join_fat::<dyn Fn(usize) + Sync>(data, vtable);
         unsafe { (*fp)(worker_idx) };
-        let mut st = inner.state.lock().unwrap();
-        st.done += 1;
-        if st.done == inner.n_helpers {
+        let done = inner.done.fetch_add(1, Ordering::AcqRel) + 1;
+        if done == inner.n_helpers {
+            let _st = inner.state.lock().unwrap();
             inner.done_cv.notify_all();
         }
     }
@@ -141,7 +182,7 @@ impl Drop for Pool {
         {
             let mut st = self.inner.state.lock().unwrap();
             st.shutdown = true;
-            st.generation = st.generation.wrapping_add(1);
+            self.inner.generation.fetch_add(1, Ordering::AcqRel);
             self.inner.start_cv.notify_all();
         }
         for h in self.handles.drain(..) {
@@ -161,4 +202,41 @@ pub fn split_range(total: usize, n: usize, idx: usize) -> (usize, usize) {
     let start = idx * base + idx.min(rem);
     let len = base + if idx < rem { 1 } else { 0 };
     (start, start + len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn run_invokes_every_worker() {
+        for n in [1usize, 2, 4, 8] {
+            let pool = Pool::new(n);
+            for _ in 0..200 {
+                let count = AtomicUsize::new(0);
+                let seen = std::sync::Mutex::new([false; 8]);
+                pool.run(|idx| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    seen.lock().unwrap()[idx] = true;
+                });
+                assert_eq!(count.load(Ordering::SeqCst), n, "n={n}");
+                let seen = seen.lock().unwrap();
+                for i in 0..n {
+                    assert!(seen[i], "n={n} worker {i} not invoked");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn run_disabled_is_sequential() {
+        let pool = Pool::new(4);
+        pool.set_enabled(false);
+        let count = AtomicUsize::new(0);
+        pool.run(|_| {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
 }
