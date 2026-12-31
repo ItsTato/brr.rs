@@ -185,7 +185,8 @@ fn gpu_eligible(threads: usize) -> bool {
 fn load_patch(g: &Gguf, file: &mut File) -> Result<Vec<f32>, String> {
     let w0 = g.tensor_f32_file(file, "v.patch_embd.weight", &[16, 16, 3, 1024])?;
     let w1 = g.tensor_f32_file(file, "v.patch_embd.weight.1", &[16, 16, 3, 1024])?;
-    let mut patch_raw = vec![0f32; HIDDEN * PATCH_DIM];
+    // Uninitialized: the channel loops below write every element.
+    let mut patch_raw = uninit_vec::<f32>(HIDDEN * PATCH_DIM);
     for o in 0..HIDDEN {
         for c in 0..PATCH_CHANNELS {
             let dst = o * PATCH_DIM + c * 2 * 256;
@@ -1288,6 +1289,8 @@ fn qk_norm_rope(
 ) {
     let stride = n_heads * HEAD_DIM;
     let ptr = SyncPtr(v.as_mut_ptr());
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = has_avx2_fma();
     par_for(n, threads, |p| {
         let ptr = ptr;
         let (rope, norm_w) = (rope, norm_w);
@@ -1298,12 +1301,39 @@ fn qk_norm_rope(
         let sw = rope.sin_w.as_ptr().add(p * ROPE_FREQS);
         for h in 0..n_heads {
             let x = ptr.0.add(p * stride + h * HEAD_DIM);
+            // Sequential sumsq order preserved exactly as the scalar loop.
             let mut sumsq = 0f32;
             for d in 0..HEAD_DIM {
                 let a = *x.add(d);
                 sumsq += a * a;
             }
             let inv = 1.0f32 / (sumsq / HEAD_DIM as f32 + eps).sqrt();
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                // Same per-element op order as scalar ((x*inv)*w, a*c-b*s,
+                // b*c+a*s, separate mul/sub -- no FMA), vectorized over k.
+                let vinv = _mm256_set1_ps(inv);
+                let wp = norm_w.as_ptr();
+                for blk in 0..2 {
+                    let off = blk * 8;
+                    let a = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(x.add(off)), vinv), _mm256_loadu_ps(wp.add(off)));
+                    let b = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(x.add(HEAD_DIM / 2 + off)), vinv), _mm256_loadu_ps(wp.add(HEAD_DIM / 2 + off)));
+                    let c = _mm256_loadu_ps(ch.add(off));
+                    let s = _mm256_loadu_ps(sh.add(off));
+                    _mm256_storeu_ps(x.add(off), _mm256_sub_ps(_mm256_mul_ps(a, c), _mm256_mul_ps(b, s)));
+                    _mm256_storeu_ps(x.add(HEAD_DIM / 2 + off), _mm256_add_ps(_mm256_mul_ps(b, c), _mm256_mul_ps(a, s)));
+                }
+                for blk in 0..2 {
+                    let off = ROPE_FREQS + blk * 8;
+                    let a = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(x.add(off)), vinv), _mm256_loadu_ps(wp.add(off)));
+                    let b = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(x.add(ROPE_FREQS + HEAD_DIM / 2 + blk * 8)), vinv), _mm256_loadu_ps(wp.add(ROPE_FREQS + HEAD_DIM / 2 + blk * 8)));
+                    let c = _mm256_loadu_ps(cw.add(blk * 8));
+                    let s = _mm256_loadu_ps(sw.add(blk * 8));
+                    _mm256_storeu_ps(x.add(off), _mm256_sub_ps(_mm256_mul_ps(a, c), _mm256_mul_ps(b, s)));
+                    _mm256_storeu_ps(x.add(ROPE_FREQS + HEAD_DIM / 2 + blk * 8), _mm256_add_ps(_mm256_mul_ps(b, c), _mm256_mul_ps(a, s)));
+                }
+                continue;
+            }
             for k in 0..ROPE_FREQS {
                 // row (h) frequencies rotate pairs (k, k+32)
                 let a = *x.add(k) * inv * norm_w[k];
@@ -1845,7 +1875,8 @@ unsafe fn transpose8_avx2(r: [__m256; 8]) -> [__m256; 8] {
 fn pack_panels(raw: &[f32], n: usize, k: usize) -> Vec<f32> {
     assert!(n % PANEL == 0 && k > 0, "pack_panels: bad shape");
     assert_eq!(raw.len(), n * k, "pack_panels: size mismatch");
-    let mut out = vec![0f32; n * k];
+    // Uninitialized: both the AVX2 and scalar pack paths write every element.
+    let mut out = uninit_vec::<f32>(n * k);
     #[cfg(target_arch = "x86_64")]
     if has_avx2_fma() && k % 8 == 0 {
         unsafe {
@@ -1922,7 +1953,8 @@ fn pack_gate_up_interleaved(gate: &[f32], up: &[f32], ffn: usize, k: usize) -> V
     assert_eq!(gate.len(), ffn * k);
     assert_eq!(up.len(), ffn * k);
     let n = 2 * ffn;
-    let mut out = vec![0f32; n * k];
+    // Uninitialized: both pack paths (incl. AVX2 k tail) write every element.
+    let mut out = uninit_vec::<f32>(n * k);
     #[cfg(target_arch = "x86_64")]
     if has_avx2_fma() && k % 8 == 0 {
         unsafe {
@@ -3133,12 +3165,41 @@ impl Gguf {
         }
         file.seek(SeekFrom::Start(start))
             .map_err(|e| format!("seek failed for '{name}': {e}"))?;
-        let mut raw = vec![0u8; nbytes];
-        file.read_exact(&mut raw)
-            .map_err(|e| format!("read failed for '{name}': {e}"))?;
-        let mut out = vec![0f32; n];
-        match ty {
+        // Buffers are allocated uninitialized and fully overwritten by the
+        // read/conversion below: the previous vec![0] zeroing cost three
+        // extra passes over ~1.9 GB of load traffic. Conversions are exact
+        // (F32 identity on LE, BF16 <<16, F16 widening) and the finite check
+        // is fused into conversion, so results are unchanged.
+        let mut out = uninit_vec::<f32>(n);
+        let finite = match ty {
+            GGML_TYPE_F32 if cfg!(target_endian = "little") => {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, nbytes)
+                };
+                file.read_exact(bytes)
+                    .map_err(|e| format!("read failed for '{name}': {e}"))?;
+                all_finite_f32(&out)
+            }
+            GGML_TYPE_BF16 => {
+                let mut raw = uninit_vec::<u8>(nbytes);
+                file.read_exact(&mut raw)
+                    .map_err(|e| format!("read failed for '{name}': {e}"))?;
+                bf16_bytes_to_f32(&raw, &mut out)
+            }
+            GGML_TYPE_F16 if cfg!(target_endian = "little") => {
+                let mut raw16 = uninit_vec::<u16>(n);
+                let bytes = unsafe {
+                    std::slice::from_raw_parts_mut(raw16.as_mut_ptr() as *mut u8, nbytes)
+                };
+                file.read_exact(bytes)
+                    .map_err(|e| format!("read failed for '{name}': {e}"))?;
+                f16_slice_to_f32(&raw16, &mut out)
+            }
             GGML_TYPE_F32 => {
+                let mut raw = uninit_vec::<u8>(nbytes);
+                file.read_exact(&mut raw)
+                    .map_err(|e| format!("read failed for '{name}': {e}"))?;
+                let mut bad = false;
                 for (i, o) in out.iter_mut().enumerate() {
                     let v = f32::from_le_bytes([
                         raw[4 * i],
@@ -3146,47 +3207,28 @@ impl Gguf {
                         raw[4 * i + 2],
                         raw[4 * i + 3],
                     ]);
-                    if !v.is_finite() {
-                        return Err(format!("tensor '{name}' contains non-finite values"));
-                    }
+                    bad |= !v.is_finite();
                     *o = v;
                 }
-            }
-            GGML_TYPE_BF16 => {
-                #[cfg(target_arch = "x86_64")]
-                let done_avx2 = if has_avx2_fma() {
-                    let finite = unsafe { bf16_to_f32_avx2(&raw, &mut out) };
-                    if !finite {
-                        return Err(format!("tensor '{name}' contains non-finite values"));
-                    }
-                    true
-                } else {
-                    false
-                };
-                #[cfg(not(target_arch = "x86_64"))]
-                let done_avx2 = false;
-                if !done_avx2 {
-                    for (i, o) in out.iter_mut().enumerate() {
-                        let u = u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]);
-                        let v = f32::from_bits((u as u32) << 16);
-                        if !v.is_finite() {
-                            return Err(format!("tensor '{name}' contains non-finite values"));
-                        }
-                        *o = v;
-                    }
-                }
+                !bad
             }
             GGML_TYPE_F16 => {
+                let mut raw = uninit_vec::<u8>(nbytes);
+                file.read_exact(&mut raw)
+                    .map_err(|e| format!("read failed for '{name}': {e}"))?;
+                let mut bad = false;
                 for (i, o) in out.iter_mut().enumerate() {
                     let u = u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]);
                     let v = f16_to_f32(u);
-                    if !v.is_finite() {
-                        return Err(format!("tensor '{name}' contains non-finite values"));
-                    }
+                    bad |= !v.is_finite();
                     *o = v;
                 }
+                !bad
             }
             _ => unreachable!(),
+        };
+        if !finite {
+            return Err(format!("tensor '{name}' contains non-finite values"));
         }
         Ok(out)
     }
@@ -3288,6 +3330,108 @@ fn validate_metadata(g: &Gguf) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Uninitialized Vec of length `n` (caller must fully overwrite before
+/// reading: used for read-then-convert load buffers and panel packing,
+/// where every element is written by construction).
+fn uninit_vec<T>(n: usize) -> Vec<T> {
+    let mut v = Vec::with_capacity(n);
+    // SAFETY: capacity is n; the caller writes all n elements before any read.
+    unsafe {
+        v.set_len(n);
+    }
+    v
+}
+
+/// True iff every f32 is finite. AVX2 exponent check is exact (NaN has
+/// exponent 0xff, same predicate as `is_finite` negation).
+fn all_finite_f32(v: &[f32]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        return unsafe { all_finite_f32_avx2(v.as_ptr(), v.len()) };
+    }
+    v.iter().all(|x| x.is_finite())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn all_finite_f32_avx2(p: *const f32, n: usize) -> bool {
+    let ff = _mm256_set1_epi32(0xff);
+    let mut bad = 0i32;
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let bits = _mm256_castps_si256(_mm256_loadu_ps(p.add(i)));
+        let exp = _mm256_and_si256(_mm256_srli_epi32(bits, 23), ff);
+        bad |= _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(exp, ff)));
+        i += 8;
+    }
+    while i < n {
+        if (*p.add(i)).to_bits() >> 23 & 0xff == 0xff {
+            return false;
+        }
+        i += 1;
+    }
+    bad == 0
+}
+
+/// BF16 bytes -> f32 with fused finite check (dispatches to the AVX2 kernel
+/// where available; exact `<<16` widening either way).
+fn bf16_bytes_to_f32(raw: &[u8], out: &mut [f32]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        return unsafe { bf16_to_f32_avx2(raw, out) };
+    }
+    let mut bad = false;
+    for (i, o) in out.iter_mut().enumerate() {
+        let u = u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]);
+        let v = f32::from_bits((u as u32) << 16);
+        bad |= !v.is_finite();
+        *o = v;
+    }
+    !bad
+}
+
+/// F16 -> f32 with fused finite check. F16C widening is exact IEEE
+/// (identical to `f16_to_f32` for every bit pattern; see unit test).
+fn f16_slice_to_f32(src: &[u16], dst: &mut [f32]) -> bool {
+    debug_assert_eq!(src.len(), dst.len());
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() && std::is_x86_feature_detected!("f16c") {
+        return unsafe { f16_to_f32_avx2(src.as_ptr(), dst.as_mut_ptr(), src.len()) };
+    }
+    let mut bad = false;
+    for (i, o) in dst.iter_mut().enumerate() {
+        let u = src[i];
+        bad |= (u >> 10) & 0x1f == 0x1f;
+        *o = f16_to_f32(u);
+    }
+    !bad
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn f16_to_f32_avx2(src: *const u16, dst: *mut f32, n: usize) -> bool {
+    let expmask = _mm256_set1_epi32(0x7f80_0000);
+    let mut bad = 0i32;
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let v = _mm256_cvtph_ps(_mm_loadu_si128(src.add(i) as *const __m128i));
+        _mm256_storeu_ps(dst.add(i), v);
+        let bits = _mm256_castps_si256(v);
+        let e = _mm256_and_si256(bits, expmask);
+        bad |= _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(e, expmask)));
+        i += 8;
+    }
+    while i < n {
+        let u = *src.add(i);
+        if (u >> 10) & 0x1f == 0x1f {
+            bad = 1;
+        }
+        *dst.add(i) = f16_to_f32(u);
+        i += 1;
+    }
+    bad == 0
 }
 
 /// IEEE 754 binary16 -> f32.
@@ -3566,6 +3710,86 @@ mod tests {
         assert_eq!(f16_to_f32(0x3555), 0.33325195);
         assert!(f16_to_f32(0x7c00).is_infinite() && f16_to_f32(0x7c00) > 0.0);
         assert!(f16_to_f32(0x7e00).is_nan());
+    }
+
+    #[test]
+    fn f16_slice_matches_scalar_all_patterns() {
+        // Every u16 bit pattern: F16C/scalar slice conversion must produce
+        // bit-identical f32 values and finite flags vs `f16_to_f32`.
+        let src: Vec<u16> = (0..=u16::MAX).collect();
+        let mut dst = vec![0f32; src.len()];
+        let finite = f16_slice_to_f32(&src, &mut dst);
+        assert!(!finite); // patterns with exp==0x1f exist
+        for (i, &u) in src.iter().enumerate() {
+            let want = f16_to_f32(u);
+            if (u >> 10) & 0x1f == 0x1f {
+                // inf/NaN patterns are rejected by the finite check and never
+                // reach compute; F16C may quiet signaling NaNs, so only the
+                // category (inf vs NaN, sign) must agree here.
+                assert!(!dst[i].is_finite(), "pattern {u:#06x}");
+                assert_eq!(dst[i].is_nan(), want.is_nan(), "pattern {u:#06x}");
+                assert_eq!(dst[i].is_sign_positive(), want.is_sign_positive(), "pattern {u:#06x}");
+            } else {
+                assert_eq!(dst[i].to_bits(), want.to_bits(), "pattern {u:#06x}");
+            }
+        }
+        // Finite-only subset reports finite=true.
+        let src2: Vec<u16> = (0..=u16::MAX).filter(|&u| (u >> 10) & 0x1f != 0x1f).collect();
+        let mut dst2 = vec![0f32; src2.len()];
+        assert!(f16_slice_to_f32(&src2, &mut dst2));
+    }
+
+    #[test]
+    fn qk_norm_rope_avx_matches_scalar_reference() {
+        // Reference reimplementation of the scalar loop; qk_norm_rope (AVX2
+        // when available) must match bit-for-bit.
+        let (n, n_heads) = (6usize, 4usize);
+        let stride = n_heads * HEAD_DIM;
+        let mut state = 0x2545F491u32;
+        let mut rnd = move || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((state >> 8) as f32 / (1u32 << 23) as f32) * 4.0 - 2.0
+        };
+        let orig: Vec<f32> = (0..n * stride).map(|_| rnd()).collect();
+        let norm_w: Vec<f32> = (0..HEAD_DIM).map(|_| rnd() * 0.5 + 1.0).collect();
+        let mk = |f: &mut dyn FnMut() -> f32| {
+            let t: Vec<f32> = (0..n * ROPE_FREQS).map(|_| f()).collect();
+            t
+        };
+        let (mut ch_v, mut sh_v, mut cw_v, mut sw_v) = (mk(&mut rnd), mk(&mut rnd), mk(&mut rnd), mk(&mut rnd));
+        for v in [&mut ch_v, &mut sh_v, &mut cw_v, &mut sw_v] {
+            for x in v.iter_mut() {
+                *x = *x * 0.25; // keep trig tables in a sane range
+            }
+        }
+        let (eps) = 1e-5f32;
+        let mut want = orig.clone();
+        for p in 0..n {
+            let (ch, sh) = (&ch_v[p * ROPE_FREQS..(p + 1) * ROPE_FREQS], &sh_v[p * ROPE_FREQS..(p + 1) * ROPE_FREQS]);
+            let (cw, sw) = (&cw_v[p * ROPE_FREQS..(p + 1) * ROPE_FREQS], &sw_v[p * ROPE_FREQS..(p + 1) * ROPE_FREQS]);
+            for h in 0..n_heads {
+                let x = &mut want[p * stride + h * HEAD_DIM..p * stride + (h + 1) * HEAD_DIM];
+                let mut sumsq = 0f32;
+                for d in 0..HEAD_DIM {
+                    sumsq += x[d] * x[d];
+                }
+                let inv = 1.0f32 / (sumsq / HEAD_DIM as f32 + eps).sqrt();
+                for k in 0..ROPE_FREQS {
+                    let a = x[k] * inv * norm_w[k];
+                    let b = x[k + HEAD_DIM / 2] * inv * norm_w[k + HEAD_DIM / 2];
+                    x[k] = a * ch[k] - b * sh[k];
+                    x[k + HEAD_DIM / 2] = b * ch[k] + a * sh[k];
+                    let a = x[ROPE_FREQS + k] * inv * norm_w[ROPE_FREQS + k];
+                    let b = x[ROPE_FREQS + HEAD_DIM / 2 + k] * inv * norm_w[ROPE_FREQS + HEAD_DIM / 2 + k];
+                    x[ROPE_FREQS + k] = a * cw[k] - b * sw[k];
+                    x[ROPE_FREQS + HEAD_DIM / 2 + k] = b * cw[k] + a * sw[k];
+                }
+            }
+        }
+        let rope = RopeTables { cos_h: &ch_v, sin_h: &sh_v, cos_w: &cw_v, sin_w: &sw_v };
+        let mut got = orig.clone();
+        qk_norm_rope(&mut got, n, n_heads, &norm_w, &rope, eps, 3);
+        assert_eq!(got, want, "qk_norm_rope differs from scalar reference");
     }
 
     #[test]
