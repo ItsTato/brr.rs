@@ -226,3 +226,65 @@ tiling with 128-bit stores (micro 4T +9%, encode mean neutral; dropped),
 slower). A no-hsum "ceiling" probe was invalid (compiler DCE'd unused FMA
 chains) and is not used as evidence. Prior known losers (8-query attention
 v3, 8-query value phase) were not retried.
+
+## Wave-4 projector audit (2026-12-31)
+
+Baseline phase profile of one 512x512 encode (32x32 grid, 4 threads,
+projector wall 0.102 s): `proj.mm0` 0.0530 s, `proj.mm2` 0.0229 s,
+`proj.gelu` 0.0192 s, `proj.merge_ln` 0.0018 s, `proj.bias` 0.0004 s.
+The two projector GEMMs plus the (already AVX2-exact) GELU are ~93% of
+projector time; the elementwise passes are negligible.
+
+Kept, bit-identical:
+
+* mm.2 bias fused into the final GEMM K-block (AVX2 CPU path only): the
+  bias add is applied to the identical accumulator values with a single
+  f32 add per element, exactly like the separate pass, and the output
+  buffer skips zero-init (tiled GEMM writes every element). GPU/scalar
+  paths keep the separate bias pass. Bitwise vs gemm+bias in
+  `proj_mm2_bias_fused_matches_separate` (shapes incl. k=4096, k not a
+  multiple of KC, 1/4/5/7/11 rows, 1 vs 4 threads).
+* Projector weights load first: the parallel loader fetched `mm.0`/`mm.2`
+  last, so the largest single tensor (w0, 4096x4096) packed alone on the
+  tail while other workers idled. Tasks are now fetched w0, w2, patch,
+  embed, proj-small, layers.
+* BF16->panel-pack fused for the projector weights (`tensor_packed_file`):
+  BF16 widening (exact <<16, fused finite check) happens inside the AVX2
+  8x8 transpose, eliminating the intermediate f32 Vec pass over DRAM.
+  Non-BF16 tensors fall back to convert-then-pack; bit-identical,
+  unit-tested in `pack_bf16_panels_matches_scalar` (incl. inf/NaN
+  rejection).
+
+Measured negative results (not shipped):
+
+* GEMM tile sweep for the projector shapes (256x4096x4096 and
+  256x4096x2048, 4 threads, two interleaved rounds on the baseline
+  harness): (RB,NC) combined mm0+mm2 medians were (96,128) 41.5+20.5,
+  (256,128) 45.8+19.1, (128,128) 40.2+19.6, (128,256) 37.8+19.7 (round 2
+  mm0 an outlier at 64.4 ms), (64,128) 43.0+21.7, (256,256) 39.1+19.3 ms —
+  all within noise of the default. Default tiles kept.
+* merge_ln (1.8 ms) is dominated by the scalar sequential sum/var
+  reductions, which must stay sequential for bit-exactness; vectorizing
+  the affine tail would save <0.2 ms. GELU epilogue fusion into mm0 was
+  not attempted: it saves only z-traffic (~4 MB read+write at m=256) while
+  the f64-erf compute is unchanged, and live accumulators across the erf
+  call risk spills. The mm2+bias pass measured 0.4 ms, bounding any
+  epilogue-pass saving at ~1% of projector time.
+
+Interleaved A/B (baseline harness `vision_addacae_test` vs candidate, same
+window, 4 threads):
+
+* mmproj load (`load_and_threads`, 4 rounds alternating): base
+  0.39/0.38/0.38/0.39 s (median 0.385), candidate 0.30/0.31/0.30/0.30 s
+  (median 0.30) — **−22% load time**, consistent in every round.
+* Projector wall (`bench_breakdown` + vprof, 3 rounds alternating): base
+  0.099/0.099/0.096 s (median 0.099), candidate 0.103/0.095/0.092 s
+  (median 0.095). mm2+bias combined median 23.9 ms base vs 22.7 ms
+  candidate (separate 0.4 ms bias pass eliminated); mm0/GELU vary by the
+  same ±5% thermal noise between runs, so the encode-side win is ~1%
+  and not separately resolved from noise.
+* bench_512 invariants unchanged on both binaries: absmax 0.2820,
+  l2 19.4678. HF golden g4x4 final embeddings max_abs 7.153e-7
+  (baseline ~7e-7), rel 4.0e-6. Image generated_ids identical to
+  `brr_final6` on shapes.png / chart_sales.png / cat_couch.png; lib
+  tests 159 passed.

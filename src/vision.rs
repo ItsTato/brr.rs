@@ -308,7 +308,10 @@ impl VisionEncoder {
             b0: Vec<f32>,
             b2: Vec<f32>,
         }
-        let ntasks = N_LAYERS + 5; // patch, embed, layers, proj w0, proj w2, proj small
+        let ntasks = N_LAYERS + 5; // proj w0, proj w2, patch, embed, proj small, layers (fetched in this order)
+        // Projector w0/w2 are the two largest single tensors; fetching them
+        // first keeps them off the tail of the load (workers previously
+        // reached them last and finished idle while w0 packed alone).
         let nworkers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
@@ -344,17 +347,17 @@ impl VisionEncoder {
                             break;
                         }
                         let res = match task {
-                            0 => load_patch(g, &mut file).map(LoadOut::Patch),
+                            0 => g
+                                .tensor_packed_file(&mut file, "mm.0.weight", &[PROJ_IN, PROJ_HIDDEN])
+                                .map(LoadOut::ProjW0),
                             1 => g
+                                .tensor_packed_file(&mut file, "mm.2.weight", &[PROJ_HIDDEN, OUT_DIM])
+                                .map(LoadOut::ProjW2),
+                            2 => load_patch(g, &mut file).map(LoadOut::Patch),
+                            3 => g
                                 .tensor_f32_file(&mut file, "v.embedding_norm.weight", &[HIDDEN])
                                 .map(LoadOut::Embed),
-                            16 => g
-                                .tensor_f32_file(&mut file, "mm.0.weight", &[PROJ_IN, PROJ_HIDDEN])
-                                .map(|raw| LoadOut::ProjW0(pack_panels(&raw, PROJ_HIDDEN, PROJ_IN))),
-                            17 => g
-                                .tensor_f32_file(&mut file, "mm.2.weight", &[PROJ_HIDDEN, OUT_DIM])
-                                .map(|raw| LoadOut::ProjW2(pack_panels(&raw, OUT_DIM, PROJ_HIDDEN))),
-                            18 => (|| -> Result<ProjectorSmall, String> {
+                            4 => (|| -> Result<ProjectorSmall, String> {
                                 Ok(ProjectorSmall {
                                     norm_w: g.tensor_f32_file(&mut file, "mm.input_norm.weight", &[HIDDEN])?,
                                     norm_b: g.tensor_f32_file(&mut file, "mm.input_norm.bias", &[HIDDEN])?,
@@ -363,7 +366,7 @@ impl VisionEncoder {
                                 })
                             })()
                             .map(LoadOut::ProjSmall),
-                            _ => load_layer(g, &mut file, task - 2).map(LoadOut::Layer),
+                            _ => load_layer(g, &mut file, task - 5).map(LoadOut::Layer),
                         };
                         if let Err(e) = &res {
                             let mut er = first_err.lock().unwrap();
@@ -384,18 +387,18 @@ impl VisionEncoder {
             let v = slot.into_inner().unwrap().ok_or_else(|| format!("vision load task {i} did not run"))?;
             outputs.push(Some(v?));
         }
-        let patch_w = match outputs[0].take().unwrap() {
+        let patch_w = match outputs[2].take().unwrap() {
             LoadOut::Patch(v) => v,
             _ => return Err("internal: patch slot mismatch".into()),
         };
-        let embed_norm = match outputs[1].take().unwrap() {
+        let embed_norm = match outputs[3].take().unwrap() {
             LoadOut::Embed(v) => v,
             _ => return Err("internal: embed slot mismatch".into()),
         };
         let mut layers = Vec::with_capacity(N_LAYERS);
         let (mut n_conv, mut n_attn) = (0usize, 0usize);
         for il in 0..N_LAYERS {
-            match outputs[2 + il].take().unwrap() {
+            match outputs[5 + il].take().unwrap() {
                 LoadOut::Layer(l) => {
                     match l.op {
                         Op::Conv(_) => n_conv += 1,
@@ -411,15 +414,15 @@ impl VisionEncoder {
                 "unexpected layer mix: {n_conv} conv + {n_attn} attention (expected 8 + 6)"
             ));
         }
-        let w0 = match outputs[2 + N_LAYERS].take().unwrap() {
+        let w0 = match outputs[0].take().unwrap() {
             LoadOut::ProjW0(w) => w,
             _ => return Err("internal: projector w0 slot mismatch".into()),
         };
-        let w2 = match outputs[3 + N_LAYERS].take().unwrap() {
+        let w2 = match outputs[1].take().unwrap() {
             LoadOut::ProjW2(w) => w,
             _ => return Err("internal: projector w2 slot mismatch".into()),
         };
-        let ps = match outputs[4 + N_LAYERS].take().unwrap() {
+        let ps = match outputs[4].take().unwrap() {
             LoadOut::ProjSmall(p) => p,
             _ => return Err("internal: projector small slot mismatch".into()),
         };
@@ -815,24 +818,44 @@ impl VisionEncoder {
         });
 
         vprof_add("proj.gelu", pt1.elapsed().as_secs_f64());
-        // mm.2: 4096 -> 2048 + bias.
+        // mm.2: 4096 -> 2048 + bias. On the AVX2 CPU path the bias add is
+        // fused into the final GEMM K-block (identical accumulator values,
+        // one f32 add per element; bitwise vs the separate pass, unit-tested)
+        // and the output buffer skips zero-init (the tiled GEMM writes every
+        // element). GPU/scalar paths keep the separate bias pass.
+        #[cfg(target_arch = "x86_64")]
+        let fused_bias = self.gpu.is_none() && has_avx2_fma();
+        #[cfg(not(target_arch = "x86_64"))]
+        let fused_bias = false;
         let pt2 = std::time::Instant::now();
-        let mut out = vec![0f32; m * OUT_DIM];
-        gemm(z, m, PROJ_HIDDEN, &proj.w2, OUT_DIM, &mut out, threads, self.gpu.as_deref());
-        vprof_add("proj.mm2", pt2.elapsed().as_secs_f64());
-        let pt3 = std::time::Instant::now();
-        let optr = SyncPtr(out.as_mut_ptr());
-        par_for(m, threads, |i| {
-            let optr = optr;
-            let b2 = &proj.b2;
-            unsafe {
-                let row = std::slice::from_raw_parts_mut(optr.0.add(i * OUT_DIM), OUT_DIM);
-                for j in 0..OUT_DIM {
-                    row[j] += b2[j];
-                }
+        let mut out = if fused_bias {
+            uninit_vec(m * OUT_DIM)
+        } else {
+            vec![0f32; m * OUT_DIM]
+        };
+        if fused_bias {
+            #[cfg(target_arch = "x86_64")]
+            {
+                gemm_bias_cpu(z, m, PROJ_HIDDEN, &proj.w2, OUT_DIM, &mut out, &proj.b2, threads);
             }
-        });
-        vprof_add("proj.bias", pt3.elapsed().as_secs_f64());
+            vprof_add("proj.mm2", pt2.elapsed().as_secs_f64());
+        } else {
+            gemm(z, m, PROJ_HIDDEN, &proj.w2, OUT_DIM, &mut out, threads, self.gpu.as_deref());
+            vprof_add("proj.mm2", pt2.elapsed().as_secs_f64());
+            let pt3 = std::time::Instant::now();
+            let optr = SyncPtr(out.as_mut_ptr());
+            par_for(m, threads, |i| {
+                let optr = optr;
+                let b2 = &proj.b2;
+                unsafe {
+                    let row = std::slice::from_raw_parts_mut(optr.0.add(i * OUT_DIM), OUT_DIM);
+                    for j in 0..OUT_DIM {
+                        row[j] += b2[j];
+                    }
+                }
+            });
+            vprof_add("proj.bias", pt3.elapsed().as_secs_f64());
+        }
         out
     }
 }
@@ -1966,6 +1989,86 @@ unsafe fn pack_panels_avx2(raw: &[f32], n: usize, k: usize, out: &mut [f32]) {
 
 
 
+/// Pack BF16 raw bytes ([n, k] row-major) into [n/16][k][16] panels,
+/// widening BF16->f32 (exact <<16) during the transpose so no intermediate
+/// f32 matrix is materialized. Returns None iff any value is non-finite
+/// (same rejection as the convert-then-pack path). Bit-identical to
+/// `pack_panels(&bf16_to_f32(raw), n, k)` (unit-tested).
+fn pack_bf16_panels(raw: &[u8], n: usize, k: usize) -> Option<Vec<f32>> {
+    assert!(n % PANEL == 0 && k > 0, "pack_bf16_panels: bad shape");
+    assert_eq!(raw.len(), n * k * 2, "pack_bf16_panels: size mismatch");
+    let mut out = uninit_vec::<f32>(n * k);
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() && k % 8 == 0 {
+        let finite = unsafe { pack_bf16_panels_avx2(raw, n, k, &mut out) };
+        return if finite { Some(out) } else { None };
+    }
+    for p in 0..n / PANEL {
+        let base = p * k * PANEL;
+        let mut kb = 0usize;
+        while kb < k {
+            let ke = (kb + 64).min(k);
+            for j in 0..PANEL {
+                let row0 = (p * PANEL + j) * k;
+                for kk in kb..ke {
+                    let u = u16::from_le_bytes([raw[(row0 + kk) * 2], raw[(row0 + kk) * 2 + 1]]);
+                    let v = f32::from_bits((u as u32) << 16);
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    out[base + kk * PANEL + j] = v;
+                }
+            }
+            kb = ke;
+        }
+    }
+    Some(out)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_bf16_panels_avx2(raw: &[u8], n: usize, k: usize, out: &mut [f32]) -> bool {
+    let rp = raw.as_ptr() as *const u16;
+    let op = out.as_mut_ptr();
+    let expmask = _mm256_set1_epi32(0x7f80);
+    let mut bad = 0i32;
+    for p in 0..n / PANEL {
+        let base = p * k * PANEL;
+        let row0 = p * PANEL;
+        let mut kb = 0usize;
+        while kb + 8 <= k {
+            for half in 0..2 {
+                let r0 = row0 + half * 8;
+                let mut rows = [_mm256_setzero_ps(); 8];
+                for r in 0..8 {
+                    let h = _mm_loadu_si128(rp.add((r0 + r) * k + kb) as *const __m128i);
+                    let u = _mm256_cvtepu16_epi32(h);
+                    let e = _mm256_and_si256(u, expmask);
+                    bad |= _mm256_movemask_epi8(_mm256_cmpeq_epi32(e, expmask));
+                    rows[r] = _mm256_castsi256_ps(_mm256_slli_epi32(u, 16));
+                }
+                let cols = transpose8_avx2(rows);
+                for t in 0..8 {
+                    _mm256_storeu_ps(op.add(base + (kb + t) * PANEL + half * 8), cols[t]);
+                }
+            }
+            kb += 8;
+        }
+        while kb < k {
+            for j in 0..PANEL {
+                let u = *rp.add((row0 + j) * k + kb);
+                let v = f32::from_bits((u as u32) << 16);
+                if !v.is_finite() {
+                    return false;
+                }
+                *op.add(base + kb * PANEL + j) = v;
+            }
+            kb += 1;
+        }
+    }
+    bad == 0
+}
+
 /// Pack gate and up rows interleaved in pairs: panel p holds rows
 /// [g_{8p}, u_{8p}, g_{8p+1}, u_{8p+1}, ..., g_{8p+7}, u_{8p+7}], so each
 /// 16-row panel of the packed [2*FFN, k] matrix is 8 gate/up channel pairs.
@@ -2511,6 +2614,193 @@ fn gemm_cpu(x: &[f32], m: usize, k: usize, wp: &[f32], n: usize, y: &mut [f32], 
         }
     };
 
+    if nt == 1 {
+        run(0);
+    } else {
+        let run = &run;
+        std::thread::scope(|s| {
+            for tid in 0..nt {
+                s.spawn(move || run(tid));
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bias-fused GEMM (projector mm.2 epilogue)
+// ---------------------------------------------------------------------------
+
+/// 5 token rows x 16 output columns with a bias-add epilogue. Accumulation
+/// over k is identical to `kernel_5x16` (same FMA order, including the
+/// `add` partial from previous K-blocks); only the final store adds
+/// `bias[col..col+16]` with a single f32 add per element, exactly like the
+/// separate post-GEMM bias pass. Bit-identical output (unit-tested).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn kernel_5x16_bias(
+    x: *const f32,
+    ldx: usize,
+    wp: *const f32,
+    kc: usize,
+    y: *mut f32,
+    ldy: usize,
+    bias: *const f32,
+    add: bool,
+) {
+    let x0 = x;
+    let x1 = x.add(1 * ldx);
+    let x2 = x.add(2 * ldx);
+    let x3 = x.add(3 * ldx);
+    let x4 = x.add(4 * ldx);
+    let (mut c00, mut c01) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+    let (mut c10, mut c11) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+    let (mut c20, mut c21) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+    let (mut c30, mut c31) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+    let (mut c40, mut c41) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+    if add {
+        let mut yp = y;
+        c00 = _mm256_loadu_ps(yp); c01 = _mm256_loadu_ps(yp.add(8)); yp = yp.add(ldy);
+        c10 = _mm256_loadu_ps(yp); c11 = _mm256_loadu_ps(yp.add(8)); yp = yp.add(ldy);
+        c20 = _mm256_loadu_ps(yp); c21 = _mm256_loadu_ps(yp.add(8)); yp = yp.add(ldy);
+        c30 = _mm256_loadu_ps(yp); c31 = _mm256_loadu_ps(yp.add(8)); yp = yp.add(ldy);
+        c40 = _mm256_loadu_ps(yp); c41 = _mm256_loadu_ps(yp.add(8));
+    }
+    let mut p = wp; let mut kk = 0usize;
+    while kk < kc {
+        let w0 = _mm256_loadu_ps(p); let w1 = _mm256_loadu_ps(p.add(8));
+        let b = _mm256_broadcast_ss(&*x0.add(kk)); c00 = _mm256_fmadd_ps(b, w0, c00); c01 = _mm256_fmadd_ps(b, w1, c01);
+        let b = _mm256_broadcast_ss(&*x1.add(kk)); c10 = _mm256_fmadd_ps(b, w0, c10); c11 = _mm256_fmadd_ps(b, w1, c11);
+        let b = _mm256_broadcast_ss(&*x2.add(kk)); c20 = _mm256_fmadd_ps(b, w0, c20); c21 = _mm256_fmadd_ps(b, w1, c21);
+        let b = _mm256_broadcast_ss(&*x3.add(kk)); c30 = _mm256_fmadd_ps(b, w0, c30); c31 = _mm256_fmadd_ps(b, w1, c31);
+        let b = _mm256_broadcast_ss(&*x4.add(kk)); c40 = _mm256_fmadd_ps(b, w0, c40); c41 = _mm256_fmadd_ps(b, w1, c41);
+        p = p.add(PANEL); kk += 1;
+    }
+    let b0 = _mm256_loadu_ps(bias);
+    let b1 = _mm256_loadu_ps(bias.add(8));
+    let mut yp = y;
+    _mm256_storeu_ps(yp, _mm256_add_ps(c00, b0)); _mm256_storeu_ps(yp.add(8), _mm256_add_ps(c01, b1)); yp = yp.add(ldy);
+    _mm256_storeu_ps(yp, _mm256_add_ps(c10, b0)); _mm256_storeu_ps(yp.add(8), _mm256_add_ps(c11, b1)); yp = yp.add(ldy);
+    _mm256_storeu_ps(yp, _mm256_add_ps(c20, b0)); _mm256_storeu_ps(yp.add(8), _mm256_add_ps(c21, b1)); yp = yp.add(ldy);
+    _mm256_storeu_ps(yp, _mm256_add_ps(c30, b0)); _mm256_storeu_ps(yp.add(8), _mm256_add_ps(c31, b1)); yp = yp.add(ldy);
+    _mm256_storeu_ps(yp, _mm256_add_ps(c40, b0)); _mm256_storeu_ps(yp.add(8), _mm256_add_ps(c41, b1));
+}
+
+/// 1 token row x 16 output columns with bias epilogue (see `kernel_5x16_bias`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn kernel_1x16_bias(x: *const f32, wp: *const f32, kc: usize, y: *mut f32, bias: *const f32, add: bool) {
+    let mut c0 = _mm256_setzero_ps();
+    let mut c1 = _mm256_setzero_ps();
+    if add {
+        c0 = _mm256_loadu_ps(y);
+        c1 = _mm256_loadu_ps(y.add(8));
+    }
+    let mut p = wp;
+    let mut kk = 0usize;
+    while kk < kc {
+        let b = _mm256_broadcast_ss(&*x.add(kk));
+        c0 = _mm256_fmadd_ps(b, _mm256_loadu_ps(p), c0);
+        c1 = _mm256_fmadd_ps(b, _mm256_loadu_ps(p.add(8)), c1);
+        p = p.add(PANEL);
+        kk += 1;
+    }
+    _mm256_storeu_ps(y, _mm256_add_ps(c0, _mm256_loadu_ps(bias)));
+    _mm256_storeu_ps(y.add(8), _mm256_add_ps(c1, _mm256_loadu_ps(bias.add(8))));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gemm_bias_tile_avx2(
+    x: *const f32,
+    k: usize,
+    wp: *const f32,
+    n: usize,
+    y: *mut f32,
+    bias: *const f32,
+    r0: usize,
+    rm: usize,
+    c0: usize,
+    cn: usize,
+) {
+    let mut kb = 0usize;
+    while kb < k {
+        let kc = GEMM_KC.min(k - kb);
+        let last = kb + kc == k;
+        let add = kb > 0;
+        let mut cc = 0usize;
+        while cc < cn {
+            let col = c0 + cc;
+            let panel = col / PANEL;
+            let wp_chunk = wp.add(panel * k * PANEL + kb * PANEL);
+            let mut rr = 0usize;
+            if last {
+                while rr + 5 <= rm {
+                    kernel_5x16_bias(
+                        x.add((r0 + rr) * k + kb),
+                        k,
+                        wp_chunk,
+                        kc,
+                        y.add((r0 + rr) * n + col),
+                        n,
+                        bias.add(col),
+                        add,
+                    );
+                    rr += 5;
+                }
+                while rr < rm {
+                    kernel_1x16_bias(x.add((r0 + rr) * k + kb), wp_chunk, kc, y.add((r0 + rr) * n + col), bias.add(col), add);
+                    rr += 1;
+                }
+            } else {
+                while rr + 5 <= rm {
+                    kernel_5x16(x.add((r0 + rr) * k + kb), k, wp_chunk, kc, y.add((r0 + rr) * n + col), n, add);
+                    rr += 5;
+                }
+                while rr < rm {
+                    kernel_1x16(x.add((r0 + rr) * k + kb), wp_chunk, kc, y.add((r0 + rr) * n + col), add);
+                    rr += 1;
+                }
+            }
+            cc += PANEL;
+        }
+        kb += GEMM_KC;
+    }
+}
+
+/// `y[m, n] = x[m, k] * W[n, k]^T + bias[n]`, AVX2 CPU only, tiled exactly
+/// like `gemm_cpu` (same tile partition and per-element accumulation order).
+/// Caller must have checked `has_avx2_fma()`. Writes every element of
+/// `y[..m*n]`.
+#[cfg(target_arch = "x86_64")]
+fn gemm_bias_cpu(x: &[f32], m: usize, k: usize, wp: &[f32], n: usize, y: &mut [f32], bias: &[f32], threads: usize) {
+    assert!(m > 0 && k > 0 && n > 0 && n % PANEL == 0, "gemm_bias_cpu: bad shape");
+    assert!(x.len() >= m * k && wp.len() >= n * k && y.len() >= m * n && bias.len() >= n, "gemm_bias_cpu: undersized buffer");
+    let (rb, nc_cfg) = gemm_tile_dims();
+    let nc = nc_cfg.min(n);
+    let row_tiles = (m + rb - 1) / rb;
+    let col_panels = (n + nc - 1) / nc;
+    let total = row_tiles * col_panels;
+    let nt = threads.min(total).max(1);
+    let yptr = MutPtr(y.as_mut_ptr());
+    let bias_ptr = SendConstPtr(bias.as_ptr());
+    let run = |tid: usize| {
+        let yptr = yptr;
+        let bias_ptr = bias_ptr;
+        let (x, wp) = (x, wp);
+        let start = total * tid / nt;
+        let end = total * (tid + 1) / nt;
+        for t in start..end {
+            let cp = t / row_tiles;
+            let rt = t % row_tiles;
+            let r0 = rt * rb;
+            let rm = rb.min(m - r0);
+            let c0 = cp * nc;
+            let cn = nc.min(n - c0);
+            unsafe {
+                gemm_bias_tile_avx2(x.as_ptr(), k, wp.as_ptr(), n, yptr.0, bias_ptr.0, r0, rm, c0, cn);
+            }
+        }
+    };
     if nt == 1 {
         run(0);
     } else {
@@ -3357,6 +3647,61 @@ impl Gguf {
             return Err(format!("tensor '{name}' contains non-finite values"));
         }
         Ok(out)
+    }
+
+    /// Load a [k, n] (GGUF ne order) tensor directly into panel-packed form.
+    /// BF16 tensors are widened during packing (no intermediate f32 Vec or
+    /// its extra pass over DRAM); other dtypes fall back to the previous
+    /// convert-then-pack path. Packed values, the non-finite rejection, and
+    /// error messages are identical to `pack_panels(tensor_f32_file(..))`.
+    fn tensor_packed_file(
+        &self,
+        file: &mut File,
+        name: &str,
+        expect_dims: &[usize],
+    ) -> Result<Vec<f32>, String> {
+        debug_assert_eq!(expect_dims.len(), 2, "tensor_packed_file: need [k, n] dims");
+        let (k, n) = (expect_dims[0], expect_dims[1]);
+        let is_bf16 = matches!(
+            self.infos.get(name).map(|i| i.ty),
+            Some(GGML_TYPE_BF16)
+        );
+        if !is_bf16 {
+            let raw = self.tensor_f32_file(file, name, expect_dims)?;
+            return Ok(pack_panels(&raw, n, k));
+        }
+        let (dims, offset) = {
+            let info = self
+                .infos
+                .get(name)
+                .ok_or_else(|| format!("missing required tensor '{name}'"))?;
+            (info.dims.clone(), info.offset)
+        };
+        if dims != expect_dims {
+            return Err(format!(
+                "tensor '{name}': dims {dims:?} != expected {expect_dims:?}"
+            ));
+        }
+        let count: usize = dims.iter().product();
+        let nbytes = count
+            .checked_mul(2)
+            .ok_or_else(|| format!("tensor '{name}': size overflow"))?;
+        let start = self
+            .data_start
+            .checked_add(offset)
+            .ok_or_else(|| format!("tensor '{name}': offset overflow"))?;
+        if start + nbytes as u64 > self.cur.len {
+            return Err(format!("tensor '{name}': data extends past end of file"));
+        }
+        file.seek(SeekFrom::Start(start))
+            .map_err(|e| format!("seek failed for '{name}': {e}"))?;
+        let mut raw = uninit_vec::<u8>(nbytes);
+        file.read_exact(&mut raw)
+            .map_err(|e| format!("read failed for '{name}': {e}"))?;
+        match pack_bf16_panels(&raw, n, k) {
+            Some(packed) => Ok(packed),
+            None => Err(format!("tensor '{name}' contains non-finite values")),
+        }
     }
 
     /// Load a tensor, validating its GGUF dimensions, and convert to f32.
@@ -4238,6 +4583,94 @@ mod tests {
         gemm(&x, m, k, &inter_p, 2 * ffn, &mut gu2, 1, None);
         pair_silu_gate_up(&gu2, &mut got2, m, ffn, 1);
         assert_eq!(want, got2, "fallback pair_silu differs");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn proj_mm2_bias_fused_matches_separate() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let mut s = 0xabcdef01u32;
+        let mut next = || {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            (s >> 8) as f32 / (1u32 << 23) as f32 * 2.0 - 1.0
+        };
+        // Shapes cover: single row, 5-row kernel multiples and tails,
+        // k spanning several GEMM_KC blocks (partial add path), k not a
+        // multiple of KC, and the projector's k=4096.
+        for &(m, k, n) in &[(1usize, 16usize, 16usize), (4, 256, 32), (5, 300, 128), (7, 512, 64), (11, 1024, 256), (3, 4096, 32)] {
+            let x: Vec<f32> = (0..m * k).map(|_| next()).collect();
+            let w: Vec<f32> = (0..n * k).map(|_| next() * 0.05).collect();
+            let wp = pack_panels(&w, n, k);
+            let bias: Vec<f32> = (0..n).map(|_| next() * 0.5).collect();
+            let mut want = vec![0f32; m * n];
+            gemm(&x, m, k, &wp, n, &mut want, 1, None);
+            for i in 0..m {
+                for j in 0..n {
+                    want[i * n + j] += bias[j];
+                }
+            }
+            let mut got = vec![0f32; m * n];
+            gemm_bias_cpu(&x, m, k, &wp, n, &mut got, &bias, 4);
+            for i in 0..want.len() {
+                assert_eq!(
+                    got[i].to_bits(),
+                    want[i].to_bits(),
+                    "fused bias mismatch m={m} k={k} n={n} at {i}: got {} want {}",
+                    got[i],
+                    want[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pack_bf16_panels_matches_scalar() {
+        let mut s = 0x13579bdfu32;
+        let mut rnd = move || {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            s
+        };
+        // Finite BF16 patterns (exponent < 0xff) across signs/mantissas.
+        let mk = |rnd: &mut dyn FnMut() -> u32, count: usize| -> Vec<u16> {
+            (0..count)
+                .map(|i| {
+                    let v = rnd();
+                    let sign = (v >> 31) & 1;
+                    let exp = 60 + (v >> 16) % 150; // 60..=209, always finite
+                    let mant = v & 0x7f;
+                    let _ = i;
+                    ((sign << 15) | (exp << 7) | mant) as u16
+                })
+                .collect()
+        };
+        for &(n, k) in &[(16usize, 8usize), (32, 16), (48, 64), (64, 512), (32, 20), (16, 1024)] {
+            let vals = mk(&mut rnd, n * k);
+            let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let got = pack_bf16_panels(&raw, n, k).expect("finite bf16 pack");
+            assert_eq!(got.len(), n * k);
+            for p in 0..n / PANEL {
+                for j in 0..PANEL {
+                    for kk in 0..k {
+                        let want = f32::from_bits((vals[(p * PANEL + j) * k + kk] as u32) << 16);
+                        let got_v = got[p * k * PANEL + kk * PANEL + j];
+                        assert_eq!(
+                            got_v.to_bits(),
+                            want.to_bits(),
+                            "bf16 pack mismatch n={n} k={k} p={p} j={j} kk={kk}"
+                        );
+                    }
+                }
+            }
+        }
+        // Non-finite BF16 patterns (inf / NaN) must be rejected.
+        for bad in [0x7f80u16, 0x7fc0, 0xff80, 0xffff] {
+            let mut vals = vec![0x3f80u16; 16 * 8];
+            vals[37] = bad;
+            let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            assert!(pack_bf16_panels(&raw, 16, 8).is_none(), "bad pattern {bad:#x} not rejected");
+        }
     }
 
     #[test]
