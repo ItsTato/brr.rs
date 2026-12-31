@@ -146,16 +146,97 @@ impl Default for SamplerConfig {
 /// than `-inf` (e.g. all `-inf` or all `NaN`).
 #[inline]
 pub fn argmax(logits: &[f32]) -> u32 {
-    let mut best = 0usize;
-    let mut best_val = f32::NEG_INFINITY;
-    for (i, &v) in logits.iter().enumerate() {
-        // NaN comparisons are false, so NaN entries are naturally skipped.
-        if v > best_val {
-            best_val = v;
-            best = i;
+    // Four independent lane maxima break the single compare-and-select chain
+    // of the scalar scan; the final reduction picks the lowest index among
+    // the lanes achieving the maximum value, which is exactly the scalar
+    // first-maximum semantics (NaN entries never update a lane, and a lane
+    // only updates on a strictly greater value, so each lane holds its own
+    // first maximum). The tail (< 4 entries, all past every chunk index) is
+    // folded into lane 0 with `>`, preserving first-maximum order.
+    let (mut v0, mut i0) = (f32::NEG_INFINITY, 0usize);
+    let (mut v1, mut i1) = (f32::NEG_INFINITY, 1usize);
+    let (mut v2, mut i2) = (f32::NEG_INFINITY, 2usize);
+    let (mut v3, mut i3) = (f32::NEG_INFINITY, 3usize);
+    let mut chunks = logits.chunks_exact(4);
+    for (ci, c) in chunks.by_ref().enumerate() {
+        let b = ci * 4;
+        if c[0] > v0 {
+            v0 = c[0];
+            i0 = b;
+        }
+        if c[1] > v1 {
+            v1 = c[1];
+            i1 = b + 1;
+        }
+        if c[2] > v2 {
+            v2 = c[2];
+            i2 = b + 2;
+        }
+        if c[3] > v3 {
+            v3 = c[3];
+            i3 = b + 3;
         }
     }
+    let rem_start = logits.len() - chunks.remainder().len();
+    for (off, &v) in chunks.remainder().iter().enumerate() {
+        if v > v0 {
+            v0 = v;
+            i0 = rem_start + off;
+        }
+    }
+    let mut best_val = v0;
+    let mut best = i0;
+    if v1 > best_val || (v1 == best_val && i1 < best) {
+        best_val = v1;
+        best = i1;
+    }
+    if v2 > best_val || (v2 == best_val && i2 < best) {
+        best_val = v2;
+        best = i2;
+    }
+    if v3 > best_val || (v3 == best_val && i3 < best) {
+        best = i3;
+    }
     best as u32
+}
+
+/// True when `a` sorts after `b` in the descending-logit / ascending-token
+/// order used for sampling candidates.
+#[inline]
+fn topk_worse(a: &(u32, f32), b: &(u32, f32)) -> bool {
+    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)) == Ordering::Greater
+}
+
+/// Sift the entry at `i` down until every child is better than its parent
+/// (worst entry at the root).
+fn topk_sift_down(heap: &mut [(u32, f32)], mut i: usize) {
+    let n = heap.len();
+    loop {
+        let l = 2 * i + 1;
+        let r = l + 1;
+        let mut worst = i;
+        if l < n && topk_worse(&heap[l], &heap[worst]) {
+            worst = l;
+        }
+        if r < n && topk_worse(&heap[r], &heap[worst]) {
+            worst = r;
+        }
+        if worst == i {
+            break;
+        }
+        heap.swap(i, worst);
+        i = worst;
+    }
+}
+
+/// Heapify so the worst survivor sits at the root.
+fn topk_heapify(heap: &mut [(u32, f32)]) {
+    if heap.len() < 2 {
+        return;
+    }
+    for i in (0..heap.len() / 2).rev() {
+        topk_sift_down(heap, i);
+    }
 }
 
 /// Token sampler with reusable scratch buffers and a deterministic PRNG.
@@ -177,6 +258,9 @@ pub struct Sampler {
     /// `(token id, scaled logit)` candidates for the current draw, ordered by
     /// descending logit (ties: ascending token id) after sorting.
     candidates: Vec<(u32, f32)>,
+    /// Bounded top-k heap (root = worst survivor) for the common sampling
+    /// path; holds at most `top_k` entries and is reused across calls.
+    topk_heap: Vec<(u32, f32)>,
     /// Softmax probabilities parallel to `candidates[..keep]`.
     probs: Vec<f32>,
     /// Reusable row buffer for speculative greedy verification.
@@ -195,6 +279,7 @@ impl Sampler {
             counts: Vec::new(),
             touched: Vec::new(),
             candidates: Vec::new(),
+            topk_heap: Vec::new(),
             probs: Vec::new(),
             verify_scratch: Vec::new(),
         }
@@ -378,45 +463,8 @@ impl Sampler {
             return argmax(logits);
         }
 
-        // Scale by temperature in place and collect usable candidates.
-        self.candidates.clear();
-        let mut max_scaled = f32::NEG_INFINITY;
-        for (i, v) in logits.iter_mut().enumerate() {
-            let x = *v;
-            if x.is_nan() || x == f32::NEG_INFINITY {
-                continue;
-            }
-            let scaled = x / temp;
-            *v = scaled;
-            if scaled.is_nan() {
-                continue;
-            }
-            if scaled > max_scaled {
-                max_scaled = scaled;
-            }
-            self.candidates.push((i as u32, scaled));
-        }
-
-        // Guard: every logit was -inf or NaN.
-        if self.candidates.is_empty() {
-            return EMPTY_TOKEN;
-        }
-        // Guard: at least one +inf (possibly produced by overflow). The lowest
-        // token id among the +inf candidates wins; candidates are in ascending
-        // token-id order because we scanned logits left to right.
-        if max_scaled == f32::INFINITY {
-            for &(idx, l) in &self.candidates {
-                if l == f32::INFINITY {
-                    return idx;
-                }
-            }
-        }
-        // Guard: every candidate underflowed to -inf (tiny temperature on very
-        // negative logits). They are all tied; return the lowest token id.
-        if max_scaled == f32::NEG_INFINITY {
-            return self.candidates[0].0;
-        }
-
+        // Scale by temperature in place and retain only the top-k survivors.
+        //
         // Sort descending by logit, ties broken by ascending token id. The
         // index tie-break makes the order total and therefore the selection
         // and sampling fully deterministic.
@@ -424,14 +472,127 @@ impl Sampler {
             b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
         };
         let top_k = self.config.top_k;
-        if top_k >= 1 && top_k < self.candidates.len() {
-            // O(vocab) partial selection of the top-k, then sort only those k.
-            self.candidates.select_nth_unstable_by(top_k - 1, order);
-            self.candidates[..top_k].sort_unstable_by(order);
-            self.candidates.truncate(top_k);
-        } else {
-            // top_k == 0 (disabled) or top_k >= candidates: full sort.
+        // Common case (`1 <= top_k <= 1024`): a bounded heap whose root is the
+        // worst survivor, so the scan costs one compare against the current
+        // threshold per entry instead of materializing a candidate pair for
+        // every vocabulary entry and selecting over all of them. Membership is
+        // exact: the scan runs in ascending token id, so an entry displaces
+        // the root iff its scaled logit is strictly greater (an equal logit
+        // loses the id tie-break against every current survivor). top_k == 0
+        // (disabled) and very large top_k keep the collect-then-select path.
+        const TOPK_BOUNDED_MAX: usize = 1024;
+        self.candidates.clear();
+        let mut max_scaled = f32::NEG_INFINITY;
+        if top_k >= 1 && top_k <= TOPK_BOUNDED_MAX {
+            let heap = &mut self.topk_heap;
+            heap.clear();
+            let mut valid = 0usize;
+            let mut first_valid = 0u32;
+            let mut first_inf: Option<u32> = None;
+            let mut worst_val = f32::INFINITY;
+            for (i, v) in logits.iter_mut().enumerate() {
+                let x = *v;
+                if x.is_nan() || x == f32::NEG_INFINITY {
+                    continue;
+                }
+                let scaled = x / temp;
+                *v = scaled;
+                if scaled.is_nan() {
+                    continue;
+                }
+                if valid == 0 {
+                    first_valid = i as u32;
+                }
+                valid += 1;
+                if scaled > max_scaled {
+                    max_scaled = scaled;
+                    if scaled == f32::INFINITY && first_inf.is_none() {
+                        first_inf = Some(i as u32);
+                    }
+                }
+                if first_inf.is_some() {
+                    continue;
+                }
+                if heap.len() < top_k {
+                    heap.push((i as u32, scaled));
+                    if heap.len() == top_k {
+                        topk_heapify(heap);
+                        worst_val = heap[0].1;
+                    }
+                } else if scaled > worst_val {
+                    heap[0] = (i as u32, scaled);
+                    topk_sift_down(heap, 0);
+                    worst_val = heap[0].1;
+                }
+            }
+
+            // Guard: every logit was -inf or NaN.
+            if valid == 0 {
+                return EMPTY_TOKEN;
+            }
+            // Guard: at least one +inf (possibly produced by overflow). The
+            // lowest token id among the +inf candidates wins: it is recorded
+            // the first time the running maximum reaches +inf, and every
+            // logit has still been scaled in place above.
+            if let Some(idx) = first_inf {
+                return idx;
+            }
+            // Guard: every candidate underflowed to -inf (tiny temperature on
+            // very negative logits). They are all tied; return the lowest id.
+            if max_scaled == f32::NEG_INFINITY {
+                return first_valid;
+            }
+            // The heap holds exactly the top-min(top_k, valid) entries under
+            // the total order; sorting them yields the same survivor list as
+            // collect-then-select (ids are unique, so the order is total).
+            self.candidates.append(heap);
             self.candidates.sort_unstable_by(order);
+        } else {
+            for (i, v) in logits.iter_mut().enumerate() {
+                let x = *v;
+                if x.is_nan() || x == f32::NEG_INFINITY {
+                    continue;
+                }
+                let scaled = x / temp;
+                *v = scaled;
+                if scaled.is_nan() {
+                    continue;
+                }
+                if scaled > max_scaled {
+                    max_scaled = scaled;
+                }
+                self.candidates.push((i as u32, scaled));
+            }
+
+            // Guard: every logit was -inf or NaN.
+            if self.candidates.is_empty() {
+                return EMPTY_TOKEN;
+            }
+            // Guard: at least one +inf (possibly produced by overflow). The
+            // lowest token id among the +inf candidates wins; candidates are
+            // in ascending token-id order because we scanned left to right.
+            if max_scaled == f32::INFINITY {
+                for &(idx, l) in &self.candidates {
+                    if l == f32::INFINITY {
+                        return idx;
+                    }
+                }
+            }
+            // Guard: every candidate underflowed to -inf (tiny temperature on
+            // very negative logits). They are all tied; return lowest id.
+            if max_scaled == f32::NEG_INFINITY {
+                return self.candidates[0].0;
+            }
+
+            if top_k >= 1 && top_k < self.candidates.len() {
+                // O(vocab) partial selection of the top-k, then sort only those k.
+                self.candidates.select_nth_unstable_by(top_k - 1, order);
+                self.candidates[..top_k].sort_unstable_by(order);
+                self.candidates.truncate(top_k);
+            } else {
+                // top_k == 0 (disabled) or top_k >= candidates: full sort.
+                self.candidates.sort_unstable_by(order);
+            }
         }
 
         let len = self.candidates.len();
@@ -599,6 +760,135 @@ mod tests {
         // Single token.
         assert_eq!(argmax(&[0.0]), 0);
         assert_eq!(argmax(&[-100.0]), 0);
+    }
+
+    #[test]
+    fn argmax_matches_scalar_reference() {
+        fn reference(logits: &[f32]) -> u32 {
+            let mut best = 0usize;
+            let mut best_val = f32::NEG_INFINITY;
+            for (i, &v) in logits.iter().enumerate() {
+                if v > best_val {
+                    best_val = v;
+                    best = i;
+                }
+            }
+            best as u32
+        }
+        let mut x = 0xA076_1D64_78BD_642Fu64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        // Quantized values force plenty of ties (incl. at lane boundaries);
+        // specials exercise NaN / -inf handling. Lengths sweep the chunk and
+        // remainder paths.
+        let specials = [f32::NEG_INFINITY, f32::NAN, -0.0f32, 0.0];
+        for len in 0..=130usize {
+            for _case in 0..8 {
+                let mut logits: Vec<f32> = (0..len)
+                    .map(|_| {
+                        let r = next();
+                        if r % 7 == 0 {
+                            specials[(r % specials.len() as u64) as usize]
+                        } else {
+                            ((r >> 40) % 5) as f32 - 2.0
+                        }
+                    })
+                    .collect();
+                if len > 3 {
+                    logits[len - 1] = logits[0];
+                    logits[len - 2] = f32::NAN;
+                }
+                assert_eq!(argmax(&logits), reference(&logits), "len {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_topk_matches_full_sort_reference() {
+        // Independent reference for the plain sampling path (no penalties,
+        // top_p = 1, min_p = 0, finite logits): collect every scaled logit,
+        // full-sort by (logit desc, id asc), truncate to top_k, softmax in
+        // f64 (probabilities rounded through f32), one SplitMix64 draw. The
+        // bounded-heap selection in `sample` must reproduce it exactly,
+        // including tie membership at the top_k boundary.
+        fn expected(base: &[f32], temp: f32, top_k: usize, seed: u64) -> u32 {
+            let mut cands: Vec<(u32, f32)> = base
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (i as u32, v / temp))
+                .collect();
+            cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            cands.truncate(top_k.max(1));
+            if cands.len() == 1 {
+                return cands[0].0;
+            }
+            let max = cands[0].1 as f64;
+            let mut sum = 0.0f64;
+            let mut probs: Vec<f32> = Vec::with_capacity(cands.len());
+            for &(_, l) in &cands {
+                let w = (l as f64 - max).exp();
+                sum += w;
+                probs.push(w as f32);
+            }
+            for p in probs.iter_mut() {
+                *p = (*p as f64 / sum) as f32;
+            }
+            let mut total = 0.0f64;
+            for &p in &probs {
+                total += p as f64;
+            }
+            let mut rng = Rng::new(seed);
+            let r = rng.next_f64() * total;
+            let mut acc = 0.0f64;
+            for (i, &p) in probs.iter().enumerate() {
+                acc += p as f64;
+                if r < acc {
+                    return cands[i].0;
+                }
+            }
+            cands[cands.len() - 1].0
+        }
+        let mut x = 0x1234_5678_9ABC_DEF0u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for &temp in &[0.1f32, 1.0, 2.0] {
+            for &top_k in &[1usize, 2, 5, 50] {
+                for case in 0..12u64 {
+                    let vocab = 300usize;
+                    // Quantize to a handful of distinct values so ties straddle
+                    // the top_k boundary.
+                    let base: Vec<f32> = (0..vocab)
+                        .map(|_| ((next() >> 33) % 9) as f32 * 0.5 - 2.0)
+                        .collect();
+                    let seed = 1000 * case + top_k as u64;
+                    let mut cfg = SamplerConfig {
+                        temperature: temp,
+                        top_k,
+                        top_p: 1.0,
+                        min_p: 0.0,
+                        repetition_penalty: 1.0,
+                        ..SamplerConfig::default()
+                    };
+                    cfg.seed = seed;
+                    let mut s = Sampler::new(cfg);
+                    let mut logits = base.clone();
+                    let got = s.sample(&mut logits, &[]);
+                    assert_eq!(got, expected(&base, temp, top_k, seed), "temp {temp} top_k {top_k} case {case}");
+                    // In-place scaling is part of the contract.
+                    for (i, &v) in base.iter().enumerate() {
+                        assert_eq!(logits[i].to_bits(), (v / temp).to_bits(), "scaled[{i}] temp {temp}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1495,8 +1785,11 @@ mod tests {
         for t in &seen {
             assert!(*t == 100_000 || *t == 99_999, "tail token {t} sampled with default config");
         }
-        // Scratch buffers grew to the vocab size once and stay bounded.
-        assert!(s.candidates.capacity() >= vocab);
+        // Scratch buffers are reused and stay bounded: `counts` grows to the
+        // vocab size once; the bounded top-k path keeps only the top_k
+        // survivors in `candidates`/`topk_heap`, not the whole vocabulary.
+        assert!(s.candidates.capacity() >= 50);
+        assert!(s.topk_heap.capacity() >= 50);
         assert_eq!(s.counts.len(), vocab);
     }
 
