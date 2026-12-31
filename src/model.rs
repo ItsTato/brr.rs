@@ -1191,10 +1191,12 @@ impl Model {
                         let scale = 1.0f32 / (hd as f32).sqrt();
                         let nrep = self.config.n_head / self.config.n_head_kv;
                         let nheads = self.config.n_head;
+                        let nkv_heads = self.config.n_head_kv;
                         let max_pos = start + t;
                         let max_npos = if sliding { win.min(max_pos) } else { max_pos };
                         let out_addr = attn_out.as_mut_ptr() as usize;
                         let use_blocked = std::env::var_os("BRR_NO_BLOCKED_ATTN").is_none() && crate::kernels::has_avx2() && hd % 8 == 0;
+                        let attn_gqa = use_blocked && std::env::var_os("BRR_NO_ATTN_GQA").is_none();
                         let scalar_one = |ti: usize, scores: &mut [f32]| {
                             let p = start + ti;
                             let j0 = if sliding { (p + 1).saturating_sub(win) } else { 0 };
@@ -1313,6 +1315,106 @@ impl Model {
                                     worker_scalar(tb, t1);
                                 }
                             });
+                        };
+                        // GQA-grouped blocked prefill path: process all query
+                        // heads sharing a KV head together over position tiles
+                        // so each K/V tile is loaded into L1 once per group
+                        // instead of once per query head (up to 4x less KV
+                        // traffic at long context). Each head's score/softmax/
+                        // value math is unchanged and bit-identical to block_one.
+                        let block_one_gqa = |tb: usize, scores_all: &mut [f32]| {
+                            let mut poses = [0usize; 8];
+                            let mut j_lo_b = [0usize; 8];
+                            for b in 0..8 {
+                                poses[b] = start + tb + b;
+                                j_lo_b[b] = if sliding { (poses[b] + 1).saturating_sub(win) } else { 0 };
+                            }
+                            let j_lo = j_lo_b[0];
+                            let j_hi = poses[7];
+                            let sstride = max_npos + 8;
+                            let shead = 8 * sstride;
+                            const JT: usize = 48;
+                            for kvh in 0..nkv_heads {
+                                let h0 = kvh * nrep;
+                                let kbase = kvh * cap * hd;
+                                let mut jt = j_lo;
+                                while jt <= j_hi {
+                                    let je = (jt + JT - 1).min(j_hi);
+                                    for gi in 0..nrep {
+                                        let hh = h0 + gi;
+                                        unsafe {
+                                            crate::kernels::avx2::attn_scores_8q_range(
+                                                q.as_ptr().add(tb * nq),
+                                                nq,
+                                                hh * hd,
+                                                cache.k.as_ptr().add(kbase),
+                                                cap,
+                                                sliding,
+                                                hd,
+                                                j_lo,
+                                                jt,
+                                                je,
+                                                &poses,
+                                                &j_lo_b,
+                                                scale,
+                                                scores_all.as_mut_ptr().add(gi * shead),
+                                                sstride,
+                                            );
+                                        }
+                                    }
+                                    jt = je + 1;
+                                }
+                                for gi in 0..nrep {
+                                    let sb = gi * shead;
+                                    for b in 0..8 {
+                                        let lo = sb + b * sstride + (j_lo_b[b] - j_lo);
+                                        let hi = sb + b * sstride + (poses[b] - j_lo);
+                                        crate::kernels::softmax_inplace(&mut scores_all[lo..=hi]);
+                                    }
+                                }
+                                let mut jt = j_lo;
+                                let mut acc = false;
+                                while jt <= j_hi {
+                                    let je = (jt + JT - 1).min(j_hi);
+                                    for gi in 0..nrep {
+                                        let hh = h0 + gi;
+                                        unsafe {
+                                            crate::kernels::avx2::attn_values_8q_range(
+                                                cache.v.as_ptr().add(kbase),
+                                                cap,
+                                                sliding,
+                                                hd,
+                                                j_lo,
+                                                jt,
+                                                je,
+                                                scores_all.as_ptr().add(gi * shead),
+                                                sstride,
+                                                (out_addr as *mut f32).add(tb * d),
+                                                d,
+                                                hh * hd,
+                                                acc,
+                                            );
+                                        }
+                                    }
+                                    acc = true;
+                                    jt = je + 1;
+                                }
+                                for gi in 0..nrep {
+                                    let hh = h0 + gi;
+                                    for b in 0..8 {
+                                        let outh = unsafe {
+                                            std::slice::from_raw_parts_mut(
+                                                (out_addr as *mut f32).add((tb + b) * d + hh * hd),
+                                                hd,
+                                            )
+                                        };
+                                        let g = sigmoid(gate[(tb + b) * nheads + hh]);
+                                        for x in outh.iter_mut() {
+                                            *x *= g;
+                                        }
+                                    }
+                                }
+                            }
                         };
                         // Split by head instead of by query: for small t
                         // (speculative verify t=6..10) splitting by query
@@ -1578,11 +1680,16 @@ impl Model {
                                     return;
                                 }
                                 let sstride = max_npos + 8;
-                                with_score_scratch(&ATTN_SCORES8, 8 * sstride, |scores8| {
+                                let need8 = if attn_gqa { nrep * 8 * sstride } else { 8 * sstride };
+                                with_score_scratch(&ATTN_SCORES8, need8, |scores8| {
                                     with_score_scratch(&ATTN_SCORES, max_npos, |scores| {
                                         for &(st, len) in &assigns[wid] {
                                             if len == 8 {
-                                                block_one(st, scores8);
+                                                if attn_gqa {
+                                                    block_one_gqa(st, scores8);
+                                                } else {
+                                                    block_one(st, scores8);
+                                                }
                                             } else {
                                                 scalar_one(st, scores);
                                             }
@@ -2021,9 +2128,8 @@ impl Model {
                                 let cap = cache.cap;
                                 let kbase = kvh * cap * hd;
                                 let sc_all = &mut scores[..nrep * npos];
-                                // Fused 4-head GQA score kernel: one K load per
-                                // position for all 4 heads, bit-identical to the
-                                // per-head dot_f32 loop below.
+                                let kslab = &cache.k[kbase..kbase + cap * hd];
+                                let vslab = &cache.v[kbase..kbase + cap * hd];
                                 #[cfg(target_arch = "x86_64")]
                                 let fused_scores = nrep == 4 && hd % 32 == 0 && crate::kernels::has_avx2();
                                 #[cfg(not(target_arch = "x86_64"))]
@@ -2033,7 +2139,7 @@ impl Model {
                                     unsafe {
                                         crate::kernels::avx2::attn_scores_gqa(
                                             q_ref.as_ptr().add(b * nq + kvh * nrep * hd),
-                                            cache.k.as_ptr().add(kbase),
+                                            kslab.as_ptr(),
                                             cap,
                                             sliding,
                                             hd,
@@ -2048,7 +2154,7 @@ impl Model {
                                 if !fused_scores {
                                     for (idx, j) in (j0..=p).enumerate() {
                                         let kslot = if sliding { j % cap } else { j };
-                                        let kj = &cache.k[kbase + kslot * hd..kbase + (kslot + 1) * hd];
+                                        let kj = &kslab[kslot * hd..(kslot + 1) * hd];
                                         for gi in 0..nrep {
                                             let hh = kvh * nrep + gi;
                                             let qh = &q_ref[b * nq + hh * hd..b * nq + (hh + 1) * hd];
@@ -2059,35 +2165,17 @@ impl Model {
                                 for gi in 0..nrep {
                                     crate::kernels::softmax_inplace(&mut sc_all[gi * npos..(gi + 1) * npos]);
                                 }
-                                let out_group = unsafe {
+                                let out_slice = unsafe {
                                     std::slice::from_raw_parts_mut(
                                         (out_addr as *mut f32).add(b * d + kvh * nrep * hd),
                                         nrep * hd,
                                     )
                                 };
-                                for x in out_group.iter_mut() {
-                                    *x = 0.0;
-                                }
-                                // gqa_axpy_heads loads each V row once for the
-                                // whole GQA group (same per-head mul+add order
-                                // as axpy_f32, bit-identical).
-                                let mut vslot = if sliding {
-                                    if j0 < cap { j0 } else { j0 % cap }
-                                } else {
-                                    j0
-                                };
-                                for idx in 0..npos {
-                                    let vj = &cache.v[kbase + vslot * hd..kbase + (vslot + 1) * hd];
-                                    gqa_axpy_heads(out_group, vj, sc_all, npos, idx, nrep, hd);
-                                    vslot += 1;
-                                    if sliding && vslot == cap {
-                                        vslot = 0;
-                                    }
-                                }
+                                gqa_value_accumulate(out_slice, vslab, cap, sliding, j0, p, sc_all, npos, nrep, hd);
                                 for gi in 0..nrep {
                                     let hh = kvh * nrep + gi;
                                     let g = sigmoid(gate_ref[b * nheads + hh]);
-                                    for x in out_group[gi * hd..(gi + 1) * hd].iter_mut() {
+                                    for x in out_slice[gi * hd..(gi + 1) * hd].iter_mut() {
                                         *x *= g;
                                     }
                                 }
@@ -2252,6 +2340,139 @@ fn gqa_axpy_heads(out: &mut [f32], vj: &[f32], scores: &[f32], npos: usize, idx:
     }
 }
 
+/// Accumulate `out[gi*hd..(gi+1)*hd] += sum_idx scores[gi*npos+idx] * V[idx]`
+/// for all `gi in 0..ng`, streaming each V row once in position order (same
+/// per-element mul+add order as the per-position `axpy_f32` loop; bit-exact).
+/// The 4-head AVX2 path processes all four query heads of a GQA group
+/// together, two 8-float column chunks at a time, into registers held across
+/// a 256-position L1-resident tile (score broadcasts and V cache-line loads
+/// are shared across all 4 heads; out is loaded/stored once per tile).
+fn gqa_value_accumulate(
+    out: &mut [f32],
+    vslab: &[f32],
+    cap: usize,
+    sliding: bool,
+    j0: usize,
+    p: usize,
+    scores: &[f32],
+    npos: usize,
+    ng: usize,
+    hd: usize,
+) {
+    debug_assert_eq!(vslab.len(), cap * hd);
+    debug_assert!(p + 1 >= j0 && p + 1 - j0 == npos);
+    #[cfg(target_arch = "x86_64")]
+    if ng == 4 && hd % 16 == 0 && crate::kernels::has_avx2() {
+        unsafe {
+            use std::arch::x86_64::*;
+            let o = out.as_mut_ptr();
+            let vp = vslab.as_ptr();
+            let sc = scores.as_ptr();
+            let s0 = sc;
+            let s1 = sc.add(npos);
+            let s2 = sc.add(2 * npos);
+            let s3 = sc.add(3 * npos);
+            const JT: usize = 256;
+            let mut jb = 0usize;
+            let mut first = true;
+            while jb < npos {
+                let je = (jb + JT).min(npos);
+                let jstart = j0 + jb;
+                let slot_tile = if sliding {
+                    if jstart < cap { jstart } else { jstart % cap }
+                } else {
+                    jstart
+                };
+                let mut cp = 0usize;
+                while cp + 16 <= hd {
+                    let o0 = o.add(cp);
+                    let o1 = o.add(hd + cp);
+                    let o2 = o.add(2 * hd + cp);
+                    let o3 = o.add(3 * hd + cp);
+                    let (mut a00, mut a01, mut a10, mut a11, mut a20, mut a21, mut a30, mut a31) = if first {
+                        (
+                            _mm256_setzero_ps(),
+                            _mm256_setzero_ps(),
+                            _mm256_setzero_ps(),
+                            _mm256_setzero_ps(),
+                            _mm256_setzero_ps(),
+                            _mm256_setzero_ps(),
+                            _mm256_setzero_ps(),
+                            _mm256_setzero_ps(),
+                        )
+                    } else {
+                        (
+                            _mm256_loadu_ps(o0),
+                            _mm256_loadu_ps(o0.add(8)),
+                            _mm256_loadu_ps(o1),
+                            _mm256_loadu_ps(o1.add(8)),
+                            _mm256_loadu_ps(o2),
+                            _mm256_loadu_ps(o2.add(8)),
+                            _mm256_loadu_ps(o3),
+                            _mm256_loadu_ps(o3.add(8)),
+                        )
+                    };
+                    let mut vslot = slot_tile;
+                    let mut idx = jb;
+                    while idx < je {
+                        let vv0 = _mm256_loadu_ps(vp.add(vslot * hd + cp));
+                        let vv1 = _mm256_loadu_ps(vp.add(vslot * hd + cp + 8));
+                        let w0 = _mm256_set1_ps(*s0.add(idx));
+                        let w1 = _mm256_set1_ps(*s1.add(idx));
+                        let w2 = _mm256_set1_ps(*s2.add(idx));
+                        let w3 = _mm256_set1_ps(*s3.add(idx));
+                        a00 = _mm256_add_ps(a00, _mm256_mul_ps(w0, vv0));
+                        a01 = _mm256_add_ps(a01, _mm256_mul_ps(w0, vv1));
+                        a10 = _mm256_add_ps(a10, _mm256_mul_ps(w1, vv0));
+                        a11 = _mm256_add_ps(a11, _mm256_mul_ps(w1, vv1));
+                        a20 = _mm256_add_ps(a20, _mm256_mul_ps(w2, vv0));
+                        a21 = _mm256_add_ps(a21, _mm256_mul_ps(w2, vv1));
+                        a30 = _mm256_add_ps(a30, _mm256_mul_ps(w3, vv0));
+                        a31 = _mm256_add_ps(a31, _mm256_mul_ps(w3, vv1));
+                        idx += 1;
+                        vslot += 1;
+                        if sliding && vslot == cap {
+                            vslot = 0;
+                        }
+                    }
+                    _mm256_storeu_ps(o0, a00);
+                    _mm256_storeu_ps(o0.add(8), a01);
+                    _mm256_storeu_ps(o1, a10);
+                    _mm256_storeu_ps(o1.add(8), a11);
+                    _mm256_storeu_ps(o2, a20);
+                    _mm256_storeu_ps(o2.add(8), a21);
+                    _mm256_storeu_ps(o3, a30);
+                    _mm256_storeu_ps(o3.add(8), a31);
+                    cp += 16;
+                }
+                first = false;
+                jb = je;
+            }
+            return;
+        }
+    }
+    for x in out.iter_mut() {
+        *x = 0.0;
+    }
+    let mut vslot = if sliding {
+        if j0 < cap {
+            j0
+        } else {
+            j0 % cap
+        }
+    } else {
+        j0
+    };
+    for idx in 0..npos {
+        let vj = &vslab[vslot * hd..(vslot + 1) * hd];
+        gqa_axpy_heads(out, vj, scores, npos, idx, ng, hd);
+        vslot += 1;
+        if sliding && vslot == cap {
+            vslot = 0;
+        }
+    }
+}
+
 /// Single-token decode attention for query heads `h0..h1` sharing KV head
 /// `kvh`: streams each K/V row once and applies it to every query head in the
 /// group. Per-head dot/softmax/axpy order is unchanged, so outputs are
@@ -2319,24 +2540,7 @@ fn attention_decode_gqa(
     for gi in 0..ng {
         crate::kernels::softmax_inplace(&mut scores[gi * npos..(gi + 1) * npos]);
     }
-    for gi in 0..ng {
-        for x in out[gi * hd..(gi + 1) * hd].iter_mut() {
-            *x = 0.0;
-        }
-    }
-    let mut vslot = if sliding {
-        if j0 < cap { j0 } else { j0 % cap }
-    } else {
-        j0
-    };
-    for (idx, _j) in (j0..=p).enumerate() {
-        let vj = &vslab[vslot * hd..(vslot + 1) * hd];
-        gqa_axpy_heads(out, vj, scores, npos, idx, ng, hd);
-        vslot += 1;
-        if sliding && vslot == cap {
-            vslot = 0;
-        }
-    }
+    gqa_value_accumulate(out, vslab, cap, sliding, j0, p, scores, npos, ng, hd);
     for gi in 0..ng {
         let hh = h0 + gi;
         let g = sigmoid(gate[hh]);
@@ -3148,7 +3352,12 @@ mod tests {
         let nrep = 4usize;
         let nkv = 2usize;
         let nheads = nrep * nkv;
-        for &(cap, sliding, p) in &[(64usize, false, 40usize), (16usize, true, 40usize)] {
+        for &(cap, sliding, p) in &[
+            (64usize, false, 40usize),
+            (16usize, true, 40usize),
+            (1024usize, false, 600usize),
+            (16usize, true, 400usize),
+        ] {
             let q: Vec<f32> = (0..nheads * hd).map(|_| rnd()).collect();
             let gate: Vec<f32> = (0..nheads).map(|_| rnd()).collect();
             let k: Vec<f32> = (0..nkv * cap * hd).map(|_| rnd()).collect();
