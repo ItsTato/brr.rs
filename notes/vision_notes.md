@@ -194,6 +194,50 @@ Parity: lib tests 145 passed (incl. HF golden activations with
 VISION_GOLDEN set), bench_512 absmax/l2 unchanged (0.2820 / 19.4678), and
 e2e greedy generated_ids identical to the pre-change binary on
 shapes.png and cat_couch.png.
+
+## Wave-4 kernel measurements (2026-12-31, base 694a4ea)
+
+Standalone in-process microbench (every candidate bitwise-verified vs the
+5x16 kernel over m in {1,2,3,4,5,7,16,37,96,100,256}, k in {16,130,257,1024},
+n in {16,32,48,64,512,1024}, interleaved rotation medians) plus production
+`bench_gemm` interleaved A/B against a saved baseline test binary
+(alternating order). All candidates preserve the per-element sequential-k
+accumulation order, so correctness was bit-exact throughout; none beat
+5x16 at the default 4 threads, so none shipped:
+
+* **3x32** (3 rows x 2 panels, 12 accumulators, KC=256 or 128): -20..-26% at
+  4 threads and -37..-42% at 1 thread. Register spills (12 accumulators +
+  4 weight streams cannot stay live). Rejected in the microbench.
+* **pack5** (X packed once per row-tile into interleaved [k][5 rows] so the
+  kernel broadcasts from one contiguous stream): -2..-15% at 4 threads for
+  n <= 3072 (pack cost dominates smaller shapes; the kernel itself was only
+  ~+1% at n=5120 where pack cost is most amortized). Rejected.
+* **4x24** (4 rows x 3 ymm streams spanning panel boundaries, 12
+  accumulators, also implemented with a fused-SiLU epilogue): genuinely
+  faster per-core - microbench 1-thread +3..+9% on every tower shape,
+  production `bench_gemm` 1-thread +7..+18% (e.g. n=5120: 84.6 -> 92.8
+  GFLOP/s median). But at 4 threads production lost: with NC=192,
+  m=1024/n=1024 has 66 tiles and the contiguous tile assignment gives
+  thread 3 only 169,984 work units vs 301,056 for thread 1 (the last
+  64-column tile lands entirely on one thread; ~87% utilisation ceiling),
+  measuring -5..-39% by shape. NC=128 (balanced for every tower shape;
+  8-column tail segments per tile) recovered the imbalance yet still
+  measured -1..-8% on m=1024 shapes at 4 threads (+3..+5% on the m=256
+  projector shapes); NC=96 and RB=64/32 variants were no better.
+  `bench_512` encode wall was neutral within noise for every config
+  (2.08-2.16 s). Not shipped: the default thread count is the physical
+  core count (4), where 4x24 does not beat 5x16, and a threads==1-only
+  dispatch for a configuration production never uses is not worth the
+  code. If the tile scheduler ever becomes work-balanced, 4x24 is the
+  shape to retest first.
+
+While prototyping 4x24 (plain and fused-SiLU variants, both panel
+offsets, 8/16-column tails, multi-chunk k) was bit-identical to 5x16
+everywhere: new `gemm_bit_exact_vs_scalar_fma` unit test (kept),
+`gate_up_silu_fused_matches_separate`, full lib suite (158 passed), text
+parity 27/27 vs `brr_final6`, image generated_ids identical on
+shapes.png/cat_couch.png, bench_512 absmax/l2 unchanged. The kernels and
+the NC=128 -> 192 change were reverted; only the test and this note remain.
 * `encode` holds the workspace mutex for the whole call, so concurrent encodes
   from multiple threads serialize (safe, no aliasing).
 

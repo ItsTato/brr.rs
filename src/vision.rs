@@ -4716,6 +4716,45 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn gemm_bit_exact_vs_scalar_fma() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let mut s = 0xabcdefu32;
+        let mut next = || {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            (s >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+        };
+        // Shapes cover: 5-row groups + 1-row tails, multiple column tiles,
+        // and multi-chunk k (k=300 > KC=256, odd k=257/130 tails)
+        // exercising the accumulate path.
+        for &(m, k, n) in &[(1usize, 300usize, 48usize), (3, 130, 16), (4, 300, 512), (5, 257, 64), (7, 512, 128), (9, 130, 1024), (100, 300, 512)] {
+            let x: Vec<f32> = (0..m * k).map(|_| next()).collect();
+            let w: Vec<f32> = (0..n * k).map(|_| next()).collect();
+            let wp = pack_panels(&w, n, k);
+            // Reference: sequential mul_add over k (same order as kernels).
+            let mut want = vec![0f32; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    let mut acc = 0f32;
+                    for kk in 0..k {
+                        acc = x[r * k + kk].mul_add(w[c * k + kk], acc);
+                    }
+                    want[r * n + c] = acc;
+                }
+            }
+            for &threads in &[1usize, 4] {
+                let mut got = vec![0f32; m * n];
+                gemm(&x, m, k, &wp, n, &mut got, threads, None);
+                for i in 0..want.len() {
+                    assert!(got[i].to_bits() == want[i].to_bits(), "m={m} k={k} n={n} threads={threads} i={i}: got {} want {}", got[i], want[i]);
+                }
+            }
+        }
+    }
+
     #[test]
     #[ignore]
     fn bench_breakdown() {
