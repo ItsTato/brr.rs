@@ -1619,14 +1619,24 @@ impl Model {
                 &self.pool,
             );
             prof_add(5, tp);
-            let tp_s = std::time::Instant::now();
-            crate::kernels::silu_mul_par(&mut *gate_f, &up_f, &self.pool);
-            prof_add(15, tp_s);
             ensure_len(&mut down_v, t * d);
             let down: &mut [f32] = &mut down_v[..t * d];
-            let tp = std::time::Instant::now();
-            layer.ffn_down.matmul(&gate_f, t, &mut *down, &self.pool);
-            prof_add(6, tp);
+            // Fused SiLU + activation quantization into the ffn_down 8x8
+            // Q4_K GEMM (bit-identical to silu_mul_par + matmul); falls
+            // back for Q6_K down / small t. BRR_NO_SILU_FUSED_XQ forces
+            // the unfused pair.
+            let tp_s = std::time::Instant::now();
+            let fused_silu = std::env::var_os("BRR_NO_SILU_FUSED_XQ").is_none()
+                && layer.ffn_down.matmul_silu_mul(&gate_f, &up_f, t, &mut *down, &self.pool);
+            if fused_silu {
+                prof_add(15, tp_s);
+            } else {
+                crate::kernels::silu_mul_par(&mut *gate_f, &up_f, &self.pool);
+                prof_add(15, tp_s);
+                let tp = std::time::Instant::now();
+                layer.ffn_down.matmul(&gate_f, t, &mut *down, &self.pool);
+                prof_add(6, tp);
+            }
             let tp_n = std::time::Instant::now();
             rmsnorm_add_rows_par(&down, t, d, &layer.post_ffn_norm, self.config.eps, &mut *cur, &self.pool);
             prof_add(13, tp_n);

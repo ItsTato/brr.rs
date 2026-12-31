@@ -3464,18 +3464,18 @@ pub mod avx2 {
             for g in 0..ng {
                 let xp = grow.add(g * 32);
                 let up_p = urow.add(g * 32);
-                let mut vs = [_mm256_setzero_ps(); 4];
-                for k in 0..4 {
-                    let gx = _mm256_loadu_ps(xp.add(k * 8));
-                    let ux = _mm256_loadu_ps(up_p.add(k * 8));
-                    let ex = exp_ps_avx2(_mm256_sub_ps(zero_f, gx));
-                    let denom = _mm256_add_ps(one, ex);
-                    vs[k] = _mm256_div_ps(_mm256_mul_ps(gx, ux), denom);
-                }
-                let v0 = vs[0];
-                let v1 = vs[1];
-                let v2 = vs[2];
-                let v3 = vs[3];
+                let gx0 = _mm256_loadu_ps(xp);
+                let gx1 = _mm256_loadu_ps(xp.add(8));
+                let gx2 = _mm256_loadu_ps(xp.add(16));
+                let gx3 = _mm256_loadu_ps(xp.add(24));
+                let e0 = exp_ps_avx2(_mm256_sub_ps(zero_f, gx0));
+                let e1 = exp_ps_avx2(_mm256_sub_ps(zero_f, gx1));
+                let e2 = exp_ps_avx2(_mm256_sub_ps(zero_f, gx2));
+                let e3 = exp_ps_avx2(_mm256_sub_ps(zero_f, gx3));
+                let v0 = _mm256_div_ps(_mm256_mul_ps(gx0, _mm256_loadu_ps(up_p)), _mm256_add_ps(one, e0));
+                let v1 = _mm256_div_ps(_mm256_mul_ps(gx1, _mm256_loadu_ps(up_p.add(8))), _mm256_add_ps(one, e1));
+                let v2 = _mm256_div_ps(_mm256_mul_ps(gx2, _mm256_loadu_ps(up_p.add(16))), _mm256_add_ps(one, e2));
+                let v3 = _mm256_div_ps(_mm256_mul_ps(gx3, _mm256_loadu_ps(up_p.add(24))), _mm256_add_ps(one, e3));
                 let m01 = _mm256_max_ps(_mm256_and_ps(v0, absmask), _mm256_and_ps(v1, absmask));
                 let m23 = _mm256_max_ps(_mm256_and_ps(v2, absmask), _mm256_and_ps(v3, absmask));
                 let mx = hmax256(_mm256_max_ps(m01, m23));
