@@ -258,6 +258,20 @@ pub struct DraftModel {
     ws_g: Vec<f32>,
     ws_kbuf: Vec<f32>,
     ws_vbuf: Vec<f32>,
+    /// Reusable per-pass backbone scratch for `draft()` (taken out at pass
+    /// start and returned at pass end, like `ws_base`/`ws_m`).
+    ws_cur: Vec<f32>,
+    ws_h: Vec<f32>,
+    ws_q: Vec<f32>,
+    ws_k: Vec<f32>,
+    ws_v: Vec<f32>,
+    ws_attn: Vec<f32>,
+    ws_op: Vec<f32>,
+    ws_h2: Vec<f32>,
+    ws_gate: Vec<f32>,
+    ws_up: Vec<f32>,
+    ws_down: Vec<f32>,
+    ws_hfin: Vec<f32>,
     /// Precomputed RoPE cos/sin tables sized [cap][head_dim/2] (identical
     /// f32 values to computing sin_cos per call).
     rope_cos: Vec<f32>,
@@ -402,6 +416,23 @@ fn matmul_rows(mat: &Mat, x: &[f32], t: usize, y: &mut [f32], pool: &Pool, fast:
     });
 }
 
+/// Batched matmuls for several matrices sharing one activation input,
+/// quantized once and issued as a single pool region (one barrier instead
+/// of one per matrix) via [`Mat::matmul_many`]. Guarded to the small-t
+/// generic int8 path (`t <= 16`, W6 opt-in off): there `matmul_many` runs
+/// exactly the same per-matrix `matmul_rows` kernels as sequential
+/// [`matmul_rows`] calls, so outputs are bit-identical; larger `t` (e.g.
+/// prefill injection) keeps the per-matrix calls and their GEMM dispatch.
+fn matmul_many_rows(mats: &[&Mat], x: &[f32], t: usize, ys: &mut [&mut [f32]], pool: &Pool, fast: bool) {
+    if fast && t <= 16 && std::env::var_os("BRR_W6").is_none() {
+        Mat::matmul_many(mats, x, t, ys, pool);
+        return;
+    }
+    for (m, y) in mats.iter().zip(ys.iter_mut()) {
+        matmul_rows(m, x, t, y, pool, fast);
+    }
+}
+
 #[inline]
 fn rmsnorm_into(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
     let n = x.len();
@@ -475,6 +506,7 @@ fn rope_apply(v: &mut [f32], pos: usize, cap: usize, rope_cos: &[f32], rope_sin:
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
+
 
 
 
@@ -649,6 +681,18 @@ impl DraftModel {
             ws_g: Vec::new(),
             ws_kbuf: Vec::new(),
             ws_vbuf: Vec::new(),
+            ws_cur: Vec::new(),
+            ws_h: Vec::new(),
+            ws_q: Vec::new(),
+            ws_k: Vec::new(),
+            ws_v: Vec::new(),
+            ws_attn: Vec::new(),
+            ws_op: Vec::new(),
+            ws_h2: Vec::new(),
+            ws_gate: Vec::new(),
+            ws_up: Vec::new(),
+            ws_down: Vec::new(),
+            ws_hfin: Vec::new(),
             rope_cos,
             rope_sin,
         })
@@ -765,8 +809,14 @@ impl DraftModel {
         let vbuf: &mut [f32] = &mut vbuf_v[..n_pos * nkv];
         for l in 0..c.n_layer {
             let layer = &self.layers[l];
-            matmul_rows(&layer.wk, g, n_pos, &mut *kbuf, &self.pool, self.fast_gemm);
-            matmul_rows(&layer.wv, g, n_pos, &mut *vbuf, &self.pool, self.fast_gemm);
+            matmul_many_rows(
+                &[&layer.wk, &layer.wv],
+                g,
+                n_pos,
+                &mut [&mut *kbuf, &mut *vbuf],
+                &self.pool,
+                self.fast_gemm,
+            );
             let kc = &mut self.kv_k[l];
             let vc = &mut self.kv_v[l];
             for r in 0..n_pos {
@@ -840,10 +890,18 @@ impl DraftModel {
         let t_start = std::time::Instant::now();
 
         // 1. Block embeddings (raw target token_embd rows, no norm/scale).
-        let mut cur = vec![0f32; n_block * d];
-        for i in 0..n_block {
-            let id = if i == 0 { anchor_id } else { c.mask_token_id } as usize;
-            dequant_row_into(token_embd, id, &mut cur[i * d..(i + 1) * d]);
+        // Scratch buffers are reused across passes (taken out here,
+        // returned at the end); every element is overwritten below.
+        let mut cur = std::mem::take(&mut self.ws_cur);
+        cur.resize(n_block * d, 0.0);
+        dequant_row_into(token_embd, anchor_id as usize, &mut cur[..d]);
+        if n_block > 1 {
+            // All mask slots share one embedding row: dequantize once and
+            // copy the identical row into the remaining slots.
+            dequant_row_into(token_embd, c.mask_token_id as usize, &mut cur[d..2 * d]);
+            for i in 2..n_block {
+                cur.copy_within(d..2 * d, i * d);
+            }
         }
         let t_embed = t_start.elapsed();
 
@@ -856,25 +914,39 @@ impl DraftModel {
         // Reused per-layer scratch (avoids ~50 zero-initialized allocations
         // per drafting pass; every buffer is fully overwritten or zeroed).
         let nf = c.n_ff;
-        let mut h = vec![0f32; n_block * d];
-        let mut q = vec![0f32; n_block * nq];
-        let mut k = vec![0f32; n_block * nkv];
-        let mut v = vec![0f32; n_block * nkv];
-        let mut attn = vec![0f32; n_block * nq];
-        let mut op = vec![0f32; n_block * d];
-        let mut h2 = vec![0f32; n_block * d];
-        let mut gate = vec![0f32; n_block * nf];
-        let mut up = vec![0f32; n_block * nf];
-        let mut down = vec![0f32; n_block * d];
+        let mut h = std::mem::take(&mut self.ws_h);
+        h.resize(n_block * d, 0.0);
+        let mut q = std::mem::take(&mut self.ws_q);
+        q.resize(n_block * nq, 0.0);
+        let mut k = std::mem::take(&mut self.ws_k);
+        k.resize(n_block * nkv, 0.0);
+        let mut v = std::mem::take(&mut self.ws_v);
+        v.resize(n_block * nkv, 0.0);
+        let mut attn = std::mem::take(&mut self.ws_attn);
+        attn.resize(n_block * nq, 0.0);
+        let mut op = std::mem::take(&mut self.ws_op);
+        op.resize(n_block * d, 0.0);
+        let mut h2 = std::mem::take(&mut self.ws_h2);
+        h2.resize(n_block * d, 0.0);
+        let mut gate = std::mem::take(&mut self.ws_gate);
+        gate.resize(n_block * nf, 0.0);
+        let mut up = std::mem::take(&mut self.ws_up);
+        up.resize(n_block * nf, 0.0);
+        let mut down = std::mem::take(&mut self.ws_down);
+        down.resize(n_block * d, 0.0);
         for l in 0..c.n_layer {
             let layer = &self.layers[l];
 
             // pre-attn norm + q/k/v projections
             crate::model::rmsnorm_rows(&cur, n_block, d, &layer.attn_norm, c.eps, &mut h);
-            matmul_rows(&layer.wq, &h, n_block, &mut q, &self.pool, self.fast_gemm);
-            matmul_rows(&layer.wk, &h, n_block, &mut k, &self.pool, self.fast_gemm);
-            matmul_rows(&layer.wv, &h, n_block, &mut v, &self.pool, self.fast_gemm);
-
+            matmul_many_rows(
+                &[&layer.wq, &layer.wk, &layer.wv],
+                &h,
+                n_block,
+                &mut [&mut q, &mut k, &mut v],
+                &self.pool,
+                self.fast_gemm,
+            );
             // per-head q/k RMSNorm + full NeoX RoPE at pos+i
             for i in 0..n_block {
                 let p = pos + i;
@@ -997,8 +1069,14 @@ impl DraftModel {
 
             // FFN: pre-norm -> silu(gate) * up -> down + residual
             crate::model::rmsnorm_rows(&cur, n_block, d, &layer.ffn_norm, c.eps, &mut h2);
-            matmul_rows(&layer.ffn_gate, &h2, n_block, &mut gate, &self.pool, self.fast_gemm);
-            matmul_rows(&layer.ffn_up, &h2, n_block, &mut up, &self.pool, self.fast_gemm);
+            matmul_many_rows(
+                &[&layer.ffn_gate, &layer.ffn_up],
+                &h2,
+                n_block,
+                &mut [&mut gate, &mut up],
+                &self.pool,
+                self.fast_gemm,
+            );
             crate::kernels::silu_mul_par(&mut gate, &up, &self.pool);
             matmul_rows(&layer.ffn_down, &gate, n_block, &mut down, &self.pool, self.fast_gemm);
             for (x, y) in cur.iter_mut().zip(down.iter()) {
@@ -1009,7 +1087,8 @@ impl DraftModel {
         let t_layers = t_start.elapsed();
 
         // 3. Final norm for every block slot.
-        let mut hfin = vec![0f32; n_block * d];
+        let mut hfin = std::mem::take(&mut self.ws_hfin);
+        hfin.resize(n_block * d, 0.0);
         crate::model::rmsnorm_rows(&cur, n_block, d, &self.out_norm, c.eps, &mut hfin);
         let t_norm = t_start.elapsed();
 
@@ -1091,6 +1170,18 @@ impl DraftModel {
         self.ws_base = base_v;
         self.ws_bias = bias_v;
         self.ws_m = m_v;
+        self.ws_cur = cur;
+        self.ws_h = h;
+        self.ws_q = q;
+        self.ws_k = k;
+        self.ws_v = v;
+        self.ws_attn = attn;
+        self.ws_op = op;
+        self.ws_h2 = h2;
+        self.ws_gate = gate;
+        self.ws_up = up;
+        self.ws_down = down;
+        self.ws_hfin = hfin;
         Ok(DraftOutput { tokens, conf })
     }
 }
