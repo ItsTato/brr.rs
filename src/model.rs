@@ -1253,7 +1253,7 @@ impl Model {
                                 let kvh = hh / nrep;
                                 let kbase = kvh * cap * hd;
                                 unsafe {
-                                    crate::kernels::avx2::attn_scores_8q(
+                                    crate::kernels::avx2::attn_scores_8q_v2(
                                         q.as_ptr().add(tb * nq),
                                         nq,
                                         hh * hd,
@@ -1275,7 +1275,7 @@ impl Model {
                                     crate::kernels::softmax_inplace(&mut scores8[lo..=hi]);
                                 }
                                 unsafe {
-                                    crate::kernels::avx2::attn_values_8q(
+                                    crate::kernels::avx2::attn_values_8q_v2(
                                         cache.v.as_ptr().add(kbase),
                                         cap,
                                         sliding,
@@ -1391,7 +1391,7 @@ impl Model {
                                         let kvh = hh / nrep;
                                         let kbase = kvh * cap * hd;
                                         unsafe {
-                                            crate::kernels::avx2::attn_scores_8q(
+                                            crate::kernels::avx2::attn_scores_8q_v2(
                                                 q.as_ptr().add(tb * nq),
                                                 nq,
                                                 hh * hd,
@@ -1413,7 +1413,7 @@ impl Model {
                                             crate::kernels::softmax_inplace(&mut scores8[lo..=hi]);
                                         }
                                         unsafe {
-                                            crate::kernels::avx2::attn_values_8q(
+                                            crate::kernels::avx2::attn_values_8q_v2(
                                                 cache.v.as_ptr().add(kbase),
                                                 cap,
                                                 sliding,
