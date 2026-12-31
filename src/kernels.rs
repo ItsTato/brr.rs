@@ -2716,16 +2716,38 @@ impl Mat {
     /// element's ascending-k FMA sequence identical to the 6x16 kernel
     /// (only the visit order of independent output tiles moves), so
     /// results are bit-identical. `BRR_F32_RB` / `BRR_F32_KC` /
-    /// `BRR_F32_NC` override the tiles; `BRR_F32_SCHED=0` forces static
-    /// tasks, any other value forces dynamic fetching.
+    /// `BRR_F32_NC` override the tiles. Wave-4 Q6_K baked rules
+    /// (t<=1024: ffn_down KC=1024/NC=512 at <=4 threads, square
+    /// RB=192/KC=512, attn_v KC=512/NC=64) take precedence over the
+    /// cols rule; `BRR_F32_SCHED` selects static (0), stride (1) or
+    /// LPT (2) assignment, unset uses dynamic fetching for
+    /// cols<=2048 non-baked shapes and static ranges otherwise.
     pub fn matmul_f32_prebuilt(&self, x: &[f32], t: usize, y: &mut [f32], pool: &Pool) {
         let panel = self.panel_with_pool(pool).expect("panel built");
         let rows = self.rows;
         let cols = self.cols;
+        // Tile defaults per shape (env BRR_F32_RB/KC/NC override). Only
+        // tile sizes/task assignment vary; every output still accumulates
+        // its k chunks in ascending order, so results are bit-identical.
+        // Wave-4 sweeps: Q6_K baked rules at t<=1024 (ffn_down [2048x7680]
+        // KC=1024/NC=512 gated to <=4 pool threads, square [2048x2048]
+        // RB=192/KC=512, attn_v [512x2048] KC=512/NC=64 for task balance);
+        // otherwise cols<=2048 uses RB=48 (see fn doc).
+        let baked: Option<(usize, usize, usize)> = if matches!(self.data, MatData::Q6K(_)) && t <= 1024 {
+            match (rows, cols) {
+                (2048, 7680) if pool.threads() <= 4 => Some((96, 1024, 512)),
+                (2048, 2048) => Some((192, 512, 256)),
+                (512, 2048) => Some((96, 512, 64)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let (def_rb, def_kc, def_nc) = baked.unwrap_or((if cols <= 2048 { 48 } else { 96 }, 256, 256));
         let rb: usize = std::env::var("BRR_F32_RB")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(if cols <= 2048 { 48 } else { 96 })
+            .unwrap_or(def_rb)
             .max(6);
         // Wide column tiles: one task reuses each x k-chunk across 16 output
         // panels (256 cols) instead of reloading x once per 16-col panel, while
@@ -2733,12 +2755,17 @@ impl Mat {
         let nc: usize = std::env::var("BRR_F32_NC")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(256)
+            .unwrap_or(def_nc)
             .max(16);
-        let kc_blk: usize = std::env::var("BRR_F32_KC").ok().and_then(|v| v.parse().ok()).unwrap_or(256).max(1);
-        let dynamic: bool = match std::env::var("BRR_F32_SCHED") {
-            Ok(v) => v != "0",
-            Err(_) => cols <= 2048,
+        let kc_blk: usize = std::env::var("BRR_F32_KC")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(def_kc)
+            .max(1);
+        let sched_env: Option<usize> = std::env::var("BRR_F32_SCHED").ok().and_then(|v| v.parse().ok());
+        let dynamic: bool = match sched_env {
+            Some(_) => false,
+            None => baked.is_none() && cols <= 2048,
         };
         let row_tiles = t.div_ceil(rb).max(1);
         let col_tiles = rows.div_ceil(nc).max(1);
@@ -2748,6 +2775,35 @@ impl Mat {
         let xaddr = x.as_ptr() as usize;
         let paddr = panel.as_ptr() as usize;
         let counter = std::sync::atomic::AtomicUsize::new(0);
+        // Optional stride/LPT assignment (disjoint tiles, bit-identical):
+        // BRR_F32_SCHED=1 stride, =2 LPT greedy by tile cost (rm*cn).
+        // Unset/0 uses dynamic fetching or static ranges (see above).
+        let mut assignments: Vec<Vec<usize>> = Vec::new();
+        if matches!(sched_env, Some(1) | Some(2)) {
+            assignments = vec![Vec::new(); nt];
+            if sched_env == Some(1) {
+                for task in 0..total {
+                    assignments[task % nt].push(task);
+                }
+            } else {
+                let mut costs: Vec<(usize, usize)> = (0..total)
+                    .map(|task| {
+                        let cp = task / row_tiles;
+                        let rt = task % row_tiles;
+                        let rm = rb.min(t - rt * rb);
+                        let cn = nc.min(rows - cp * nc);
+                        (rm * cn, task)
+                    })
+                    .collect();
+                costs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                let mut loads = vec![0usize; nt];
+                for (cost, task) in costs {
+                    let w = loads.iter().enumerate().min_by_key(|&(_, &l)| l).map(|(i, _)| i).unwrap_or(0);
+                    loads[w] += cost;
+                    assignments[w].push(task);
+                }
+            }
+        }
         pool.run(|idx| {
             if idx >= nt {
                 return;
@@ -2815,7 +2871,11 @@ impl Mat {
                     }
                 }
             };
-            if dynamic {
+            if !assignments.is_empty() {
+                for &task in &assignments[idx] {
+                    do_task(task);
+                }
+            } else if dynamic {
                 loop {
                     let task = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if task >= total {
@@ -6619,6 +6679,43 @@ mod tests {
         assert!(
             y1.iter().zip(y2.iter()).all(|(a, b)| a.to_bits() == b.to_bits()),
             "fused f32 panel vs prebuilt bitwise mismatch"
+        );
+    }
+
+    #[test]
+    fn f32_panel_q6_baked_shape_matches_fused_bitwise() {
+        if !has_avx2() {
+            return;
+        }
+        // Exercises the wave-4 baked Q6 tile defaults for [512x2048]
+        // (NC=64/KC=512) at t=300 (RB=96 tiles + 12-row tail): the
+        // resident-panel result must stay bit-identical to the fused
+        // per-call panel path.
+        let (rows, cols, t) = (512usize, 2048usize, 300usize);
+        let nblk = cols / QK_K;
+        let mut s = 0x1234_5678u64;
+        let mut raw = vec![0u8; rows * nblk * Q6_K_BLOCK_BYTES];
+        for b in raw.iter_mut() {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (s >> 33) as u8;
+        }
+        for blk in 0..rows * nblk {
+            raw[blk * Q6_K_BLOCK_BYTES + 208..blk * Q6_K_BLOCK_BYTES + 210].copy_from_slice(&0x3800u16.to_le_bytes());
+        }
+        let mat = Mat::from_q6k_raw(rows, cols, &raw);
+        let mut x = vec![0f32; t * cols];
+        for v in x.iter_mut() {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *v = ((s >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0;
+        }
+        let pool = Pool::new(4);
+        let mut y1 = vec![0f32; t * rows];
+        let mut y2 = vec![0f32; t * rows];
+        mat.matmul_f32_panel(&x, t, &mut y1, &pool);
+        mat.matmul_f32_prebuilt(&x, t, &mut y2, &pool);
+        assert!(
+            y1.iter().zip(y2.iter()).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "Q6 baked-shape prebuilt vs fused bitwise mismatch"
         );
     }
 
