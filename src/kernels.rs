@@ -2263,7 +2263,12 @@ impl Mat {
             // amortizes already at t=512; Q4 int8 GEMM is fast, so the
             // resident panel only wins within a single prefill at t>=2048
             // (below that the per-call dequant panel path is used).
-            MatData::Q6K(_) => 512,
+            // Q6 uses the same f32-panel math from t>=256 (f32_gemm_enabled);
+            // at t>=256 the resident panel is bit-identical to the per-call
+            // fused dequant panel but reuses it across token/chunk calls
+            // (e.g. serve's 256-token prefill chunks) without re-streaming
+            // activations per 16-row panel.
+            MatData::Q6K(_) => 256,
             _ => 2048,
         }
     }
@@ -4204,14 +4209,15 @@ pub mod avx2 {
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn dot_q6k_row_q8_8t(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 8]) {
         if t0 % 8 == 0 {
-            dot_q6k_row_q8_8t_impl::<true>(row, xq, t0, out)
+            dot_q6k_row_q8_nt_impl_v2::<8, true>(row, xq, t0, out)
         } else {
-            dot_q6k_row_q8_8t_impl::<false>(row, xq, t0, out)
+            dot_q6k_row_q8_nt_impl_v2::<8, false>(row, xq, t0, out)
         }
     }
 
+    #[cfg(test)]
     #[target_feature(enable = "avx2,fma")]
-    unsafe fn dot_q6k_row_q8_8t_impl<const ALIGNED: bool>(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 8]) {
+    pub unsafe fn dot_q6k_row_q8_8t_impl_legacy<const ALIGNED: bool>(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 8]) {
         let nblk = row.len() / Q6_K_BLOCK_BYTES;
         let tpad = xq.tpad;
         let m0f = _mm256_set1_epi8(0x0f);
@@ -4347,14 +4353,15 @@ pub mod avx2 {
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn dot_q6k_row_q8_nt<const NT: usize>(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 8]) {
         if t0 % 8 == 0 {
-            dot_q6k_row_q8_nt_impl::<NT, true>(row, xq, t0, out)
+            dot_q6k_row_q8_nt_impl_v2::<NT, true>(row, xq, t0, out)
         } else {
-            dot_q6k_row_q8_nt_impl::<NT, false>(row, xq, t0, out)
+            dot_q6k_row_q8_nt_impl_v2::<NT, false>(row, xq, t0, out)
         }
     }
 
+    #[cfg(test)]
     #[target_feature(enable = "avx2,fma")]
-    unsafe fn dot_q6k_row_q8_nt_impl<const NT: usize, const ALIGNED: bool>(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 8]) {
+    pub unsafe fn dot_q6k_row_q8_nt_impl_legacy<const NT: usize, const ALIGNED: bool>(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 8]) {
         debug_assert!((1..=7).contains(&NT));
         let nblk = row.len() / Q6_K_BLOCK_BYTES;
         let tpad = xq.tpad;
@@ -4446,6 +4453,104 @@ pub mod avx2 {
                         _mm_set1_ps(*comb.get_unchecked(56 + k)),
                         1,
                     );
+                    *a = _mm256_fmadd_ps(p4, sv4, *a);
+                }
+            }
+        }
+        let mut mn = [0f32; 8];
+        _mm256_storeu_ps(mn.as_mut_ptr(), minv);
+        for k in 0..NT {
+            out[k] = hsum256(*acc.get_unchecked(k)) + mn[k];
+        }
+    }
+
+    /// Optimized multi-token Q6_K row dot (bit-identical to the legacy
+    /// `_legacy` kernels above). Per half-block it converts the 8 signed scale
+    /// bytes straight to an f32 vector, broadcasts each token's 8 group scales
+    /// from row-major `s16` (one vector mul + one `vpermps` per group-pair)
+    /// instead of materializing a 64-float per-token comb scratch array on the
+    /// stack, and hoists the token-tile base pointer out of the K loop.
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn dot_q6k_row_q8_nt_impl_v2<const NT: usize, const ALIGNED: bool>(row: &[u8], xq: &XQuant, t0: usize, out: &mut [f32; 8]) {
+        debug_assert!((1..=8).contains(&NT));
+        let nblk = row.len() / Q6_K_BLOCK_BYTES;
+        let tpad = xq.tpad;
+        let ng = xq.ng16;
+        let m0f = _mm256_set1_epi8(0x0f);
+        let m3 = _mm256_set1_epi8(0x03);
+        let ones16 = _mm256_set1_epi16(1);
+        let idx1 = _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1);
+        let idx2 = _mm256_setr_epi32(2, 2, 2, 2, 3, 3, 3, 3);
+        let idx3 = _mm256_setr_epi32(4, 4, 4, 4, 5, 5, 5, 5);
+        let idx4 = _mm256_setr_epi32(6, 6, 6, 6, 7, 7, 7, 7);
+        let mut acc = [_mm256_setzero_ps(); 8];
+        let mut minv = _mm256_setzero_ps();
+        let xq_base = xq.q16_gm.as_ptr();
+        debug_assert!(!xq.q16_gm.is_empty(), "multi-token kernels require t>1 XQuant");
+        let ngb = nblk * 2;
+        let sum_g = xq.sum16_g.as_ptr();
+        let s16 = xq.s16.as_ptr();
+        let tile_base = xq_base.add((t0 >> 3) * ngb * 8 * 128);
+        let mut boff = 0usize;
+        for b in 0..nblk {
+            let block = row.as_ptr().add(boff);
+            boff += Q6_K_BLOCK_BYTES;
+            let d = read_f16(std::slice::from_raw_parts(block.add(208), 2));
+            let sc = block.add(192);
+            for half in 0..2 {
+                let gblock = b * 2 + half;
+                let gbase = gblock * 8;
+                let sc8 = _mm_loadl_epi64(sc.add(half * 8) as *const __m128i);
+                let dsc8 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(sc8)), _mm256_set1_ps(d));
+                let mut dsc = [0f32; 8];
+                _mm256_storeu_ps(dsc.as_mut_ptr(), dsc8);
+                for gg in 0..8 {
+                    let g = gbase + gg;
+                    let xsum8 = _mm256_loadu_ps(sum_g.add(g * tpad + t0));
+                    minv = _mm256_fnmadd_ps(_mm256_set1_ps(32.0 * dsc[gg]), xsum8, minv);
+                }
+                let ql = block.add(half * 64);
+                let qh = block.add(128 + half * 32);
+                let ql0 = _mm256_loadu_si256(ql as *const __m256i);
+                let ql1 = _mm256_loadu_si256(ql.add(32) as *const __m256i);
+                let qhb = _mm256_loadu_si256(qh as *const __m256i);
+                let q1 = _mm256_or_si256(_mm256_and_si256(ql0, m0f), _mm256_slli_epi16(_mm256_and_si256(qhb, m3), 4));
+                let q2 = _mm256_or_si256(
+                    _mm256_and_si256(ql1, m0f),
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhb, 2), m3), 4),
+                );
+                let q3 = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16(ql0, 4), m0f),
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhb, 4), m3), 4),
+                );
+                let q4 = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16(ql1, 4), m0f),
+                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhb, 6), m3), 4),
+                );
+                for k in 0..NT {
+                    let abase = if ALIGNED {
+                        tile_base.add((gblock * 8 + k) * 128)
+                    } else {
+                        let tk = t0 + k;
+                        xq_base.add((((tk >> 3) * ngb + gblock) * 8 + (tk & 7)) * 128)
+                    };
+                    let c8 = _mm256_mul_ps(_mm256_loadu_ps(s16.add((t0 + k) * ng + gbase)), dsc8);
+                    let a = acc.get_unchecked_mut(k);
+                    let x1 = _mm256_loadu_si256(abase as *const __m256i);
+                    let p1 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q1, x1), ones16));
+                    let sv1 = _mm256_permutevar8x32_ps(c8, idx1);
+                    *a = _mm256_fmadd_ps(p1, sv1, *a);
+                    let x2 = _mm256_loadu_si256(abase.add(32) as *const __m256i);
+                    let p2 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q2, x2), ones16));
+                    let sv2 = _mm256_permutevar8x32_ps(c8, idx2);
+                    *a = _mm256_fmadd_ps(p2, sv2, *a);
+                    let x3 = _mm256_loadu_si256(abase.add(64) as *const __m256i);
+                    let p3 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q3, x3), ones16));
+                    let sv3 = _mm256_permutevar8x32_ps(c8, idx3);
+                    *a = _mm256_fmadd_ps(p3, sv3, *a);
+                    let x4 = _mm256_loadu_si256(abase.add(96) as *const __m256i);
+                    let p4 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(q4, x4), ones16));
+                    let sv4 = _mm256_permutevar8x32_ps(c8, idx4);
                     *a = _mm256_fmadd_ps(p4, sv4, *a);
                 }
             }
@@ -4883,8 +4988,79 @@ mod tests {
         assert!(maxdiff <= 1e-3 + 1e-4 * maxref, "q6k 8t maxdiff {maxdiff} vs maxref {maxref}");
     }
 
-
-
+    #[test]
+    fn q6k_nt_v2_bit_exact_vs_legacy() {
+        if !has_avx2() {
+            return;
+        }
+        let mut s = 0xfeedfaceu64;
+        let cols = 1024usize;
+        let nblk = cols / QK_K;
+        let mut row = vec![0u8; nblk * Q6_K_BLOCK_BYTES];
+        for b in row.iter_mut() {
+            *b = (lcg(&mut s) & 0xff) as u8;
+        }
+        for blk in 0..nblk {
+            // varied finite f16 scales (0x3800=0.5, 0x3c00=1.0, 0x3400=0.25, 0x2000~2^-15).
+            let d: u16 = [0x3800u16, 0x3c00, 0x3400, 0x2000][blk % 4];
+            row[blk * Q6_K_BLOCK_BYTES + 208..blk * Q6_K_BLOCK_BYTES + 210].copy_from_slice(&d.to_le_bytes());
+        }
+        let t = 17usize;
+        let mut x = vec![0f32; t * cols];
+        for v in x.iter_mut() {
+            *v = ((lcg(&mut s) as f32) / (1u64 << 31) as f32) * 2.0 - 1.0;
+        }
+        let xq = XQuant::new(&x, t, cols, false, true);
+        for &t0 in &[0usize, 8, 3, 11] {
+            for nt in 2..=8usize {
+                if t0 + nt > t { continue; }
+                let mut new = [0f32; 8];
+                let mut old = [0f32; 8];
+                unsafe {
+                    match nt {
+                        8 => {
+                            avx2::dot_q6k_row_q8_8t(&row, &xq, t0, &mut new);
+                            if t0 % 8 == 0 { avx2::dot_q6k_row_q8_8t_impl_legacy::<true>(&row, &xq, t0, &mut old); }
+                            else { avx2::dot_q6k_row_q8_8t_impl_legacy::<false>(&row, &xq, t0, &mut old); }
+                        }
+                        7 => {
+                            avx2::dot_q6k_row_q8_nt::<7>(&row, &xq, t0, &mut new);
+                            if t0 % 8 == 0 { avx2::dot_q6k_row_q8_nt_impl_legacy::<7, true>(&row, &xq, t0, &mut old); }
+                            else { avx2::dot_q6k_row_q8_nt_impl_legacy::<7, false>(&row, &xq, t0, &mut old); }
+                        }
+                        6 => {
+                            avx2::dot_q6k_row_q8_nt::<6>(&row, &xq, t0, &mut new);
+                            if t0 % 8 == 0 { avx2::dot_q6k_row_q8_nt_impl_legacy::<6, true>(&row, &xq, t0, &mut old); }
+                            else { avx2::dot_q6k_row_q8_nt_impl_legacy::<6, false>(&row, &xq, t0, &mut old); }
+                        }
+                        5 => {
+                            avx2::dot_q6k_row_q8_nt::<5>(&row, &xq, t0, &mut new);
+                            if t0 % 8 == 0 { avx2::dot_q6k_row_q8_nt_impl_legacy::<5, true>(&row, &xq, t0, &mut old); }
+                            else { avx2::dot_q6k_row_q8_nt_impl_legacy::<5, false>(&row, &xq, t0, &mut old); }
+                        }
+                        4 => {
+                            avx2::dot_q6k_row_q8_nt::<4>(&row, &xq, t0, &mut new);
+                            if t0 % 8 == 0 { avx2::dot_q6k_row_q8_nt_impl_legacy::<4, true>(&row, &xq, t0, &mut old); }
+                            else { avx2::dot_q6k_row_q8_nt_impl_legacy::<4, false>(&row, &xq, t0, &mut old); }
+                        }
+                        3 => {
+                            avx2::dot_q6k_row_q8_nt::<3>(&row, &xq, t0, &mut new);
+                            if t0 % 8 == 0 { avx2::dot_q6k_row_q8_nt_impl_legacy::<3, true>(&row, &xq, t0, &mut old); }
+                            else { avx2::dot_q6k_row_q8_nt_impl_legacy::<3, false>(&row, &xq, t0, &mut old); }
+                        }
+                        _ => {
+                            avx2::dot_q6k_row_q8_nt::<2>(&row, &xq, t0, &mut new);
+                            if t0 % 8 == 0 { avx2::dot_q6k_row_q8_nt_impl_legacy::<2, true>(&row, &xq, t0, &mut old); }
+                            else { avx2::dot_q6k_row_q8_nt_impl_legacy::<2, false>(&row, &xq, t0, &mut old); }
+                        }
+                    }
+                }
+                for k in 0..nt {
+                    assert_eq!(new[k].to_bits(), old[k].to_bits(), "t0={t0} nt={nt} k={k}: new={} old={}", new[k], old[k]);
+                }
+            }
+        }
+    }
 
     #[test]
     fn w6_gemm_matches_row_kernel() {
