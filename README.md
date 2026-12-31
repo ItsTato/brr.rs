@@ -66,20 +66,22 @@ Environment: `BRR_HEAD_FP=1` keeps the tied LM head in Q6_K instead of requantiz
 
 Recommended defaults: threads default to the physical core count (4 on this 4-core/8-thread laptop). SMT/8 logical threads consistently regress LM prefill/decode and vision encode (~5-18% slower), so all 8 logical threads are used only where they genuinely help: the one-time LM-head Q6_K->Q4_K requantization, parallel vision tensor loading, parallel GGUF read/repack, and overlapping model loading with vision encoding for image requests. Use greedy or the model-card sampler (`temp 0.1, top-k 50, top-p 1.0, min-p 0, repeat-penalty 1.1`).
 
-## Performance on Laptop Che (measured)
+## Performance (dev machine)
 
-Machine: Intel i5-10310U (4 cores / 8 threads, Comet Lake, AVX2/FMA/F16C, no AVX-512/VNNI), 14 GB RAM, Ubuntu, CPU governor `powersave`. Ollama 0.40.21 `lfm3-vl:2b` runner (`llama.cpp`, 4 threads, 128k ctx, f16 KV) as reference. Interleaved runs in the same window via [`scripts/fair_bench.py`](scripts/fair_bench.py); unique nonce prompts so Ollama's prompt cache cannot hide prefill; greedy (`temp 0`, `repeat_penalty=1.0`, `think=false`, 64 generated tokens); `brr` with 4 threads.
+Machine: Intel i5-10310U (4 cores / 8 threads, Comet Lake, AVX2/FMA/F16C, no AVX-512/VNNI), 14 GB RAM, Ubuntu; governor `performance`. Ollama 0.40.21 `lfm3-vl:2b` runner (`llama.cpp`, 4 threads, 128k ctx, f16 KV) as reference. Interleaved runs in the same window via [`scripts/fair_bench.py`](scripts/fair_bench.py); unique nonce prompts so Ollama's prompt cache cannot hide prefill; greedy (`temp 0`, `repeat_penalty=1.0`, `think=false`, 64 generated tokens); `brr` with 4 threads. Thermal state moves absolute tok/s by ±30%; use the interleaved same-window deltas.
 
-| Workload | Ollama (2 rounds) | brr (2 rounds) |
+Final interleaved results vs Ollama (3 rounds, 2026-12-31):
+
+| Workload | Ollama | brr |
 |---|---|---|
-| Short prompt (~27 tok) prefill | 81.2 / 63.1 tok/s | 52.7 / 51.1 tok/s |
-| Short prompt decode | 16.39 / 15.95 tok/s | **16.79 / 16.68 tok/s** |
-| Long prompt (718 vs 512 tok) prefill | **70.2 / 70.2 tok/s** | 49.7 / 49.3 tok/s |
-| Long prompt decode | n/a (1 token measured) | **16.24 / 16.27 tok/s** |
+| Short prompt (~27–29 tok) prefill | 53.4–61.6 tok/s (median 61.1) | 57.9–59.4 tok/s (median 58.9; brr wins round 0, within thermal noise) |
+| Short prompt decode | 16.03–16.19 tok/s (median 16.17) | **17.02–17.09 tok/s (median 17.07)** |
+| Long prompt (718 vs 512 tok) prefill | 69.7–70.9 tok/s (median 70.9) | **101.7–102.2 tok/s (median 102.0, +45%)** |
+| Long prompt decode | n/a (1 token measured) | **16.74–16.83 tok/s** |
 
-Re-measured 2026-12-30 (same `fair_bench.py`, governor `performance`): brr still trails Ollama on prefill (~30% at long prompt: effective ~172 vs ~244 GFLOP/s — llama.cpp's repacked Q4 GEMM path is ahead of our Q4/Q6 int8 kernels there), while matching/slightly beating it on decode.
+Standalone interleaved A/B vs base `b3e69e6` (`brr bench`, 4 threads, medians): steady 512-token prefill **66.6 → 110.7 tok/s (+66%)**, cold first 512 prefill **60.9 → 98.6 tok/s (+62%)**, cold 128 prefill **49.9 → 74.2 tok/s (+49%)**, cold 27/32/64/192 prefill **+13.9% / +7.6% / +21.6% / +56%**, 512-ctx decode **16.36 → 16.71 tok/s (+2.1%)**; cold 512 wall **10.9 → 7.4 s**, cold 128 wall **6.8 → 6.0 s**. Exact dense single-stream decode remains bounded by the 17–19 GB/s DRAM ceiling (~16–17 tok/s); the large end-to-end multipliers are prefill, exact-verified speculative decoding (`--lookup`/`--draft`, up to ~30–37 tok/s on repetitive/counting prompts) and batched `serve` (~3.7× Ollama aggregate).
 
-Our standalone best-case runs (higher CPU clock) reached **~63 tok/s prefill on 512 tokens** and **~15–16.5 tok/s decode**; the 300-image-token cat image ran at **~67 tok/s** LLM prefill (vision encode + load + prefill + answer ≈ 8.0 s total with cold caches, answer correct: two tabby cats sleeping on a pink blanket plus two remote controls).
+Historical optimization passes below are kept as a measurement log; the final integrated state is summarized in **Mega-swarm wave 2 final state** and **Validation**.
 
 ### Thread / iGPU / algorithmic pass (2026-12-30, later)
 
@@ -144,7 +146,7 @@ Twelve parallel agents (six on Muse Ember 1.1 via Pi, six on OpenCode) plus foll
 
 ## Validation
 
-- `cargo test --release --lib` on Laptop Che: **145 passed, 0 failed, 2 ignored** (the two `vision::bench_*` benches). Includes tokenizer reference vectors, chat-template byte parity, sampler parity tests, image codec/resize tests, vision golden activations, quant/kernel checks, blocked-attention and fused-kernel differential tests, and DSpark unit tests.
+- `cargo test --release --lib` on the dev machine: **145 passed, 0 failed, 2 ignored** (the two `vision::bench_*` benches). Includes tokenizer reference vectors, chat-template byte parity, sampler parity tests, image codec/resize tests, vision golden activations, quant/kernel checks, blocked-attention and fused-kernel differential tests, and DSpark unit tests.
 - Greedy text outputs match the Ollama oracle exactly on the tested prompts (e.g. `What is the capital of France?` → `The capital of France is Paris.` with the same token ids), and with `--think` the model produces a reasoning trace and a parsed answer.
 - Vision: `validation/images/shapes.png` → `4`; `chart_sales.png` and `validation/images/cat_couch.png` (PNG copy of the COCO cats JPEG) produce correct descriptions. See `validation/README.md` and `notes/vision_notes.md`.
 - Developer checks: `src/bin/selftest.rs` (K4 header vector decode vs scalar, Q4/Q6 dot vs exact f32), `src/bin/kbench.rs` (kernel throughput), `src/bin/probe.rs` (token-id prompts + profile breakdown).
@@ -154,17 +156,18 @@ Twelve parallel agents (six on Muse Ember 1.1 via Pi, six on OpenCode) plus foll
 ```
 src/gguf.rs      GGUF v3 parser
 src/quant.rs     f16/f32, Q4_K repack + f32→Q4_K quantizer, Q6_K dequant
-src/kernels.rs   Mat storage, int8 activation quantization, AVX2 kernels, cache-blocked GEMM, fast SiLU, THP hints
-src/pool.rs      persistent fork-join thread pool (spin-then-sleep) + physical-core detection
+src/kernels.rs   Mat storage, int8 activation quantization, repacked Q4/Q6 GEMM, f32 panel GEMM, fast SiLU, aligned THP buffers
+src/pool.rs      persistent lock-free-spinner fork-join thread pool + physical-core detection
 src/opencl.rs    optional runtime-loaded OpenCL vision-GEMM offload (off by default at >=3 threads)
 src/draft.rs     DSpark drafter for speculative decoding (--draft)
-src/model.rs     LFM3 backbone, KV/SWA cache, short-conv state, forward pass, profiling hooks
+src/lookup.rs    incremental 3-gram index for prompt-lookup speculative drafting
+src/model.rs     LFM3 backbone, KV/SWA cache, short-conv state, forward/batch pass, prefix snapshots, profiling hooks
 src/vision.rs    vision encoder + projector (self-contained mmproj loader)
 src/image.rs     PNG/PPM/BMP decoders, smart resize, bicubic resize, patchify, positions
 src/tokenizer.rs byte-level BPE tokenizer with embedded Unicode 16 tables
 src/chat.rs      Jinja chat-template port
-src/sampler.rs   sampler + RNG
-src/main.rs      CLI: run / bench / info
+src/sampler.rs   sampler + RNG + exact greedy penalty verification
+src/main.rs      CLI: run / bench / bench-batch / serve / info
 notes/           performance roofline, DSpark plan, vision and oracle notes
 validation/      prompts, images, oracle capture script
 scripts/         fair_bench.py (interleaved Ollama vs brr benchmark)
@@ -172,8 +175,8 @@ scripts/         fair_bench.py (interleaved Ollama vs brr benchmark)
 
 ## Limitations
 
-- Fast path needs AVX2+FMA+F16C (Haswell or newer); scalar fallback is correct but slow. Only Linux THP hinting is implemented (optional).
-- Single sequence at a time (no batching, no continuous batching, no server API).
+- Fast path needs AVX2+FMA+F16C (Haswell or newer); scalar fallback is correct but slow. Aligned huge-page allocation is Linux-only; other platforms fall back to `Vec`.
+- `brr serve` exposes the raw `POST /completion` endpoint (non-streaming; no OpenAI-compatible chat endpoint) and batches up to `--seqs` concurrent sequences.
 - JPEG/GIF/WebP decoding requires an external ImageMagick `magick`/`convert` (PNG/PPM/BMP are built in).
-- Text and vision prefill are optimized for correctness first; Q6_K multi-token FFN-down and a register-tiled multi-row Q4_K GEMM remain the main performance opportunities.
+- Exact dense single-stream decode is DRAM-bandwidth-bound (~16–17 tok/s on this machine); `BRR_W6=1` enables an optional faster Q6_K multi-token GEMM whose summation regrouping can flip near-tie greedy/sampled trajectories, so it is off by default to preserve exact output parity.
 - The LM head is requantized to Q4_K by default; pass `BRR_HEAD_FP=1` for the original Q6_K head (slightly slower, bit-closer to the GGUF weights).
