@@ -1262,10 +1262,115 @@ unsafe fn tile_8x1_q6e(w: &W6E, xq: &XQuant, y: *mut f32, wt: usize, tok: usize)
     }
 }
 
+/// Half of `tile_8x2_q6e`: the four 4-wide k-chunks (`l = OFF*4..OFF*4+4`)
+/// belonging to one 16-wide group per (block, half, sub-chunk), for two
+/// tokens at once. `OFF = 0` also accumulates the -32 min term for *both*
+/// groups of each sub-chunk in the original (block, half, sub-chunk, gg)
+/// order (reusing the just-loaded scale vector for gg=0), so the min
+/// accumulator sequence is exactly `tile_8x1_q6e`'s. Each `acc[tok*4+lsub]`
+/// sees its fmadds in (block, half, sub-chunk) order, as in `tile_8x1_q6e`.
+#[inline(always)]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn q6e_8x2_half<const OFF: usize, const DO_MIN: bool>(
+    w: &W6E,
+    wt: usize,
+    q_tok: &[*const i8; 2],
+    s_tok: &[*const f32; 2],
+    sum_tok: &[*const f32; 2],
+    ones16: __m256i,
+    c32: __m256,
+) -> ([__m256; 8], [__m256; 2]) {
+    let nb = w.nb;
+    let a_wt = w.a.as_ptr().add(wt * nb * 2048);
+    let dsc_wt = w.dsc.as_ptr().add(wt * nb * 128);
+    let mut acc = [_mm256_setzero_ps(); 8];
+    let mut minacc = [_mm256_setzero_ps(); 2];
+    for b in 0..nb {
+        for h in 0..2 {
+            for c in 0..4 {
+                let g0 = b * 16 + h * 8 + c * 2;
+                let gv = g0 + OFF;
+                let dscv = _mm256_loadu_ps(dsc_wt.add(gv * 8));
+                let sv0 = _mm256_mul_ps(dscv, _mm256_set1_ps(*s_tok[0].add(gv)));
+                let sv1 = _mm256_mul_ps(dscv, _mm256_set1_ps(*s_tok[1].add(gv)));
+                for lsub in 0..4usize {
+                    let m = c * 8 + OFF * 4 + lsub;
+                    let wv = _mm256_loadu_si256(a_wt.add((b * 2 + h) * 1024 + m * 32) as *const __m256i);
+                    let kpos = b * 256 + h * 128 + m * 4;
+                    let act0 = std::ptr::read_unaligned(q_tok[0].add(kpos) as *const u32);
+                    let p0 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(wv, _mm256_set1_epi32(act0 as i32)), ones16));
+                    acc[lsub] = _mm256_fmadd_ps(p0, sv0, acc[lsub]);
+                    let act1 = std::ptr::read_unaligned(q_tok[1].add(kpos) as *const u32);
+                    let p1 = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(wv, _mm256_set1_epi32(act1 as i32)), ones16));
+                    acc[4 + lsub] = _mm256_fmadd_ps(p1, sv1, acc[4 + lsub]);
+                }
+                if DO_MIN {
+                    let wc0 = _mm256_mul_ps(dscv, c32);
+                    minacc[0] = _mm256_fnmadd_ps(wc0, _mm256_set1_ps(*sum_tok[0].add(g0)), minacc[0]);
+                    minacc[1] = _mm256_fnmadd_ps(wc0, _mm256_set1_ps(*sum_tok[1].add(g0)), minacc[1]);
+                    let wc1 = _mm256_mul_ps(_mm256_loadu_ps(dsc_wt.add((g0 + 1) * 8)), c32);
+                    minacc[0] = _mm256_fnmadd_ps(wc1, _mm256_set1_ps(*sum_tok[0].add(g0 + 1)), minacc[0]);
+                    minacc[1] = _mm256_fnmadd_ps(wc1, _mm256_set1_ps(*sum_tok[1].add(g0 + 1)), minacc[1]);
+                }
+            }
+        }
+    }
+    (acc, minacc)
+}
+
+/// Two-token counterpart of `tile_8x1_q6e`: computes the same 8-row tile for
+/// tokens `tok` and `tok + 1`, loading each repacked weight vector (and each
+/// per-group scale vector) once for both tokens. Per-output arithmetic is
+/// unchanged: the same i32 partials feed the same scale products `dsc * xs`
+/// into the same accumulator lanes in the same (block, half, sub-chunk)
+/// order, the min term accumulates in the same group order, and the final
+/// reduction uses the same tree as `hsum256`. Only the loop nesting differs
+/// (four accumulator lanes per token live at a time, in two passes), so all
+/// fmadd sequences, and therefore every output bit, match `tile_8x1_q6e`.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn tile_8x2_q6e(w: &W6E, xq: &XQuant, y: *mut f32, wt: usize, tok: usize) {
+    let rows = w.rows;
+    let cols = w.cols;
+    let ng16 = cols / 16;
+    let ones16 = _mm256_set1_epi16(1);
+    let c32 = _mm256_set1_ps(32.0);
+    let q_tok = [xq.q16.as_ptr().add(tok * cols), xq.q16.as_ptr().add((tok + 1) * cols)];
+    let s_tok = [xq.s16.as_ptr().add(tok * ng16), xq.s16.as_ptr().add((tok + 1) * ng16)];
+    let sum_tok = [xq.sum16.as_ptr().add(tok * ng16), xq.sum16.as_ptr().add((tok + 1) * ng16)];
+    let mut tmp = [[0f32; 64]; 2];
+    let mut mn = [[0f32; 8]; 2];
+    let (acc0, minacc) = q6e_8x2_half::<0, true>(w, wt, &q_tok, &s_tok, &sum_tok, ones16, c32);
+    _mm256_storeu_ps(mn[0].as_mut_ptr(), minacc[0]);
+    _mm256_storeu_ps(mn[1].as_mut_ptr(), minacc[1]);
+    for lsub in 0..4 {
+        _mm256_storeu_ps(tmp[0].as_mut_ptr().add(lsub * 8), acc0[lsub]);
+        _mm256_storeu_ps(tmp[1].as_mut_ptr().add(lsub * 8), acc0[4 + lsub]);
+    }
+    let (acc1, _) = q6e_8x2_half::<1, false>(w, wt, &q_tok, &s_tok, &sum_tok, ones16, c32);
+    for lsub in 0..4 {
+        _mm256_storeu_ps(tmp[0].as_mut_ptr().add((4 + lsub) * 8), acc1[lsub]);
+        _mm256_storeu_ps(tmp[1].as_mut_ptr().add((4 + lsub) * 8), acc1[4 + lsub]);
+    }
+    for ti in 0..2 {
+        let tref = &tmp[ti];
+        for r in 0..8 {
+            // Same tree as avx2::hsum256: ((a0+a4)+(a1+a5)) + ((a2+a6)+(a3+a7)).
+            let t01 = tref[r] + tref[32 + r];
+            let t11 = tref[8 + r] + tref[40 + r];
+            let t21 = tref[16 + r] + tref[48 + r];
+            let t31 = tref[24 + r] + tref[56 + r];
+            let total = (t01 + t11) + (t21 + t31);
+            *y.add((tok + ti) * rows + wt * 8 + r) = total + mn[ti][r];
+        }
+    }
+}
+
 /// Batched bit-exact repacked Q6_K GEMM (see `tile_8x1_q6e`). Processes
 /// exactly `t` tokens (t % 4 == 0) with `xq` built by
 /// `XQuant::new_no_actb_par(.., need16=true)` on the same token slice.
 /// Outputs are bit-identical to the generic multi-token int8 rows path.
+/// `BRR_Q6E_1TOK=1` selects the one-token tile (measurement control).
 #[target_feature(enable = "avx2,fma,f16c")]
 pub unsafe fn matmul_q6k_exact(pool: &Pool, w: &W6E, xq: &XQuant, t: usize, y: &mut [f32]) {
     debug_assert_eq!(t % 4, 0);
@@ -1273,6 +1378,7 @@ pub unsafe fn matmul_q6k_exact(pool: &Pool, w: &W6E, xq: &XQuant, t: usize, y: &
     let yaddr = y.as_mut_ptr() as usize;
     let waddr = w as *const W6E as usize;
     let xaddr = xq as *const XQuant as usize;
+    let one_tok = std::env::var_os("BRR_Q6E_1TOK").is_some();
     pool.run(|idx| {
         if idx >= nt { return; }
         let (w0, w1) = split_range(w.nwt, nt, idx);
@@ -1284,8 +1390,13 @@ pub unsafe fn matmul_q6k_exact(pool: &Pool, w: &W6E, xq: &XQuant, t: usize, y: &
             let pend = (pstart + 8).min(w1);
             for tt in 0..(t / 4) {
                 for wt in pstart..pend {
-                    for tok in 0..4 {
-                        tile_8x1_q6e(w, xq, yp, wt, tt * 4 + tok);
+                    if one_tok {
+                        for tok in 0..4 {
+                            tile_8x1_q6e(w, xq, yp, wt, tt * 4 + tok);
+                        }
+                    } else {
+                        tile_8x2_q6e(w, xq, yp, wt, tt * 4);
+                        tile_8x2_q6e(w, xq, yp, wt, tt * 4 + 2);
                     }
                 }
             }
@@ -6165,7 +6276,7 @@ mod tests {
         let mat = Mat::from_q6k_raw(rows, cols, &raw);
         let pool = Pool::new(4);
         let w6e = mat.q6e().expect("bit-exact Q6 repack available");
-        for &t in &[4usize, 8, 12, 16, 20] {
+        for &t in &[4usize, 8, 12, 16, 20, 24] {
             let mut x = vec![0f32; t * cols];
             for v in x.iter_mut() {
                 *v = ((lcg(&mut s) as f32) / (1u64 << 31) as f32) * 2.0 - 1.0;
@@ -6206,6 +6317,25 @@ mod tests {
                     want[i].to_bits(),
                     "q6_exact bits t={t} i={i} got {} want {}",
                     y[i], want[i]
+                );
+            }
+            // Same bits when driving the two-token tile directly (token
+            // pairs (0,1), (2,3), ... over every 8-row tile), independent
+            // of the dispatch/panel loop in `matmul_q6k_exact`.
+            let mut y2 = vec![0f32; t * rows];
+            for wt in 0..rows / 8 {
+                let mut tok = 0usize;
+                while tok < t {
+                    unsafe { tile_8x2_q6e(w6e, &xq, y2.as_mut_ptr(), wt, tok) };
+                    tok += 2;
+                }
+            }
+            for i in 0..t * rows {
+                assert_eq!(
+                    y2[i].to_bits(),
+                    want[i].to_bits(),
+                    "q6_exact 8x2 bits t={t} i={i} got {} want {}",
+                    y2[i], want[i]
                 );
             }
         }
