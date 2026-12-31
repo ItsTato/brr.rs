@@ -609,3 +609,58 @@ Next steps:
    `p_min` confidence truncation on a few prompts; pick per-mode defaults.
 4. Validate greedy outputs vs baseline and acceptance vs llama.cpp on 2-3 prompts
    (chat, code, copy).
+
+## Wave-4 drafter-loop overhead pass (negative result, reverted)
+
+Profile first (`BRR_DRAFT_PROF=1`, spec mode, 4 threads, counting prompt, baseline
+`brr_finalw3`): one `draft()` pass (n=5) ≈ 45 ms = backbone layers ≈20 ms +
+shared LM head ≈16 ms + Markov chain ≈7 ms (≈1.3 ms/slot: 18 MB Q4_K `markov_w2`
+stream + argmax scan). Markov is ~15% of the draft pass, which is ~40% of a spec
+round, so the whole Markov loop is ~6% of spec decode time; only an exact
+slot-skipping win there can matter.
+
+Tried (then reverted, see measurements): confidence-first early exit in the Markov
+loop. `conf[k]` depends only on `markov_w1[prev]` and the final hidden state, not
+on slot k's bias/argmax, so compute it before the matvec; for `k >= 1` with
+`cf < pmin` the caller (`SpecGen::step`, `take_while(cf >= pmin).max(1)`) always
+truncates that token, so skip its matvec+argmax and break without pushing it.
+Also bundled: `OnceLock`-cached `BRR_W6` (in `matmul_many_rows`) and
+`BRR_DRAFT_PROF` env checks (scrutiny: the only `env::set_var` in `src/` is a
+kernels test setting `BRR_NO_GEMM8X8`; nothing changes these two vars mid-process,
+so caching was safe, but worth only microseconds per pass).
+
+Exactness (verified before reverting): `cargo test --release --lib` 157 passed
+incl. `real_gguf_dspark_smoke` with new assertions that pmin>0 results are exact
+prefixes of the pmin=0 run (tokens and confs bit-equal); end-to-end spec parity
+vs `brr_final6` on count+math × pmin∈{0, 0.5}: `generated_ids` identical and
+`[brr] spec:` rounds/drafted/accepted identical in all 4 cases.
+
+Interleaved same-window A/B vs `brr_finalw3` (4 rounds each, alternating order,
+medians, 4 threads) showed **no consistent win**, so the change was reverted
+rather than shipped as noise:
+
+| prompt | pmin | base tok/s | cand tok/s | Δ |
+|---|---|---|---|---|
+| count | 0 | 30.96 | 31.60 | +2.04% |
+| count | 0.5 | 30.40 | 30.77 | +1.22% |
+| math | 0 | 21.41 | 20.86 | −2.60% |
+| math | 0.5 | 21.30 | 20.69 | −2.87% |
+
+Why so small: the mechanism only fires when the chain breaks at k≥1 — 0/20 rounds
+on counting (confidences stay ≥0.5 within the adaptive draft length), and 5/30
+rounds on math at pmin=0.5 (drafted 90 vs 95). Each firing saves exactly one
+matvec+argmax (~1.3 ms; the baseline already breaks after the truncated slot), so
+the expected decode saving is ≈0.1% where it triggers at all — under the ±2–3%
+same-window noise seen above. At the default pmin=0 it never fires.
+
+Other loop overheads considered and rejected without prototyping, by arithmetic:
+prev-repeat bias caching (counting cycle `20,229,26,...` has no consecutive
+repeats; prose repeats are rarer still — expected hit rate ≈0); lazy per-slot LM
+head after a confidence break (re-streams the ~147 MB head per slot vs once for
+the batched GEMM — loses unless the chain almost always stops at slot 1);
+`inject()`'s `g.to_vec()` copy (≤48 KB/round vs an ~11 MB `fc` stream).
+Fused Markov matvec+argmax remains avoided (measured +6% regression in earlier
+waves). Conclusion: no measurable exact win remains in the Markov-loop overheads;
+the draft pass cost is dominated by the (amortized, batched) backbone+LM-head
+weight streams, and draft-length waste is already handled by the caller's adaptive
+`ds_n` and the existing post-push confidence break.
