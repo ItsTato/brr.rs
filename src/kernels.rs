@@ -1803,6 +1803,27 @@ fn w6_enabled() -> bool {
     std::env::var_os("BRR_W6").is_some() && std::env::var_os("BRR_NO_W6").is_none()
 }
 
+/// Token prefix length eligible for the 8x8 Q4_K GEMM (0 = not eligible).
+/// Always handles multiples of 4 at/above the threshold. Opt-in
+/// `BRR_GEMM8X8_TAIL=1` extends the fast int8 kernel to non-multiple-of-4
+/// token counts (e.g. t=514 long prompts, which otherwise fall back to the
+/// much slower fp32 panel path) by running the 8x8 GEMM on `t & !3` tokens
+/// and the exact-size generic int8 kernels on the 1-3 token remainder.
+fn gemm8x8_tq(t: usize) -> usize {
+    let min_t = gemm8x8_min_t();
+    if t % 4 == 0 {
+        if t >= min_t { t } else { 0 }
+    } else if t >= min_t
+        && std::env::var_os("BRR_GEMM8X8_TAIL").is_some()
+        && std::env::var_os("BRR_NO_GEMM8X8_TAIL").is_none()
+    {
+        let tq = t & !3;
+        if tq >= min_t && tq >= 4 { tq } else { 0 }
+    } else {
+        0
+    }
+}
+
 /// Large-t fp32-panel GEMM gate: enabled for t >= BRR_F32GEMM_MIN_T
 /// (default 256) on Q4/Q6 mats with AVX2, unless BRR_NO_F32GEMM is set.
 fn f32_gemm_enabled(t: usize, quantized: bool) -> bool {
@@ -2609,8 +2630,8 @@ impl Mat {
         }
         // 8x8-repacked int8 GEMM (Q4_K): epi16 accumulation across
         // sub-blocks, activation vectors reused across 8 weight rows.
-        if t >= gemm8x8_min_t()
-            && t % 4 == 0
+        let t8 = gemm8x8_tq(t);
+        if t8 > 0
             && self.rows % 8 == 0
             && self.cols % 256 == 0
             && matches!(self.data, MatData::Q4K(_))
@@ -2618,8 +2639,15 @@ impl Mat {
             && std::env::var_os("BRR_NO_GEMM8X8").is_none()
             && self.w8_with_pool(pool).is_some()
         {
-            let xq = XQuant::new_gemm8x8(x, t, self.cols, pool);
-            unsafe { matmul_q4k_gemm8x8(pool, self.w8_with_pool(pool).unwrap(), &xq.actb, &xq, t, y) };
+            let cols = self.cols;
+            let rows = self.rows;
+            let (x8, xtail) = x.split_at(t8 * cols);
+            let (y8, ytail) = y.split_at_mut(t8 * rows);
+            let xq = XQuant::new_gemm8x8(x8, t8, cols, pool);
+            unsafe { matmul_q4k_gemm8x8(pool, self.w8_with_pool(pool).unwrap(), &xq.actb, &xq, t8, y8) };
+            if t8 < t {
+                self.matmul(xtail, t - t8, ytail, pool);
+            }
             return;
         }
         // Repacked W6 int8 GEMM (Q6_K): 8 rows x 4 tokens, integer dot
@@ -2704,8 +2732,7 @@ impl Mat {
         }
         match &self.data {
             MatData::Q4K(_) => {
-                if t >= gemm8x8_min_t()
-                    && t % 4 == 0
+                if gemm8x8_tq(t) > 0
                     && self.rows % 8 == 0
                     && self.cols % 256 == 0
                     && std::env::var_os("BRR_NO_GEMM8X8").is_none()
@@ -2757,8 +2784,8 @@ impl Mat {
         // Fused multi-matrix 8x8 Q4_K GEMM: share one XQuant + ActB build and
         // one pool region across all eligible matrices (e.g. FFN gate+up,
         // QKV+attention gate). Outputs identical to per-matrix matmul.
-        if t >= gemm8x8_min_t()
-            && t % 4 == 0
+        let t8 = gemm8x8_tq(t);
+        if t8 > 0
             && has_avx2()
             && std::env::var_os("BRR_NO_GEMM8X8").is_none()
         {
@@ -2774,16 +2801,22 @@ impl Mat {
                 }
             }
             if elig.len() >= 2 {
-                let xq = XQuant::new_gemm8x8(x, t, cols, pool);
+                let (x8, xtail) = x.split_at(t8 * cols);
+                let xq = XQuant::new_gemm8x8(x8, t8, cols, pool);
                 let ws: Vec<&W8> = elig.iter().map(|&(_, w)| w).collect();
                 let yaddrs: Vec<usize> = elig.iter().map(|&(mi, _)| ys[mi].as_mut_ptr() as usize).collect();
-                unsafe { matmul_q4k_gemm8x8_multi(pool, &ws, &yaddrs, &xq, t) };
-                let all = elig.len() == mats.len();
+                unsafe { matmul_q4k_gemm8x8_multi(pool, &ws, &yaddrs, &xq, t8) };
+                let all = elig.len() == mats.len() && t8 == t;
                 if all {
                     return;
                 }
                 for (mi, m) in mats.iter().enumerate() {
-                    if !elig.iter().any(|&(ei, _)| ei == mi) {
+                    if elig.iter().any(|&(ei, _)| ei == mi) {
+                        if t8 < t {
+                            let rows = m.rows;
+                            m.matmul(xtail, t - t8, &mut ys[mi][t8 * rows..], pool);
+                        }
+                    } else {
                         m.matmul(x, t, ys[mi], pool);
                     }
                 }
