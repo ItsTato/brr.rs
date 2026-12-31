@@ -255,6 +255,56 @@ fn first8(b: &[u8]) -> u64 {
     u64::from_le_bytes(a)
 }
 
+#[inline]
+fn first8_pair(a: &[u8], b: &[u8]) -> u64 {
+    let mut buf = [0u8; 8];
+    let na = a.len().min(8);
+    buf[..na].copy_from_slice(&a[..na]);
+    if na < 8 {
+        let nb = b.len().min(8 - na);
+        buf[na..na + nb].copy_from_slice(&b[..nb]);
+    }
+    u64::from_le_bytes(buf)
+}
+
+/// `hash_bytes(a ++ b)` without materializing the concatenation (the
+/// 8-byte chunking and the big-endian tail packing match `hash_bytes`
+/// exactly, including a chunk that straddles the `a`/`b` boundary).
+#[inline]
+fn hash_bytes_pair(a: &[u8], b: &[u8]) -> u64 {
+    let total = a.len() + b.len();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (total as u64);
+    let mut pos = 0usize;
+    while pos + 8 <= total {
+        let w = if pos + 8 <= a.len() {
+            u64::from_le_bytes(a[pos..pos + 8].try_into().unwrap())
+        } else if pos >= a.len() {
+            let p = pos - a.len();
+            u64::from_le_bytes(b[p..p + 8].try_into().unwrap())
+        } else {
+            let mut buf = [0u8; 8];
+            let na = a.len() - pos;
+            buf[..na].copy_from_slice(&a[pos..]);
+            buf[na..].copy_from_slice(&b[..8 - na]);
+            u64::from_le_bytes(buf)
+        };
+        h = (h ^ w).wrapping_mul(0x100_0000_01b3);
+        pos += 8;
+    }
+    if pos < total {
+        let mut w = 0u64;
+        let mut i = pos;
+        while i < total {
+            w = (w << 8) | (if i < a.len() { a[i] } else { b[i - a.len()] }) as u64;
+            i += 1;
+        }
+        h = (h ^ w).wrapping_mul(0x100_0000_01b3);
+    }
+    h ^= h >> 29;
+    h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h ^ (h >> 32)
+}
+
 struct VocabIndex {
     slots: Vec<VSlot>,
     mask: usize,
@@ -276,10 +326,22 @@ impl VocabIndex {
         }
         &arena[off..off + full_len] == key
     }
+    #[inline]
+    fn slot_of(&self, key: &[u8]) -> usize {
+        (hash_bytes(key) as usize) & self.mask
+    }
+    #[inline]
+    fn slot_of_pair(&self, a: &[u8], b: &[u8]) -> usize {
+        (hash_bytes_pair(a, b) as usize) & self.mask
+    }
     fn get(&self, arena: &[u8], spans: &[(u32, u32)], key: &[u8]) -> Option<u32> {
+        self.get_at(arena, spans, key, self.slot_of(key))
+    }
+    /// Lookup starting at a precomputed slot (see `slot_of`): the hash is
+    /// paid once even when the slot was prefetched ahead of the lookup.
+    fn get_at(&self, arena: &[u8], spans: &[(u32, u32)], key: &[u8], mut i: usize) -> Option<u32> {
         let qk = first8(key);
         let qlen = key.len();
-        let mut i = (hash_bytes(key) as usize) & self.mask;
         loop {
             let s = self.slots[i];
             if s.meta == 0 {
@@ -303,11 +365,59 @@ impl VocabIndex {
             i = (i + 1) & self.mask;
         }
     }
+    /// Lookup of the concatenation `a ++ b` starting at a precomputed slot
+    /// (see `slot_of_pair`): identical results to `get` on the concatenated
+    /// key, without materializing it. Used for merge-result lookups, whose
+    /// key is the concatenation of the two merge operands.
+    fn get_pair_at(&self, arena: &[u8], spans: &[(u32, u32)], a: &[u8], b: &[u8], mut i: usize) -> Option<u32> {
+        let qk = first8_pair(a, b);
+        let qlen = a.len() + b.len();
+        loop {
+            let s = self.slots[i];
+            if s.meta == 0 {
+                return None;
+            }
+            if s.key == qk && qlen < VSLOT_LEN_LONG as usize {
+                let slen = ((s.meta >> 32) & VSLOT_LEN_MASK) as usize;
+                if slen == qlen {
+                    if qlen <= 8 {
+                        return Some(((s.meta >> VSLOT_ID_SHIFT) as u32) - 1);
+                    }
+                    let id = ((s.meta >> VSLOT_ID_SHIFT) as u32) - 1;
+                    let off = (s.meta & 0xffff_ffff) as usize;
+                    // Compare arena[off+8..off+qlen] with (a ++ b)[8..]: the
+                    // first 8 key bytes may end inside `a` or inside `b`.
+                    let skip = a.len().min(8);
+                    let a_rem = &a[skip..];
+                    let seg = &arena[off + 8..off + qlen];
+                    if &seg[..a_rem.len()] == a_rem && &seg[a_rem.len()..] == &b[8 - skip..] {
+                        return Some(id);
+                    }
+                }
+            } else {
+                let slen = ((s.meta >> 32) & VSLOT_LEN_MASK) as usize;
+                let id = ((s.meta >> VSLOT_ID_SHIFT) as u32) - 1;
+                let off = (s.meta & 0xffff_ffff) as usize;
+                let full_len = if slen as u64 == VSLOT_LEN_LONG { spans[id as usize].1 as usize } else { slen };
+                if full_len == qlen {
+                    let seg = &arena[off..off + full_len];
+                    if &seg[..a.len()] == a && &seg[a.len()..] == b {
+                        // The slot's first-8 equality was not established on
+                        // this path (first8 mismatch is impossible here: a
+                        // full match implies equal first 8), so the full
+                        // comparison above is the match test.
+                        return Some(id);
+                    }
+                }
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
     #[inline]
-    fn prefetch(&self, key: &[u8]) {
+    fn prefetch_slot(&self, i: usize) {
+        let _ = i;
         #[cfg(target_arch = "x86_64")]
         {
-            let i = (hash_bytes(key) as usize) & self.mask;
             unsafe {
                 std::arch::x86_64::_mm_prefetch(
                     self.slots.as_ptr().add(i) as *const i8,
@@ -339,27 +449,38 @@ impl VocabIndex {
 
 /// Open-addressed `(left_id << 32 | right_id) -> (rank, merged_id)` table.
 /// Ranks are u32, so `rank == u32::MAX` marks an empty slot; no SipHash.
+/// Key and value share one 16-byte slot so a probe touches a single cache
+/// line (the previous split `keys`/`vals` arrays cost two lines per probe).
+#[derive(Clone, Copy)]
+struct MergeSlot {
+    key: u64,
+    rank: u32,
+    merged: u32,
+}
+
 struct MergeTable {
-    keys: Vec<u64>,
-    vals: Vec<(u32, u32)>,
+    slots: Vec<MergeSlot>,
     mask: usize,
 }
 
 impl MergeTable {
     fn with_capacity(n: usize) -> Self {
-        let cap = n.saturating_mul(2).max(16).next_power_of_two();
-        Self { keys: vec![0u64; cap], vals: vec![(u32::MAX, 0u32); cap], mask: cap - 1 }
+        // ~1.5x sizing (load factor <= 2/3) instead of 2x rounded up to a
+        // power of two (load factor as low as 0.28 for 293,320 merges):
+        // half the footprint for this vocab, shorter DRAM reach per probe.
+        let cap = (n / 2).saturating_add(n).max(16).next_power_of_two();
+        Self { slots: vec![MergeSlot { key: 0, rank: u32::MAX, merged: 0 }; cap], mask: cap - 1 }
     }
     #[inline]
     fn get(&self, key: u64) -> Option<(u32, u32)> {
         let mut i = (mix_u64(key) as usize) & self.mask;
         loop {
-            let v = self.vals[i];
-            if v.0 == u32::MAX {
+            let s = &self.slots[i];
+            if s.rank == u32::MAX {
                 return None;
             }
-            if self.keys[i] == key {
-                return Some(v);
+            if s.key == key {
+                return Some((s.rank, s.merged));
             }
             i = (i + 1) & self.mask;
         }
@@ -368,13 +489,14 @@ impl MergeTable {
     fn insert_first(&mut self, key: u64, rank: u32, merged: u32) {
         let mut i = (mix_u64(key) as usize) & self.mask;
         loop {
-            let v = self.vals[i];
-            if v.0 == u32::MAX {
-                self.keys[i] = key;
-                self.vals[i] = (rank, merged);
+            let s = &mut self.slots[i];
+            if s.rank == u32::MAX {
+                s.key = key;
+                s.rank = rank;
+                s.merged = merged;
                 return;
             }
-            if self.keys[i] == key {
+            if s.key == key {
                 return;
             }
             i = (i + 1) & self.mask;
@@ -676,6 +798,114 @@ const NON_SPECIAL_ADDED: [&str; 16] = [
     "</additional_tools>",
 ];
 
+/// Build the vocab index and per-id metadata from parsed token/type arrays.
+/// Returns `(vocab, kinds, skip_on_decode_special, added_ids)`.
+fn build_vocab_index(
+    arena: &[u8],
+    spans: &[(u32, u32)],
+    token_types: &[u32],
+) -> Result<(VocabIndex, Vec<TokenKind>, Vec<bool>, Vec<u32>), String> {
+    let n = spans.len();
+    let mut kinds = Vec::with_capacity(n);
+    let mut skip_on_decode_special = vec![false; n];
+    let mut vocab = VocabIndex::with_capacity(n);
+    let mut added_ids: Vec<u32> = Vec::new();
+    for (i, &ty) in token_types.iter().enumerate() {
+        let id = i as u32;
+        let (o, l) = spans[i];
+        let tb = &arena[o as usize..(o + l) as usize];
+        match ty {
+            1 => {
+                // NORMAL
+                kinds.push(TokenKind::Normal);
+                vocab.insert(arena, spans, tb, id);
+            }
+            5 => {
+                // UNUSED (padding slot; not a token)
+                kinds.push(TokenKind::Unused);
+            }
+            _ => {
+                // CONTROL (3), USER_DEFINED (4), and anything else is
+                // matched literally before BPE.
+                kinds.push(TokenKind::Added);
+                vocab.insert(arena, spans, tb, id);
+                added_ids.push(id);
+                // Validated when the token array was parsed.
+                let s = unsafe { std::str::from_utf8_unchecked(tb) };
+                let special = ty != 4 && !NON_SPECIAL_ADDED.contains(&s);
+                skip_on_decode_special[i] = special;
+            }
+        }
+    }
+    Ok((vocab, kinds, skip_on_decode_special, added_ids))
+}
+
+/// Build the merge table from the `tokenizer.ggml.merges` string array at
+/// `merges_start` in `data`. Returns the table and the number of bytes the
+/// array occupied (so a caller that encountered merges mid metadata-scan
+/// can resume its cursor right after the array). Lookups are processed in
+/// batches: all slots of a batch are hashed and prefetched before any of
+/// them is resolved, so up to 3*batch vocab-slot misses are in flight at
+/// once instead of being serialized one lookup at a time.
+fn build_merge_table(
+    data: &[u8],
+    merges_start: usize,
+    merges_count: usize,
+    vocab: &VocabIndex,
+    arena: &[u8],
+    spans: &[(u32, u32)],
+) -> Result<(MergeTable, usize), String> {
+    let mut merges = MergeTable::with_capacity(merges_count);
+    let mut mr = SliceCur::new(&data[merges_start..]);
+    const BATCH: usize = 16;
+    let mut pairs: [(&str, &str); BATCH] = [("", ""); BATCH];
+    let mut ia = [0usize; BATCH];
+    let mut ib = [0usize; BATCH];
+    let mut im = [0usize; BATCH];
+    let mut rank = 0usize;
+    while rank < merges_count {
+        let n = BATCH.min(merges_count - rank);
+        for k in 0..n {
+            let r = rank + k;
+            let mb = mr.string_bytes()?;
+            let m = std::str::from_utf8(mb).map_err(|e| format!("GGUF string is not valid UTF-8: {e}"))?;
+            let (a, b) = m
+                .split_once(' ')
+                .ok_or_else(|| format!("malformed merge #{r}: {m:?}"))?;
+            pairs[k] = (a, b);
+        }
+        for k in 0..n {
+            let (a, b) = pairs[k];
+            ia[k] = vocab.slot_of(a.as_bytes());
+            vocab.prefetch_slot(ia[k]);
+            ib[k] = vocab.slot_of(b.as_bytes());
+            vocab.prefetch_slot(ib[k]);
+            im[k] = vocab.slot_of_pair(a.as_bytes(), b.as_bytes());
+            vocab.prefetch_slot(im[k]);
+        }
+        for k in 0..n {
+            let r = rank + k;
+            let (a, b) = pairs[k];
+            let left = vocab
+                .get_at(arena, spans, a.as_bytes(), ia[k])
+                .ok_or_else(|| format!("merge #{r} references unknown token {a:?}"))?;
+            let right = vocab
+                .get_at(arena, spans, b.as_bytes(), ib[k])
+                .ok_or_else(|| format!("merge #{r} references unknown token {b:?}"))?;
+            let merged_id = vocab.get_pair_at(arena, spans, a.as_bytes(), b.as_bytes(), im[k]).ok_or_else(|| {
+                let mut mm = String::with_capacity(a.len() + b.len());
+                mm.push_str(a);
+                mm.push_str(b);
+                format!("merge #{r} result {mm:?} is not in the vocabulary")
+            })?;
+            let key = ((left as u64) << 32) | right as u64;
+            merges.insert_first(key, r as u32, merged_id);
+        }
+        rank += n;
+    }
+    Ok((merges, mr.pos))
+}
+
 pub struct Tokenizer {
     /// All raw token strings packed contiguously (normal tokens are in GPT-2
     /// byte-level unicode form; added tokens are literal). `spans[id]` is the
@@ -729,6 +959,13 @@ impl Tokenizer {
         // (metadata keys may appear in any order).
         let mut merges_span: Option<(usize, usize)> = None;
         let mut tokenizer_model: Option<String> = None;
+        // Fast path: when merges appears after tokens+token_type in the
+        // metadata (the LFM3 layout), build the vocab and merge table right
+        // there and resume the scan after the array, instead of recording
+        // the span and walking the array twice. A later duplicate
+        // tokens/token_type key invalidates both (see those branches).
+        let mut built_vocab: Option<(VocabIndex, Vec<TokenKind>, Vec<bool>, Vec<u32>)> = None;
+        let mut built_merges: Option<MergeTable> = None;
 
         for _ in 0..kv_count {
             let key_b = r.string_bytes()?;
@@ -762,6 +999,8 @@ impl Tokenizer {
                         spans.push((off as u32, sb.len() as u32));
                     }
                     token_spans = Some(spans);
+                    built_vocab = None;
+                    built_merges = None;
                 }
                 "tokenizer.ggml.token_type" => {
                     if vtype != GGUF_TYPE_ARRAY {
@@ -792,6 +1031,8 @@ impl Tokenizer {
                         },
                     }
                     token_types_raw = Some(out);
+                    built_vocab = None;
+                    built_merges = None;
                 }
                 "tokenizer.ggml.merges" => {
                     if vtype != GGUF_TYPE_ARRAY {
@@ -806,14 +1047,33 @@ impl Tokenizer {
                         return Err(format!("GGUF string array too large ({len} elements)"));
                     }
                     let start = r.pos;
-                    for _ in 0..len {
-                        let n = r.u64()?;
-                        if n > (1u64 << 31) {
-                            return Err(format!("GGUF string too large ({n} bytes)"));
+                    let fast = match (&token_spans, &token_types_raw) {
+                        (Some(sp), Some(ty)) => {
+                            ty.len() == sp.len() && !sp.is_empty() && sp.len() < (1usize << 20)
                         }
-                        r.take(n as usize)?;
-                    }
+                        _ => false,
+                    };
                     merges_span = Some((start, len as usize));
+                    if fast {
+                        // Vocab and types are already parsed: build the
+                        // merge table in place and resume the scan after
+                        // the array (no second walk over it).
+                        let sp = token_spans.as_ref().unwrap();
+                        let ty = token_types_raw.as_ref().unwrap();
+                        let vb = build_vocab_index(&arena, sp, ty)?;
+                        let (mt, consumed) = build_merge_table(data, start, len as usize, &vb.0, &arena, sp)?;
+                        r.pos = start + consumed;
+                        built_vocab = Some(vb);
+                        built_merges = Some(mt);
+                    } else {
+                        for _ in 0..len {
+                            let n = r.u64()?;
+                            if n > (1u64 << 31) {
+                                return Err(format!("GGUF string too large ({n} bytes)"));
+                            }
+                            r.take(n as usize)?;
+                        }
+                    }
                 }
                 "tokenizer.ggml.model" => {
                     if vtype != GGUF_TYPE_STRING {
@@ -853,43 +1113,16 @@ impl Tokenizer {
             ));
         }
 
-        let mut kinds = Vec::with_capacity(n);
-        let mut skip_on_decode_special = vec![false; n];
-        let mut vocab = VocabIndex::with_capacity(n);
-        let mut added_ids: Vec<u32> = Vec::new();
-        fn token_bytes<'a>(arena: &'a [u8], spans: &[(u32, u32)], id: u32) -> &'a [u8] {
-            let (o, l) = spans[id as usize];
-            &arena[o as usize..(o + l) as usize]
-        }
         fn token_str<'a>(arena: &'a [u8], spans: &[(u32, u32)], id: u32) -> &'a str {
+            let (o, l) = spans[id as usize];
             // Validated when the token array was parsed.
-            unsafe { std::str::from_utf8_unchecked(token_bytes(arena, spans, id)) }
+            unsafe { std::str::from_utf8_unchecked(&arena[o as usize..(o + l) as usize]) }
         }
 
-        for (i, &ty) in token_types.iter().enumerate() {
-            let id = i as u32;
-            match ty {
-                1 => {
-                    // NORMAL
-                    kinds.push(TokenKind::Normal);
-                    vocab.insert(&arena, &spans, token_bytes(&arena, &spans, id), id);
-                }
-                5 => {
-                    // UNUSED (padding slot; not a token)
-                    kinds.push(TokenKind::Unused);
-                }
-                _ => {
-                    // CONTROL (3), USER_DEFINED (4), and anything else is
-                    // matched literally before BPE.
-                    kinds.push(TokenKind::Added);
-                    vocab.insert(&arena, &spans, token_bytes(&arena, &spans, id), id);
-                    added_ids.push(id);
-                    let s = token_str(&arena, &spans, id);
-                    let special = ty != 4 && !NON_SPECIAL_ADDED.contains(&s);
-                    skip_on_decode_special[i] = special;
-                }
-            }
-        }
+        let (vocab, kinds, skip_on_decode_special, added_ids) = match built_vocab {
+            Some(v) => v,
+            None => build_vocab_index(&arena, &spans, &token_types)?,
+        };
 
         // Byte-level alphabet tables.
         let mut byte_to_char = ['\0'; 256];
@@ -935,37 +1168,12 @@ impl Tokenizer {
             trie[node].token = Some(id);
         }
 
-        // Merges: pair of token ids -> (rank, merged id).
-        let mut merges = MergeTable::with_capacity(merges_count);
-        let mut mr = SliceCur::new(&data[merges_start..]);
-        let mut merged = String::new();
-        for rank in 0..merges_count {
-            let mb = mr.string_bytes()?;
-            let m = std::str::from_utf8(mb).map_err(|e| format!("GGUF string is not valid UTF-8: {e}"))?;
-            let (a, b) = m
-                .split_once(' ')
-                .ok_or_else(|| format!("malformed merge #{rank}: {m:?}"))?;
-            merged.clear();
-            merged.push_str(a);
-            merged.push_str(b);
-            // Resolve the three lookups' random vocab slots concurrently:
-            // under concurrent weight loading these DRAM misses dominate
-            // merge-build latency.
-            vocab.prefetch(a.as_bytes());
-            vocab.prefetch(b.as_bytes());
-            vocab.prefetch(merged.as_bytes());
-            let left = vocab
-                .get(&arena, &spans, a.as_bytes())
-                .ok_or_else(|| format!("merge #{rank} references unknown token {a:?}"))?;
-            let right = vocab
-                .get(&arena, &spans, b.as_bytes())
-                .ok_or_else(|| format!("merge #{rank} references unknown token {b:?}"))?;
-            let merged_id = vocab
-                .get(&arena, &spans, merged.as_bytes())
-                .ok_or_else(|| format!("merge #{rank} result {merged:?} is not in the vocabulary"))?;
-            let key = ((left as u64) << 32) | right as u64;
-            merges.insert_first(key, rank as u32, merged_id);
-        }
+        // Merges: pair of token ids -> (rank, merged id). Already built by
+        // the inline fast path when merges followed tokens+token_type.
+        let merges = match built_merges {
+            Some(m) => m,
+            None => build_merge_table(data, merges_start, merges_count, &vocab, &arena, &spans)?.0,
+        };
         drop(mapped);
         Ok(Tokenizer {
             arena,
@@ -1665,6 +1873,17 @@ mod tests {
         assert_eq!(idx.get(&arena, &spans, b"xyz"), Some(9));
         assert_eq!(idx.get(&arena, &spans, b"missing"), None);
         assert_eq!(idx.get(&arena, &spans, b""), None);
+        // Pair lookup/hash must agree with the concatenated-key lookup for
+        // every split, including splits straddling the 8-byte boundary.
+        for &(x, y) in &[("a", "b"), ("ab", "c"), ("abc", ""), ("", "a"), ("hello", "world"), ("helloworld", "!"), ("a", "bcdefghij")] {
+            let cat = format!("{x}{y}");
+            assert_eq!(hash_bytes_pair(x.as_bytes(), y.as_bytes()), hash_bytes(cat.as_bytes()));
+            assert_eq!(first8_pair(x.as_bytes(), y.as_bytes()), first8(cat.as_bytes()));
+            assert_eq!(
+                idx.get_pair_at(&arena, &spans, x.as_bytes(), y.as_bytes(), idx.slot_of_pair(x.as_bytes(), y.as_bytes())),
+                idx.get(&arena, &spans, cat.as_bytes())
+            );
+        }
 
         let mut mt = MergeTable::with_capacity(4);
         mt.insert_first((1 << 32) | 2, 7, 100);
