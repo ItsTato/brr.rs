@@ -1463,6 +1463,16 @@ pub unsafe fn matmul_q4k_gemm8x8_silu_pair(pool: &Pool, wg: &W8, wu: &W8, act: &
     });
 }
 
+/// Row-tile panel size for the Q4_K 8x8 GEMM: aim for a ~128 KiB weight
+/// panel (8 tiles at cols=2048, the common case) so the panel stays
+/// L2-resident across token tiles, shrinking to 2 tiles on wide matrices
+/// (cols=6144/7680) whose 8-tile panel (384-480 KiB) exceeds the 256 KiB
+/// per-core L2. Only loop grouping changes; per-tile arithmetic is
+/// identical for every panel size.
+fn gemm_panel_tiles(nb: usize) -> usize {
+    (131072 / (nb.max(1) * 2048)).clamp(1, 8)
+}
+
 /// Batched GEMM dispatch (NT=4 instantiation measured fastest).
 /// Requires t % 4 == 0, rows % 8 == 0, cols % 256 == 0 (gate in caller).
 #[target_feature(enable = "avx2,fma,f16c")]
@@ -1479,10 +1489,12 @@ pub unsafe fn matmul_q4k_gemm8x8(pool: &Pool, w: &W8, act: &ActB, xq: &XQuant, t
         let act = &*(actaddr as *const ActB);
         let xq = &*(xaddr as *const XQuant);
         let yp = yaddr as *mut f32;
-        // 64-row panels (8 tiles): weights panel stays in L2 across token tiles.
+        // Row-tile panels (see `gemm_panel_tiles`): the weights panel
+        // stays in L2 across token tiles.
+        let pstep = gemm_panel_tiles(w.nb);
         let mut pstart = w0;
         while pstart < w1 {
-            let pend = (pstart + 8).min(w1);
+            let pend = (pstart + pstep).min(w1);
             for tt in 0..act.ntt {
                 for wt in pstart..pend {
                     tile_8x4(w, act, xq, yp, wt, tt * 4);
@@ -1501,9 +1513,10 @@ pub unsafe fn matmul_q4k_gemm8x8_multi(pool: &Pool, ws: &[&W8], yaddrs: &[usize]
     let act = &xq.actb;
     let mut panels: Vec<(usize, usize, usize)> = Vec::new();
     for (mi, w) in ws.iter().enumerate() {
+        let pstep = gemm_panel_tiles(w.nb);
         let mut ps = 0usize;
         while ps < w.nwt {
-            let pe = (ps + 8).min(w.nwt);
+            let pe = (ps + pstep).min(w.nwt);
             panels.push((mi, ps, pe));
             ps = pe;
         }
@@ -6926,6 +6939,54 @@ mod tests {
                         "gemm8x8-direct rows={rows} cols={cols} t={t} r={r} tt={tt} got {got8} want {want}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn gemm8x8_dispatch_bit_exact_vs_tile_8x4() {
+        if !has_avx2() {
+            return;
+        }
+        let mut st = 0x2468ace0u64;
+        let mut rnd = move || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((st >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        };
+        for &(rows, cols, t) in &[(8usize, 256usize, 8usize), (16, 256, 12), (24, 512, 8), (40, 512, 16), (64, 2048, 8), (32, 7680, 8)] {
+            let mut data = Vec::new();
+            for _ in 0..rows {
+                let mut fr = vec![0f32; cols];
+                for v in fr.iter_mut() {
+                    *v = rnd() * 0.1;
+                }
+                data.extend_from_slice(&crate::quant::quantize_q4k_row(&fr));
+            }
+            let mat = Mat::from_q4k_quantized(rows, cols, data);
+            let mut x = vec![0f32; t * cols];
+            for v in x.iter_mut() {
+                *v = rnd();
+            }
+            let pool = Pool::new(4);
+            let xq = XQuant::new_gemm8x8(&x, t, cols, &pool);
+            let w8 = mat.w8().expect("w8");
+            let mut got = vec![0f32; t * rows];
+            unsafe { matmul_q4k_gemm8x8(&pool, w8, &xq.actb, &xq, t, &mut got); }
+            let mut want = vec![0f32; t * rows];
+            unsafe {
+                for tt in 0..xq.actb.ntt {
+                    for wt in 0..w8.nwt {
+                        tile_8x4(w8, &xq.actb, &xq, want.as_mut_ptr(), wt, tt * 4);
+                    }
+                }
+            }
+            for i in 0..got.len() {
+                assert_eq!(got[i].to_bits(), want[i].to_bits(), "dispatch bit mismatch rows={rows} cols={cols} t={t} i={i} got {} want {}", got[i], want[i]);
+            }
+            let mut gotm = vec![0f32; t * rows];
+            unsafe { matmul_q4k_gemm8x8_multi(&pool, &[w8], &[gotm.as_mut_ptr() as usize], &xq, t); }
+            for i in 0..got.len() {
+                assert_eq!(gotm[i].to_bits(), want[i].to_bits(), "multi bit mismatch rows={rows} cols={cols} t={t} i={i}");
             }
         }
     }
