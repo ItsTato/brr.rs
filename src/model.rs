@@ -1279,39 +1279,20 @@ impl Model {
                         let out_addr = attn_out.as_mut_ptr() as usize;
                         let use_blocked = std::env::var_os("BRR_NO_BLOCKED_ATTN").is_none() && crate::kernels::has_avx2() && hd % 8 == 0;
                         let attn_gqa = use_blocked && std::env::var_os("BRR_NO_ATTN_GQA").is_none();
+                        // Scalar-tail queries (the `t % 8` remainder) go through
+                        // the GQA-grouped kernels when eligible: each KV row is
+                        // streamed once per 4-head group instead of once per
+                        // head, and values accumulate in registers over tiled
+                        // position ranges instead of load/storing the output
+                        // row per position. Per-head arithmetic is unchanged
+                        // from the scalar loop (`attn_scores_gqa` uses the exact
+                        // `dot_f32` 32-wide accumulation tree and the value
+                        // kernel keeps the per-position mul+add order of
+                        // `axpy_f32`), so tail outputs stay bit-identical to
+                        // the previous scalar tail (see `decode_gqa_matches_per_head`).
+                        let tail_gqa = nrep == 4 && hd % 32 == 0 && crate::kernels::has_avx2() && std::env::var_os("BRR_NO_ATTN_GQA").is_none();
                         let scalar_one = |ti: usize, scores: &mut [f32]| {
-                            let p = start + ti;
-                            let j0 = if sliding { (p + 1).saturating_sub(win) } else { 0 };
-                            let npos = p + 1 - j0;
-                            for hh in 0..nheads {
-                                let kvh = hh / nrep;
-                                let qh = &q[ti * nq + hh * hd..ti * nq + (hh + 1) * hd];
-                                let kbase = kvh * cap * hd;
-                                let vbase = kbase;
-                                let sc = &mut scores[..npos];
-                                for (idx, j) in (j0..=p).enumerate() {
-                                    let kslot = if sliding { j % cap } else { j };
-                                    let kj = &cache.k[kbase + kslot * hd..kbase + (kslot + 1) * hd];
-                                    sc[idx] = dot_f32(qh, kj) * scale;
-                                }
-                                crate::kernels::softmax_inplace(sc);
-                                let outh = unsafe {
-                                    std::slice::from_raw_parts_mut((out_addr as *mut f32).add(ti * d + hh * hd), hd)
-                                };
-                                for x in outh.iter_mut() {
-                                    *x = 0.0;
-                                }
-                                for (idx, j) in (j0..=p).enumerate() {
-                                    let w = sc[idx];
-                                    let vslot = if sliding { j % cap } else { j };
-                                    let vj = &cache.v[vbase + vslot * hd..vbase + (vslot + 1) * hd];
-                                    axpy_f32(outh, vj, w);
-                                }
-                                let g = sigmoid(gate[ti * nheads + hh]);
-                                for x in outh.iter_mut() {
-                                    *x *= g;
-                                }
-                            }
+                            attn_tail_range(q, gate, cache, nq, d, nheads, nrep, hd, start, ti, ti + 1, 0, nheads, sliding, win, scale, out_addr, scores, tail_gqa);
                         };
                         let worker_scalar = |t0: usize, t1: usize| {
                             with_score_scratch(&ATTN_SCORES, max_npos, |scores| {
@@ -1625,39 +1606,7 @@ impl Model {
                                     tb += 8;
                                 }
                                 with_score_scratch(&ATTN_SCORES, max_npos, |scores| {
-                                for hh in h0..h1 {
-                                    let kvh = hh / nrep;
-                                    let kbase = kvh * cap * hd;
-                                    for ti in tb..t {
-                                        let p = start + ti;
-                                        let j0 = if sliding { (p + 1).saturating_sub(win) } else { 0 };
-                                        let npos = p + 1 - j0;
-                                        let qh = &q[ti * nq + hh * hd..ti * nq + (hh + 1) * hd];
-                                        let sc = &mut scores[..npos];
-                                        for (idx, j) in (j0..=p).enumerate() {
-                                            let kslot = if sliding { j % cap } else { j };
-                                            let kj = &cache.k[kbase + kslot * hd..kbase + (kslot + 1) * hd];
-                                            sc[idx] = dot_f32(qh, kj) * scale;
-                                        }
-                                        crate::kernels::softmax_inplace(sc);
-                                        let outh = unsafe {
-                                            std::slice::from_raw_parts_mut((out_addr as *mut f32).add(ti * d + hh * hd), hd)
-                                        };
-                                        for x in outh.iter_mut() {
-                                            *x = 0.0;
-                                        }
-                                        for (idx, j) in (j0..=p).enumerate() {
-                                            let w = sc[idx];
-                                            let vslot = if sliding { j % cap } else { j };
-                                            let vj = &cache.v[kbase + vslot * hd..kbase + (vslot + 1) * hd];
-                                            axpy_f32(outh, vj, w);
-                                        }
-                                        let g = sigmoid(gate[ti * nheads + hh]);
-                                        for x in outh.iter_mut() {
-                                            *x *= g;
-                                        }
-                                    }
-                                }
+                                    attn_tail_range(q, gate, cache, nq, d, nheads, nrep, hd, start, tb, t, h0, h1, sliding, win, scale, out_addr, scores, tail_gqa);
                                 });
                                 });
                             });
@@ -1670,39 +1619,7 @@ impl Model {
                                 }
                                 let (h0, h1) = crate::pool::split_range(nheads, nt, wid);
                                 with_score_scratch(&ATTN_SCORES, max_npos, |scores| {
-                                for hh in h0..h1 {
-                                    let kvh = hh / nrep;
-                                    let kbase = kvh * cap * hd;
-                                    for ti in 0..t {
-                                        let p = start + ti;
-                                        let j0 = if sliding { (p + 1).saturating_sub(win) } else { 0 };
-                                        let npos = p + 1 - j0;
-                                        let qh = &q[ti * nq + hh * hd..ti * nq + (hh + 1) * hd];
-                                        let sc = &mut scores[..npos];
-                                        for (idx, j) in (j0..=p).enumerate() {
-                                            let kslot = if sliding { j % cap } else { j };
-                                            let kj = &cache.k[kbase + kslot * hd..kbase + (kslot + 1) * hd];
-                                            sc[idx] = dot_f32(qh, kj) * scale;
-                                        }
-                                        crate::kernels::softmax_inplace(sc);
-                                        let outh = unsafe {
-                                            std::slice::from_raw_parts_mut((out_addr as *mut f32).add(ti * d + hh * hd), hd)
-                                        };
-                                        for x in outh.iter_mut() {
-                                            *x = 0.0;
-                                        }
-                                        for (idx, j) in (j0..=p).enumerate() {
-                                            let w = sc[idx];
-                                            let vslot = if sliding { j % cap } else { j };
-                                            let vj = &cache.v[kbase + vslot * hd..kbase + (vslot + 1) * hd];
-                                            axpy_f32(outh, vj, w);
-                                        }
-                                        let g = sigmoid(gate[ti * nheads + hh]);
-                                        for x in outh.iter_mut() {
-                                            *x *= g;
-                                        }
-                                    }
-                                }
+                                    attn_tail_range(q, gate, cache, nq, d, nheads, nrep, hd, start, 0, t, h0, h1, sliding, win, scale, out_addr, scores, tail_gqa);
                                 });
                             });
                         } else if t >= 32 && self.pool.threads() > 1 {
@@ -2628,6 +2545,95 @@ fn attention_decode_gqa(
         let g = sigmoid(gate[hh]);
         for x in out[gi * hd..(gi + 1) * hd].iter_mut() {
             *x *= g;
+        }
+    }
+}
+
+/// Prefill attention for query rows `t0..t1` and heads `h_lo..h_hi` that did
+/// not fill an 8-query blocked block (the `t % 8` tail, small-`t` forwards,
+/// and the no-blocked fallback). When `use_gqa` is set and a worker owns a
+/// whole 4-head GQA group, the group goes through `attention_decode_gqa`
+/// (each K/V row streamed once for all four heads, register-tiled values);
+/// partially owned groups use the per-head scalar loop. Both paths execute
+/// the identical per-head arithmetic as the original scalar tail --
+/// `dot_f32` scores, `softmax_inplace`, per-position `axpy_f32` mul+add in
+/// position order, then the sigmoid gate -- so outputs are bit-identical;
+/// only loop order over independent queries/heads and KV traffic change.
+/// `out_addr` is the base of the full `t * d` attention output; callers
+/// partition (row x head) rectangles disjointly across workers.
+#[allow(clippy::too_many_arguments)]
+fn attn_tail_range(
+    q: &[f32],
+    gate: &[f32],
+    cache: &KvCache,
+    nq: usize,
+    d: usize,
+    nheads: usize,
+    nrep: usize,
+    hd: usize,
+    start: usize,
+    t0: usize,
+    t1: usize,
+    h_lo: usize,
+    h_hi: usize,
+    sliding: bool,
+    win: usize,
+    scale: f32,
+    out_addr: usize,
+    scores: &mut [f32],
+    use_gqa: bool,
+) {
+    let cap = cache.cap;
+    let nkv_heads = nheads / nrep;
+    for kvh in 0..nkv_heads {
+        let gh0 = kvh * nrep;
+        let gh1 = gh0 + nrep;
+        if gh1 <= h_lo || gh0 >= h_hi {
+            continue;
+        }
+        if use_gqa && gh0 >= h_lo && gh1 <= h_hi {
+            ATTN_DECODE_SCORES.with(|cell| {
+                let mut sc = cell.borrow_mut();
+                for ti in t0..t1 {
+                    let p = start + ti;
+                    let j0 = if sliding { (p + 1).saturating_sub(win) } else { 0 };
+                    let out = unsafe { std::slice::from_raw_parts_mut((out_addr as *mut f32).add(ti * d + gh0 * hd), nrep * hd) };
+                    attention_decode_gqa(&q[ti * nq..(ti + 1) * nq], &gate[ti * nheads..(ti + 1) * nheads], cache, kvh, gh0, gh1, p, j0, sliding, scale, hd, out, &mut sc);
+                }
+            });
+            continue;
+        }
+        let lo = gh0.max(h_lo);
+        let hi = gh1.min(h_hi);
+        let kbase = kvh * cap * hd;
+        for hh in lo..hi {
+            for ti in t0..t1 {
+                let p = start + ti;
+                let j0 = if sliding { (p + 1).saturating_sub(win) } else { 0 };
+                let npos = p + 1 - j0;
+                let qh = &q[ti * nq + hh * hd..ti * nq + (hh + 1) * hd];
+                let sc = &mut scores[..npos];
+                for (idx, j) in (j0..=p).enumerate() {
+                    let kslot = if sliding { j % cap } else { j };
+                    let kj = &cache.k[kbase + kslot * hd..kbase + (kslot + 1) * hd];
+                    sc[idx] = dot_f32(qh, kj) * scale;
+                }
+                crate::kernels::softmax_inplace(sc);
+                let outh = unsafe { std::slice::from_raw_parts_mut((out_addr as *mut f32).add(ti * d + hh * hd), hd) };
+                for x in outh.iter_mut() {
+                    *x = 0.0;
+                }
+                for (idx, j) in (j0..=p).enumerate() {
+                    let w = sc[idx];
+                    let vslot = if sliding { j % cap } else { j };
+                    let vj = &cache.v[kbase + vslot * hd..kbase + (vslot + 1) * hd];
+                    axpy_f32(outh, vj, w);
+                }
+                let g = sigmoid(gate[ti * nheads + hh]);
+                for x in outh.iter_mut() {
+                    *x *= g;
+                }
+            }
         }
     }
 }
@@ -3574,6 +3580,87 @@ mod tests {
                 assert_eq!(got[i].to_bits(), want[i].to_bits(), "hd={hd} mismatch at {i} (cap={cap} sliding={sliding})");
             }
         }
+        }
+    }
+
+    /// `attn_tail_range` (GQA-grouped and partially-owned-group scalar paths)
+    /// must be bit-identical to the per-head scalar reference for every
+    /// query row / head in range, and must not touch out-of-range heads.
+    #[test]
+    fn attn_tail_range_matches_per_head() {
+        let mut state = 0x51ab3c9d77e10f42u64;
+        let mut rnd = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((state >> 40) as f32) / ((1u64 << 24) as f32)) * 2.0 - 1.0
+        };
+        for &hd in &[128usize, 16] {
+            let nrep = 4usize;
+            let nkv = 2usize;
+            let nheads = nrep * nkv;
+            let nq = nheads * hd;
+            let t = 5usize;
+            let start = 37usize;
+            for &(cap, sliding, win, use_gqa) in &[
+                (64usize, false, 64usize, true),
+                (16usize, true, 16, true),
+                (64usize, true, 48, true),
+                (64usize, false, 64, false),
+            ] {
+                let q: Vec<f32> = (0..t * nq).map(|_| rnd()).collect();
+                let gate: Vec<f32> = (0..t * nheads).map(|_| rnd()).collect();
+                let k: Vec<f32> = (0..nkv * cap * hd).map(|_| rnd()).collect();
+                let v: Vec<f32> = (0..nkv * cap * hd).map(|_| rnd()).collect();
+                let cache = KvCache { k: k.clone(), v: v.clone(), cap };
+                let scale = 1.0f32 / (hd as f32).sqrt();
+                // Reference for all rows/heads; untouched cells keep sentinel.
+                let sentinel = -12345.0f32;
+                let mut want = vec![sentinel; t * nq];
+                let mut max_npos = 0usize;
+                for ti in 0..t {
+                    let p = start + ti;
+                    let j0 = if sliding { (p + 1).saturating_sub(win) } else { 0 };
+                    let npos = p + 1 - j0;
+                    max_npos = max_npos.max(npos);
+                    for hh in 0..nheads {
+                        let kvh = hh / nrep;
+                        let kbase = kvh * cap * hd;
+                        let qh = &q[ti * nq + hh * hd..ti * nq + (hh + 1) * hd];
+                        let mut sc = vec![0f32; npos];
+                        for (idx, j) in (j0..=p).enumerate() {
+                            let slot = if sliding { j % cap } else { j };
+                            sc[idx] = dot_f32(qh, &k[kbase + slot * hd..kbase + (slot + 1) * hd]) * scale;
+                        }
+                        crate::kernels::softmax_inplace(&mut sc);
+                        let outh = &mut want[ti * nq + hh * hd..ti * nq + (hh + 1) * hd];
+                        for x in outh.iter_mut() {
+                            *x = 0.0;
+                        }
+                        for (idx, j) in (j0..=p).enumerate() {
+                            let slot = if sliding { j % cap } else { j };
+                            axpy_f32(outh, &v[kbase + slot * hd..kbase + (slot + 1) * hd], sc[idx]);
+                        }
+                        let g = sigmoid(gate[ti * nheads + hh]);
+                        for x in outh.iter_mut() {
+                            *x *= g;
+                        }
+                    }
+                }
+                for &(t0, t1, h_lo, h_hi) in &[(0usize, t, 0usize, nheads), (1, 4, 0, 4), (2, 5, 4, 8), (0, t, 2, 6), (3, 4, 1, 3)] {
+                    let mut got = vec![sentinel; t * nq];
+                    let mut scores = vec![0f32; max_npos];
+                    attn_tail_range(&q, &gate, &cache, nq, nq, nheads, nrep, hd, start, t0, t1, h_lo, h_hi, sliding, win, scale, got.as_mut_ptr() as usize, &mut scores, use_gqa);
+                    for ti in 0..t {
+                        for hh in 0..nheads {
+                            let in_range = ti >= t0 && ti < t1 && hh >= h_lo && hh < h_hi;
+                            for c in 0..hd {
+                                let i = ti * nq + hh * hd + c;
+                                let w = if in_range { want[i] } else { sentinel };
+                                assert_eq!(got[i].to_bits(), w.to_bits(), "hd={hd} cap={cap} sliding={sliding} win={win} gqa={use_gqa} ti={ti} hh={hh} c={c}");
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     fn test_rnd(state: &mut u64) -> f32 {
