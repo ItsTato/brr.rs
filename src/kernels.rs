@@ -2057,11 +2057,13 @@ fn gemm8x8_tq(t: usize) -> usize {
 /// Bit-exact repacked Q6_K GEMM gate: on by default (outputs are
 /// bit-identical to the generic multi-token int8 rows kernel; see
 /// `tile_8x1_q6e`), disabled with `BRR_NO_Q6EXACT=1`. Minimum token
-/// count via `BRR_Q6EXACT_MIN_T` (default 32): the one-time repack
-/// build (~65 ms for all Q6_K mats here) does not amortize over a
-/// single short prefill, but at t>=32 the GEMM saves ~10-17% of
-/// ffn_down time per prefill (measured t=32: -17 ms, t=48: -47 ms),
-/// so it pays off within a few prefills of a session.
+/// count via `BRR_Q6EXACT_MIN_T` (default 64). At t=32..63 the GEMM
+/// saves ~10-17% of ffn_down per warm prefill, but the one-time repack
+/// build (~65 ms for all Q6_K mats here) loses ~19% on a cold first
+/// 32-token prompt (0.503 vs 0.405 s interleaved, 4 threads) and ~4%
+/// at t=48, while warm gains are only ~3-6% end-to-end; keep 64 as the
+/// default for one-shot prompts and set `BRR_Q6EXACT_MIN_T=32` for
+/// repeated/serve workloads.
 fn q6e_enabled() -> bool {
     std::env::var_os("BRR_NO_Q6EXACT").is_none()
 }
@@ -2070,7 +2072,7 @@ fn q6e_min_t() -> usize {
     std::env::var("BRR_Q6EXACT_MIN_T")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(32)
+        .unwrap_or(64)
 }
 
 /// Large-t fp32-panel GEMM gate: enabled for t >= BRR_F32GEMM_MIN_T
