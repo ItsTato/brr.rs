@@ -3805,9 +3805,58 @@ pub mod avx2 {
         _mm256_mul_ps(p, _mm256_castsi256_ps(bits))
     }
 
+    /// `exp_ps_avx2` specialized for `x <= 0` (softmax arguments `score - max`):
+    /// identical polynomial and lane-wise arithmetic, with two bit-identical
+    /// simplifications. (1) The upper clamp `min(y, 127)` is dropped: for
+    /// finite `x <= 0`, `y = x * log2e <= 0` so the clamp is the identity;
+    /// for `x = -inf` the lower clamp already yields -126 before the upper
+    /// clamp would run; for a NaN lane `_mm256_max_ps(NaN, -126)` returns
+    /// the second operand (-126), again making it a no-op. (2) The integer
+    /// part is produced directly by `_mm256_cvtps_epi32(y)` (reusing it for
+    /// the power-of-two bits and, via `_mm256_cvtepi32_ps`, for `r = y - n`)
+    /// instead of `round_ps` + a second convert: on the clamped range
+    /// `y in [-126, 0]` cvtps rounds nearest-even (the default MXCSR mode
+    /// this codebase relies on throughout, e.g. activation quantization),
+    /// exactly like `round_ps` with TO_NEAREST_INT, and the int->float
+    /// back-convert is exact, so `n` and `r` are bit-identical. One
+    /// instruction and one constant register fewer per vector than (1)
+    /// alone, two fewer than `exp_ps_avx2`.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn exp_ps_avx2_nonpos(x: __m256) -> __m256 {
+        let log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
+        let c5 = _mm256_set1_ps(0.00133335581);
+        let c4 = _mm256_set1_ps(0.00961812911);
+        let c3 = _mm256_set1_ps(0.05550410866);
+        let c2 = _mm256_set1_ps(0.24022650696);
+        let c1 = _mm256_set1_ps(0.69314718056);
+        let one = _mm256_set1_ps(1.0);
+        let lo = _mm256_set1_ps(-126.0);
+        let y = _mm256_max_ps(_mm256_mul_ps(x, log2e), lo);
+        let ni = _mm256_cvtps_epi32(y);
+        let r = _mm256_sub_ps(y, _mm256_cvtepi32_ps(ni));
+        let mut p = _mm256_fmadd_ps(c5, r, c4);
+        p = _mm256_fmadd_ps(p, r, c3);
+        p = _mm256_fmadd_ps(p, r, c2);
+        p = _mm256_fmadd_ps(p, r, c1);
+        p = _mm256_fmadd_ps(p, r, one);
+        let bits = _mm256_slli_epi32(_mm256_add_epi32(ni, _mm256_set1_epi32(127)), 23);
+        _mm256_mul_ps(p, _mm256_castsi256_ps(bits))
+    }
+
     /// Softmax over a slice in place: max-subtract, vectorized exp, normalize.
     /// Degenerate inputs (non-finite max) fall back to the scalar formula so
     /// NaN/-inf propagation matches the scalar reference exactly.
+    ///
+    /// Exactness: the max reduction uses four accumulators combined as
+    /// `max(max(v0, v1), max(v2, v3))` over consecutive 32-element blocks.
+    /// Max is associative for finite values, and with `_mm256_max_ps`
+    /// returning its second operand on NaN the combine order also preserves
+    /// the original single-accumulator NaN behavior lane-wise (a NaN lane
+    /// survives iff it sits in the chronologically last vector, exactly as
+    /// before). The exp sum keeps the original single `vsum` accumulator
+    /// and add order, and the tail/normalize arithmetic is unchanged, so
+    /// outputs are bit-identical to the previous implementation.
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn softmax_inplace_avx2(v: &mut [f32]) {
         let n = v.len();
@@ -3815,8 +3864,17 @@ pub mod avx2 {
             return;
         }
         let p = v.as_mut_ptr();
-        let mut vmax = _mm256_set1_ps(f32::NEG_INFINITY);
+        let neg_inf = _mm256_set1_ps(f32::NEG_INFINITY);
+        let (mut v0, mut v1, mut v2, mut v3) = (neg_inf, neg_inf, neg_inf, neg_inf);
         let mut j = 0usize;
+        while j + 32 <= n {
+            v0 = _mm256_max_ps(v0, _mm256_loadu_ps(p.add(j)));
+            v1 = _mm256_max_ps(v1, _mm256_loadu_ps(p.add(j + 8)));
+            v2 = _mm256_max_ps(v2, _mm256_loadu_ps(p.add(j + 16)));
+            v3 = _mm256_max_ps(v3, _mm256_loadu_ps(p.add(j + 24)));
+            j += 32;
+        }
+        let mut vmax = _mm256_max_ps(_mm256_max_ps(v0, v1), _mm256_max_ps(v2, v3));
         while j + 8 <= n {
             vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(p.add(j)));
             j += 8;
@@ -3844,7 +3902,7 @@ pub mod avx2 {
         let mut vsum = _mm256_setzero_ps();
         j = 0;
         while j + 8 <= n {
-            let e = exp_ps_avx2(_mm256_sub_ps(_mm256_loadu_ps(p.add(j)), vmx));
+            let e = exp_ps_avx2_nonpos(_mm256_sub_ps(_mm256_loadu_ps(p.add(j)), vmx));
             _mm256_storeu_ps(p.add(j), e);
             vsum = _mm256_add_ps(vsum, e);
             j += 8;
@@ -6667,6 +6725,180 @@ mod tests {
         let mut one = vec![3.25f32];
         softmax_inplace(&mut one);
         assert_eq!(one[0], 1.0);
+    }
+
+    /// The multi-accumulator max + nonpos-exp softmax must be bit-identical
+    /// to the previous single-accumulator implementation (full-clamp exp)
+    /// for every size/distribution, including degenerate and NaN inputs.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn softmax_bit_exact_vs_previous_impl() {
+        if !has_avx2() {
+            return;
+        }
+        use std::arch::x86_64::*;
+        // Replica of the pre-change softmax_inplace_avx2.
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn reference(v: &mut [f32]) {
+            let n = v.len();
+            if n == 0 {
+                return;
+            }
+            let p = v.as_mut_ptr();
+            let mut vmax = _mm256_set1_ps(f32::NEG_INFINITY);
+            let mut j = 0usize;
+            while j + 8 <= n {
+                vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(p.add(j)));
+                j += 8;
+            }
+            let mut mx = avx2::hmax256(vmax);
+            while j < n {
+                mx = mx.max(*p.add(j));
+                j += 1;
+            }
+            if !mx.is_finite() {
+                let mut s = 0f32;
+                for x in v.iter_mut() {
+                    let e = (*x - mx).exp();
+                    *x = e;
+                    s += e;
+                }
+                let inv = 1.0 / s;
+                for x in v.iter_mut() {
+                    *x *= inv;
+                }
+                return;
+            }
+            let vmx = _mm256_set1_ps(mx);
+            let mut vsum = _mm256_setzero_ps();
+            j = 0;
+            while j + 8 <= n {
+                let e = avx2::exp_ps_avx2(_mm256_sub_ps(_mm256_loadu_ps(p.add(j)), vmx));
+                _mm256_storeu_ps(p.add(j), e);
+                vsum = _mm256_add_ps(vsum, e);
+                j += 8;
+            }
+            let mut sum = avx2::hsum256(vsum);
+            while j < n {
+                let e = (*p.add(j) - mx).exp();
+                *p.add(j) = e;
+                sum += e;
+                j += 1;
+            }
+            let vinv = _mm256_set1_ps(1.0 / sum);
+            j = 0;
+            while j + 8 <= n {
+                _mm256_storeu_ps(p.add(j), _mm256_mul_ps(_mm256_loadu_ps(p.add(j)), vinv));
+                j += 8;
+            }
+            while j < n {
+                *p.add(j) = *p.add(j) * (1.0 / sum);
+                j += 1;
+            }
+        }
+        fn check(orig: &[f32]) {
+            let mut got = orig.to_vec();
+            let mut want = orig.to_vec();
+            softmax_inplace(&mut got);
+            unsafe { reference(&mut want) };
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(g.to_bits(), w.to_bits(), "softmax bit mismatch n={} i={} orig={} got={} want={}", orig.len(), i, orig[i], g, w);
+            }
+        }
+        let mut s = 0x1234_5678_9abc_def0u64;
+        let rnd = |s: &mut u64| ((lcg(s) as f32) / (1u64 << 31) as f32);
+        for &n in &[0usize, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 255, 256, 257, 512, 1000, 1024, 4096, 8192] {
+            for &(scale, off) in &[(20.0f32, 10.0f32), (2.0, 0.7), (400.0, 140.0), (0.02, 0.007)] {
+                let v: Vec<f32> = (0..n).map(|_| rnd(&mut s) * scale - off).collect();
+                check(&v);
+            }
+            if n > 0 {
+                check(&vec![0.0f32; n]);
+                let mut v: Vec<f32> = (0..n).map(|i| -(i as f32) * 0.37).collect();
+                check(&v);
+                v[0] = 30.0;
+                check(&v);
+                // Sprinkle -inf (masked-entry-like) through a finite row.
+                let mut v: Vec<f32> = (0..n).map(|_| rnd(&mut s) * 8.0 - 3.0).collect();
+                for i in (0..n).step_by(17) {
+                    v[i] = f32::NEG_INFINITY;
+                }
+                check(&v);
+            }
+        }
+        // NaN position sweep: single-NaN rows at two sizes.
+        for &n in &[64usize, 255] {
+            for pos in 0..n {
+                let mut v = vec![1.0f32; n];
+                v[pos] = f32::NAN;
+                check(&v);
+            }
+        }
+        check(&vec![f32::NEG_INFINITY; 64]);
+        check(&vec![f32::INFINITY; 64]);
+        check(&vec![f32::NAN; 64]);
+    }
+
+    /// `exp_ps_avx2_nonpos` must be bit-identical to `exp_ps_avx2` for every
+    /// `x <= 0` input: dense sweep plus the exact rounding-tie points
+    /// `(k +/- 0.5) / log2(e)` (and +/-1 ulp) where cvtps vs round_ps could
+    /// in principle disagree on ties.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn exp_nonpos_matches_exp() {
+        if !has_avx2() {
+            return;
+        }
+        use std::arch::x86_64::*;
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn check8(xs: [f32; 8]) {
+            let x = _mm256_setr_ps(xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7]);
+            let a = avx2::exp_ps_avx2(x);
+            let b = avx2::exp_ps_avx2_nonpos(x);
+            let mut oa = [0f32; 8];
+            let mut ob = [0f32; 8];
+            _mm256_storeu_ps(oa.as_mut_ptr(), a);
+            _mm256_storeu_ps(ob.as_mut_ptr(), b);
+            for i in 0..8 {
+                assert_eq!(oa[i].to_bits(), ob[i].to_bits(), "exp mismatch x={} got={} want={}", xs[i], ob[i], oa[i]);
+            }
+        }
+        // Dense sweep over the softmax-reachable range, in 8-wide chunks.
+        let mut chunk = [0f32; 8];
+        let mut idx = 0usize;
+        let mut x = -200.0f32;
+        while x <= 0.0 {
+            chunk[idx] = x;
+            idx += 1;
+            if idx == 8 {
+                unsafe { check8(chunk) };
+                idx = 0;
+            }
+            x += 0.001;
+        }
+        if idx > 0 {
+            while idx < 8 {
+                chunk[idx] = 0.0;
+                idx += 1;
+            }
+            unsafe { check8(chunk) };
+        }
+        // Rounding ties and integer boundaries, +-1 ulp each.
+        let mut pts: Vec<f32> = Vec::new();
+        for k in -126..=0i32 {
+            for &c in &[k as f32 - 0.5, k as f32, k as f32 + 0.5] {
+                let v = c / std::f32::consts::LOG2_E;
+                pts.push(v);
+                pts.push(f32::from_bits(v.to_bits().wrapping_add(1)));
+                pts.push(f32::from_bits(v.to_bits().wrapping_sub(1)));
+            }
+        }
+        pts.extend_from_slice(&[0.0, -0.0, f32::NEG_INFINITY, f32::NAN, -87.4, -126.0, -1e30, -1e-30]);
+        for c in pts.chunks(8) {
+            let mut chunk = [0.0f32; 8];
+            chunk[..c.len()].copy_from_slice(c);
+            unsafe { check8(chunk) };
+        }
     }
 
     #[test]
