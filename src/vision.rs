@@ -1771,6 +1771,27 @@ unsafe fn hsum256(v: __m256) -> f32 {
     _mm_cvtss_f32(s)
 }
 
+/// Horizontal sums of 8 independent dot-product accumulators in one pass:
+/// transposes the 8x8 (dot x lane) matrix, then applies the exact same
+/// pairwise tree as `hsum256` elementwise across dots:
+/// `((a0+a4)+(a1+a5)) + ((a2+a6)+(a3+a7))` per dot. Elementwise vector adds
+/// preserve each dot's summation order, so results are bit-identical to
+/// calling `hsum256` on each accumulator, at roughly half the shuffle-port
+/// pressure (one 8x8 transpose + 7 adds vs 8x (extract + 2 hadd)).
+/// Output lane `d` holds the total of input accumulator `d`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hsum8_batched_avx2(a: [__m256; 8]) -> __m256 {
+    let t = transpose8_avx2(a); // t[l][d] = lane l of accumulator d
+    let p0 = _mm256_add_ps(t[0], t[4]);
+    let p1 = _mm256_add_ps(t[1], t[5]);
+    let p2 = _mm256_add_ps(t[2], t[6]);
+    let p3 = _mm256_add_ps(t[3], t[7]);
+    let q0 = _mm256_add_ps(p0, p1);
+    let q1 = _mm256_add_ps(p2, p3);
+    _mm256_add_ps(q0, q1)
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn rmsnorm_row_avx2(src: *const f32, weight: *const f32, eps: f32, out: *mut f32, d: usize) {
@@ -2702,6 +2723,108 @@ unsafe fn attn_head_v2_avx2(q: *const f32, k: *const f32, v: *const f32, n: usiz
     debug_assert_eq!(i0, n);
 }
 
+/// Blocked attention v2 with transpose-batched score reductions
+/// (`hsum8_batched_avx2`, bit-identical totals to v2's per-dot `hsum256`).
+/// Same 4-query x 2-key score tiles, softmax, and 4-query x 16-dim value
+/// phase as `attn_head_v2_avx2`; only the 8 horizontal reductions per tile
+/// are batched into one 8x8 transpose + elementwise tree adds, then spilled
+/// to a stack array and scattered to the 4 strided score rows.
+/// Requires n % 4 == 0, exactly like v2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn attn_head_v2t_avx2(q: *const f32, k: *const f32, v: *const f32, n: usize, q_stride: usize, kv_stride: usize, out_off: usize, out: *mut f32, out_stride: usize, scale: f32, scores: *mut f32) {
+    let vs = _mm256_set1_ps(scale);
+    let mut i0 = 0usize;
+    while i0 + 4 <= n {
+        // ---- scores: 4 queries x 2 keys, batched reduction ----
+        let qp0 = q.add(i0 * q_stride);
+        let qp1 = q.add((i0 + 1) * q_stride);
+        let qp2 = q.add((i0 + 2) * q_stride);
+        let qp3 = q.add((i0 + 3) * q_stride);
+        let mut j0 = 0usize;
+        while j0 + 2 <= n {
+            let kp0 = k.add(j0 * kv_stride);
+            let kp1 = k.add((j0 + 1) * kv_stride);
+            let (mut a00, mut a01) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+            let (mut a10, mut a11) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+            let (mut a20, mut a21) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+            let (mut a30, mut a31) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+            let mut kk = 0usize;
+            while kk < HEAD_DIM {
+                let qv0 = _mm256_loadu_ps(qp0.add(kk));
+                let qv1 = _mm256_loadu_ps(qp1.add(kk));
+                let qv2 = _mm256_loadu_ps(qp2.add(kk));
+                let qv3 = _mm256_loadu_ps(qp3.add(kk));
+                let kv0 = _mm256_loadu_ps(kp0.add(kk));
+                let kv1 = _mm256_loadu_ps(kp1.add(kk));
+                a00 = _mm256_fmadd_ps(qv0, kv0, a00); a01 = _mm256_fmadd_ps(qv0, kv1, a01);
+                a10 = _mm256_fmadd_ps(qv1, kv0, a10); a11 = _mm256_fmadd_ps(qv1, kv1, a11);
+                a20 = _mm256_fmadd_ps(qv2, kv0, a20); a21 = _mm256_fmadd_ps(qv2, kv1, a21);
+                a30 = _mm256_fmadd_ps(qv3, kv0, a30); a31 = _mm256_fmadd_ps(qv3, kv1, a31);
+                kk += 8;
+            }
+            let tot = _mm256_mul_ps(hsum8_batched_avx2([a00, a10, a20, a30, a01, a11, a21, a31]), vs);
+            let mut tmp = [0f32; 8];
+            _mm256_storeu_ps(tmp.as_mut_ptr(), tot);
+            *scores.add(j0) = tmp[0];
+            *scores.add(n + j0) = tmp[1];
+            *scores.add(2 * n + j0) = tmp[2];
+            *scores.add(3 * n + j0) = tmp[3];
+            *scores.add(j0 + 1) = tmp[4];
+            *scores.add(n + j0 + 1) = tmp[5];
+            *scores.add(2 * n + j0 + 1) = tmp[6];
+            *scores.add(3 * n + j0 + 1) = tmp[7];
+            j0 += 2;
+        }
+        for a in 0..4 {
+            softmax_inplace(scores.add(a * n), n);
+        }
+        // ---- values: 4 queries x 16 dims (identical to v2) ----
+        let mut d0 = 0usize;
+        while d0 < HEAD_DIM {
+            let (mut o00, mut o01) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+            let (mut o10, mut o11) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+            let (mut o20, mut o21) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+            let (mut o30, mut o31) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+            for j in 0..n {
+                let vp = v.add(j * kv_stride + d0);
+                let vv0 = _mm256_loadu_ps(vp);
+                let vv1 = _mm256_loadu_ps(vp.add(8));
+                let b0 = _mm256_broadcast_ss(&*scores.add(j));
+                let b1 = _mm256_broadcast_ss(&*scores.add(n + j));
+                let b2 = _mm256_broadcast_ss(&*scores.add(2 * n + j));
+                let b3 = _mm256_broadcast_ss(&*scores.add(3 * n + j));
+                o00 = _mm256_fmadd_ps(b0, vv0, o00); o01 = _mm256_fmadd_ps(b0, vv1, o01);
+                o10 = _mm256_fmadd_ps(b1, vv0, o10); o11 = _mm256_fmadd_ps(b1, vv1, o11);
+                o20 = _mm256_fmadd_ps(b2, vv0, o20); o21 = _mm256_fmadd_ps(b2, vv1, o21);
+                o30 = _mm256_fmadd_ps(b3, vv0, o30); o31 = _mm256_fmadd_ps(b3, vv1, o31);
+            }
+            _mm256_storeu_ps(out.add(i0 * out_stride + out_off + d0), o00);
+            _mm256_storeu_ps(out.add(i0 * out_stride + out_off + d0 + 8), o01);
+            _mm256_storeu_ps(out.add((i0 + 1) * out_stride + out_off + d0), o10);
+            _mm256_storeu_ps(out.add((i0 + 1) * out_stride + out_off + d0 + 8), o11);
+            _mm256_storeu_ps(out.add((i0 + 2) * out_stride + out_off + d0), o20);
+            _mm256_storeu_ps(out.add((i0 + 2) * out_stride + out_off + d0 + 8), o21);
+            _mm256_storeu_ps(out.add((i0 + 3) * out_stride + out_off + d0), o30);
+            _mm256_storeu_ps(out.add((i0 + 3) * out_stride + out_off + d0 + 8), o31);
+            d0 += 16;
+        }
+        i0 += 4;
+    }
+    debug_assert_eq!(i0, n);
+}
+
+/// Attention scores reduction: 1 = transpose-batched hsum (default),
+/// 0 = v2 per-dot hsum (`BRR_VISION_SCORES=v2`); both bit-identical.
+/// See `attn_head_avx2`.
+fn attn_scores_variant() -> u8 {
+    static C: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *C.get_or_init(|| match std::env::var("BRR_VISION_SCORES").ok().as_deref() {
+        Some("v2") => 0,
+        _ => 1,
+    })
+}
+
 /// Fused gate_up+SiLU epilogue opt-out (`BRR_VISION_NO_FUSED_SILU=1` uses
 /// the separate GEMM + pair epilogue fallback path; default on).
 fn fused_silu_enabled() -> bool {
@@ -2729,7 +2852,10 @@ unsafe fn attn_head_avx2(
     scores: *mut f32,
 ) {
     if n % 4 == 0 {
-        attn_head_v2_avx2(q, k, v, n, q_stride, kv_stride, out_off, out, out_stride, scale, scores);
+        match attn_scores_variant() {
+            1 => attn_head_v2t_avx2(q, k, v, n, q_stride, kv_stride, out_off, out, out_stride, scale, scores),
+            _ => attn_head_v2_avx2(q, k, v, n, q_stride, kv_stride, out_off, out, out_stride, scale, scores),
+        }
         return;
     }
     let qoff = out_off;
@@ -4112,6 +4238,49 @@ mod tests {
         gemm(&x, m, k, &inter_p, 2 * ffn, &mut gu2, 1, None);
         pair_silu_gate_up(&gu2, &mut got2, m, ffn, 1);
         assert_eq!(want, got2, "fallback pair_silu differs");
+    }
+
+    #[test]
+    fn attn_v2t_bit_exact_vs_v2() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !has_avx2_fma() {
+                return;
+            }
+            // Deterministic pseudo-random inputs; non-production strides and
+            // offsets (q_stride 96, kv_stride 64 = HEAD_DIM packed, out_off 8,
+            // out_stride 128) plus n values that are multiples of 4 but not
+            // all multiples of 8, to pin down tile-boundary handling.
+            let mut s = 0x2545F491u32;
+            let mut rnd = move || {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                (s >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+            };
+            for &n in &[4usize, 8, 12, 20, 36, 64] {
+                let (q_stride, kv_stride, out_off, out_stride) = (96usize, HEAD_DIM, 8usize, 128usize);
+                let q: Vec<f32> = (0..n * q_stride).map(|_| rnd()).collect();
+                let k: Vec<f32> = (0..n * kv_stride).map(|_| rnd()).collect();
+                let v: Vec<f32> = (0..n * kv_stride).map(|_| rnd()).collect();
+                let scale = 0.125f32;
+                let run = |mode: u8| -> Vec<f32> {
+                    let mut out = vec![f32::NAN; n * out_stride];
+                    let mut scores = vec![0f32; 8 * n];
+                    unsafe {
+                        if mode == 0 {
+                            attn_head_v2_avx2(q.as_ptr(), k.as_ptr(), v.as_ptr(), n, q_stride, kv_stride, out_off, out.as_mut_ptr(), out_stride, scale, scores.as_mut_ptr());
+                        } else {
+                            attn_head_v2t_avx2(q.as_ptr(), k.as_ptr(), v.as_ptr(), n, q_stride, kv_stride, out_off, out.as_mut_ptr(), out_stride, scale, scores.as_mut_ptr());
+                        }
+                    }
+                    out
+                };
+                let want = run(0);
+                let got = run(1);
+                for i in 0..got.len() {
+                    assert_eq!(got[i].to_bits(), want[i].to_bits(), "n={n} v2t mismatch at {i}: got {} want {}", got[i], want[i]);
+                }
+            }
+        }
     }
 
     #[test]

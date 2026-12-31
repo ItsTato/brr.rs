@@ -196,3 +196,33 @@ e2e greedy generated_ids identical to the pre-change binary on
 shapes.png and cat_couch.png.
 * `encode` holds the workspace mutex for the whole call, so concurrent encodes
   from multiple threads serialize (safe, no aliasing).
+
+## Wave-4 vision attention scores (2026-12-31)
+
+Scores-phase experiment: the v2 kernel (4-query x 2-key tiles) finishes each
+tile with 8 independent `hsum256` reductions (extract + hadd + hadd each,
+shuffle-port heavy). `hsum8_batched_avx2` transposes the 8x8 (dot x lane)
+accumulator matrix once (`transpose8_avx2`) and applies the identical
+pairwise tree `((a0+a4)+(a1+a5))+((a2+a6)+(a3+a7))` elementwise across dots,
+so every score is bit-identical to v2 (vector adds preserve per-dot order).
+This is now the default for `n % 4 == 0` via `attn_head_v2t_avx2` (same
+tiles, softmax, and value phase as v2); `BRR_VISION_SCORES=v2` restores the
+per-dot hsum path. Bit-exactness: standalone scores microbench (0 mismatches
+vs v2 over 4096 scores), `attn_v2t_bit_exact_vs_v2` unit test (full-head
+outputs, several n/strides), HF golden activations all 5 grids unchanged,
+bench_512 invariants unchanged (absmax 0.2820, l2 19.4678), image/text
+generated_ids identical to the pre-wave-4 binary.
+
+Measurements (i5-10310U, 4 threads, interleaved same-window):
+- Scores microbench (n=1024): 1 thread ms/head-pass v2 2.593 vs 4x2t 2.408
+  (-7%); 4 threads/16 heads 17.92 vs 17.76 ms.
+- bench_512 focused A/B (attn.heads x6 per encode, 4 paired rounds):
+  new 0.2455 s vs v2 0.2530 s median (-3.0%); per-round paired medians
+  -8.8% / -3.8% / -4.7% / -2.0%; encode wall median 2.092 vs 2.127 s.
+
+Negative results (all bit-identical scores, not shipped): 2x4 transpose
+tiling with 128-bit stores (micro 4T +9%, encode mean neutral; dropped),
+1x8 transpose (much slower, Q-load bound), 2x4 with scalar hsums (control,
+slower). A no-hsum "ceiling" probe was invalid (compiler DCE'd unused FMA
+chains) and is not used as evidence. Prior known losers (8-query attention
+v3, 8-query value phase) were not retried.
