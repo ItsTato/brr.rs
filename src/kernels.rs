@@ -4176,20 +4176,57 @@ pub mod avx2 {
         }
     }
 
+    /// One 8-lane SwiGLU step: `(gv * uv) / (1 + exp(-gv))` with the exact
+    /// [`exp_ps_avx2`] polynomial and IEEE division rounding of the original
+    /// scalar-lane loop. Scheduling several steps per iteration (below) only
+    /// reorders independent lanes, so results are bit-identical.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn silu_mul_step_avx2(gv: __m256, uv: __m256) -> __m256 {
+        let ex = exp_ps_avx2(_mm256_sub_ps(_mm256_setzero_ps(), gv));
+        _mm256_div_ps(_mm256_mul_ps(gv, uv), _mm256_add_ps(_mm256_set1_ps(1.0), ex))
+    }
+
     /// Vectorized exp(-x) based SwiGLU.
+    ///
+    /// Wave-4 standalone pass: 4 independent 8-lane steps per iteration
+    /// (32 elements) for instruction-level parallelism. Every lane computes
+    /// exactly the original [`silu_mul_step_avx2`] expression and the scalar
+    /// tail below is unchanged, so output is bit-identical to the previous
+    /// one-lane-at-a-time loop (see `silu_mul_avx2_bit_exact` test).
+    /// Software prefetch, non-temporal stores, and magic/cvt rounding
+    /// variants of the exp were measured and rejected (see README wave-4
+    /// note): prefetch helped only the isolated DRAM-streaming microbench
+    /// and did not reproduce in the model's interleaved profile.
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn silu_mul_avx2(gate: &mut [f32], up: &[f32]) {
         let n = gate.len();
         let gp = gate.as_mut_ptr();
         let upp = up.as_ptr();
-        let one = _mm256_set1_ps(1.0);
         let mut i = 0usize;
+        while i + 32 <= n {
+            let g0 = _mm256_loadu_ps(gp.add(i));
+            let g1 = _mm256_loadu_ps(gp.add(i + 8));
+            let g2 = _mm256_loadu_ps(gp.add(i + 16));
+            let g3 = _mm256_loadu_ps(gp.add(i + 24));
+            let u0 = _mm256_loadu_ps(upp.add(i));
+            let u1 = _mm256_loadu_ps(upp.add(i + 8));
+            let u2v = _mm256_loadu_ps(upp.add(i + 16));
+            let u3 = _mm256_loadu_ps(upp.add(i + 24));
+            let r0 = silu_mul_step_avx2(g0, u0);
+            let r1 = silu_mul_step_avx2(g1, u1);
+            let r2 = silu_mul_step_avx2(g2, u2v);
+            let r3 = silu_mul_step_avx2(g3, u3);
+            _mm256_storeu_ps(gp.add(i), r0);
+            _mm256_storeu_ps(gp.add(i + 8), r1);
+            _mm256_storeu_ps(gp.add(i + 16), r2);
+            _mm256_storeu_ps(gp.add(i + 24), r3);
+            i += 32;
+        }
         while i + 8 <= n {
-            let x = _mm256_loadu_ps(gp.add(i));
-            let ex = exp_ps_avx2(_mm256_sub_ps(_mm256_setzero_ps(), x));
-            let denom = _mm256_add_ps(one, ex);
-            let upv = _mm256_loadu_ps(upp.add(i));
-            let res = _mm256_div_ps(_mm256_mul_ps(x, upv), denom);
+            let gv = _mm256_loadu_ps(gp.add(i));
+            let uv = _mm256_loadu_ps(upp.add(i));
+            let res = silu_mul_step_avx2(gv, uv);
             _mm256_storeu_ps(gp.add(i), res);
             i += 8;
         }
@@ -7738,6 +7775,85 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn silu_mul_avx2_bit_exact() {
+        if !has_avx2() {
+            return;
+        }
+        // Reference: the original one-lane-at-a-time loop -- exp_ps_avx2 step
+        // in 8-wide groups plus the scalar libm tail -- reimplemented here so
+        // any future change to silu_mul_avx2's scheduling, exp, or divisions
+        // must preserve bits exactly or fail this test.
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn ref_silu(gate: &[f32], up: &[f32], out: &mut [f32]) {
+            use std::arch::x86_64::*;
+            let n = gate.len();
+            let mut i = 0usize;
+            while i + 8 <= n {
+                let gv = _mm256_loadu_ps(gate.as_ptr().add(i));
+                let uv = _mm256_loadu_ps(up.as_ptr().add(i));
+                let ex = avx2::exp_ps_avx2(_mm256_sub_ps(_mm256_setzero_ps(), gv));
+                let r = _mm256_div_ps(_mm256_mul_ps(gv, uv), _mm256_add_ps(_mm256_set1_ps(1.0), ex));
+                _mm256_storeu_ps(out.as_mut_ptr().add(i), r);
+                i += 8;
+            }
+            while i < n {
+                let g = gate[i];
+                out[i] = (g / (1.0 + (-g).exp())) * up[i];
+                i += 1;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let check = |gate0: &[f32], up: &[f32]| {
+                let mut want = vec![0f32; gate0.len()];
+                unsafe { ref_silu(gate0, up, &mut want) };
+                let mut got = gate0.to_vec();
+                silu_mul(&mut got, up);
+                for i in 0..gate0.len() {
+                    assert_eq!(got[i].to_bits(), want[i].to_bits(), "silu mismatch at {i} gate={:?}", gate0[i]);
+                }
+            };
+            let mut st = 0x5101u64;
+            let mut rnd_gate = |st: &mut u64| ((lcg(st) % 60000) as f32) * 0.001 - 30.0;
+            let mut rnd_up = |st: &mut u64| ((lcg(st) % 10000) as f32) * 0.001 - 5.0;
+            // Sizes covering the u4 main loop, the 8-wide remainder loop, and
+            // the scalar tail.
+            for &n in &[0usize, 1, 7, 8, 9, 31, 32, 33, 63, 64, 65, 100003] {
+                let gate0: Vec<f32> = (0..n).map(|_| rnd_gate(&mut st)).collect();
+                let up: Vec<f32> = (0..n).map(|_| rnd_up(&mut st)).collect();
+                check(&gate0, &up);
+            }
+            // Dense sweep over the exp clamp range and beyond.
+            let m = 400_001usize;
+            let gate0: Vec<f32> = (0..m).map(|i| (i as f32) * 0.001 - 200.0).collect();
+            let up: Vec<f32> = (0..m).map(|i| ((i % 7919) as f32) * 0.01 - 40.0).collect();
+            check(&gate0, &up);
+            // Special values: zeros, subnormals, clamp boundaries, extremes,
+            // non-finite (must match the reference lane-for-lane).
+            let specials = [
+                0.0f32, -0.0, 1e-42, -1e-42, f32::from_bits(1), 1e-38, -87.0, -88.0, -100.0, 100.0, 127.0, -127.0, 1000.0, -1000.0, f32::MAX, f32::MIN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 0.5, -0.5, 87.336, -87.336,
+            ];
+            let reps = 64usize;
+            let gate0: Vec<f32> = specials.iter().copied().cycle().take(specials.len() * reps).collect();
+            let up: Vec<f32> = (0..gate0.len()).map(|i| ((i % 7) as f32) - 3.0).collect();
+            check(&gate0, &up);
+            // Parallel path on a size divisible by every worker's 32-wide
+            // loop (no per-chunk scalar tails): must match the reference.
+            let n = 98304usize;
+            let gate0: Vec<f32> = (0..n).map(|_| rnd_gate(&mut st)).collect();
+            let up: Vec<f32> = (0..n).map(|_| rnd_up(&mut st)).collect();
+            let mut want = vec![0f32; n];
+            unsafe { ref_silu(&gate0, &up, &mut want) };
+            let mut got = gate0.clone();
+            silu_mul_par(&mut got, &up, &Pool::new(4));
+            for i in 0..n {
+                assert_eq!(got[i].to_bits(), want[i].to_bits(), "silu_mul_par mismatch at {i}");
+            }
+        }
+    }
+
     #[test]
     fn xquant_silu_mul_matches_unfused() {
         if !has_avx2() {
