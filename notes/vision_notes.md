@@ -332,3 +332,52 @@ window, 4 threads):
   (baseline ~7e-7), rel 4.0e-6. Image generated_ids identical to
   `brr_final6` on shapes.png / chart_sales.png / cat_couch.png; lib
   tests 159 passed.
+
+## Wave-4 spatial conv measurements (2026-12-31, base 694a4ea)
+
+Profile first (`BRR_VISION_PROFILE=1 bench_breakdown`, 32x32, 4 threads):
+`conv.spatial` 0.0207 s and `conv.gate` 0.0108 s of a 2.50 s vprof total
+(~1.2% of encode). The spatial conv has only 9 taps, so it is
+load/latency-bound rather than FMA-bound: the original loop carries a
+single 9-deep dependent FMA chain per 8-channel vector.
+
+Isolated kernel microbench (32x32, interleaved rounds, medians; every
+variant first verified bitwise against the original per-column loop):
+
+| variant | 1 thread | 4 threads |
+|---|---|---|
+| original (1 vector/col) | 3.208 ms | 1.450 ms |
+| **oc4: 4 channel vectors (landed)** | **1.434 ms (-55%)** | **1.128 ms (-22%)** |
+| cb2kw (2-col kw-loop) | 1.254 ms (-61%) | 1.233 ms (-15%) |
+| cb4kw / cb4oc2 | 1.50-1.52 ms | 1.35 ms (-7%) |
+| cb4reuse (4-col, input-vector reuse) | 1.602 ms (-50%) | 1.377 ms (-5%) |
+| cb4reuse + channel tiles 32/64/128 | 1.60-1.73 ms | 1.41-1.47 ms (neutral) |
+| r2cb4reuse (two output rows) | 1.459 ms (-55%) | 1.484 ms (+2%) |
+| cb8kw | 1.769 ms | 1.399 ms (-4%) |
+
+Landed: unroll the channel loop by 4 vectors (32 channels, four
+accumulator chains) in `spatial_conv_row_avx2`, keeping the original loop
+as the tail. Per-output tap order, FMA chain and C-gate multiply are
+unchanged (bit-identical; new unit test
+`spatial_conv_dw_gated_bit_exact_vs_col_ref`, 11 shapes 1x1..32x32 at 1
+and 4 threads, vs the original per-column loop kept as the test
+reference). Column blocking did not pay at 4 threads: explicit
+input-vector reuse needs 4 accumulators + 3 weights + 6 live inputs and
+spills, and at 4 threads the kernel is aggregate-bandwidth-bound so
+load-count reductions mostly stop mattering, while the extra
+independent accumulator chains directly hide FMA latency.
+
+In-situ ABBA A/B vs a fresh unmodified-694a4ea build (8 runs/side,
+`bench_breakdown`, 4 threads): `conv.spatial` median 0.0146 -> 0.0111 s
+(-24%), encode layer-sum wall 1.988 -> 1.974 s (-0.7%), layer CPU
+7.615 -> 7.590 s. `bench_512` (2 ABBA rounds x 5 iters): median wall
+2.125 -> 2.102 s (-1.1%), absmax/l2 identical (0.2820 / 19.4678). A
+4-column-reuse variant measured in-situ during development
+(`conv.spatial` -12%) was superseded by the channel unroll. The
+separate scalar-autovectorized `B*X` gate pass and the fused C-gate
+multiply in the conv are unchanged; on-the-fly gated recomputation was
+not pursued because explicit AVX gated-mul previously regressed vs the
+autovectorized scalar loop.
+
+Verification: lib tests 158 passed / 0 failed / 4 ignored, HF golden
+vision 5/5, text parity 27/27 and image parity 3/3 vs `brr_final6`.

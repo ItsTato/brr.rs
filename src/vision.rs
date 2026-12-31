@@ -1104,6 +1104,13 @@ fn spatial_conv_dw_gated(
     }
 }
 
+/// Depthwise 3x3 row kernel, unrolled over four channel vectors (32
+/// channels) per iteration. Each of the four accumulators sees exactly the
+/// original per-column tap order (kh, then kw) starting from zero, and the
+/// C-gate multiply is the same vector mul, so results are bit-identical to
+/// the scalar-vector loop. The four independent accumulator chains hide FMA
+/// latency and use both FMA ports without extra loads (measured wave-4:
+/// -22% spatial-conv time at 4 threads, -55% at 1 thread, isolated 32x32).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn spatial_conv_row_avx2(
@@ -1119,6 +1126,36 @@ unsafe fn spatial_conv_row_avx2(
         let op = out.add((r * gw + c) * HIDDEN);
         let cp = proj.add(((r * gw + c) * 3 + 1) * HIDDEN);
         let mut oc = 0usize;
+        while oc + 32 <= HIDDEN {
+            let mut a0 = _mm256_setzero_ps();
+            let mut a1 = _mm256_setzero_ps();
+            let mut a2 = _mm256_setzero_ps();
+            let mut a3 = _mm256_setzero_ps();
+            for kh in 0..3 {
+                let rr = r as isize + kh as isize - 1;
+                if rr < 0 || rr >= gh as isize {
+                    continue;
+                }
+                for kw in 0..3 {
+                    let cc = c as isize + kw as isize - 1;
+                    if cc < 0 || cc >= gw as isize {
+                        continue;
+                    }
+                    let tap = kh * 3 + kw;
+                    let ip = inp.add((rr as usize * gw + cc as usize) * HIDDEN + oc);
+                    let wp = w_t.add(tap * HIDDEN + oc);
+                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(ip), _mm256_loadu_ps(wp), a0);
+                    a1 = _mm256_fmadd_ps(_mm256_loadu_ps(ip.add(8)), _mm256_loadu_ps(wp.add(8)), a1);
+                    a2 = _mm256_fmadd_ps(_mm256_loadu_ps(ip.add(16)), _mm256_loadu_ps(wp.add(16)), a2);
+                    a3 = _mm256_fmadd_ps(_mm256_loadu_ps(ip.add(24)), _mm256_loadu_ps(wp.add(24)), a3);
+                }
+            }
+            _mm256_storeu_ps(op.add(oc), _mm256_mul_ps(a0, _mm256_loadu_ps(cp.add(oc))));
+            _mm256_storeu_ps(op.add(oc + 8), _mm256_mul_ps(a1, _mm256_loadu_ps(cp.add(oc + 8))));
+            _mm256_storeu_ps(op.add(oc + 16), _mm256_mul_ps(a2, _mm256_loadu_ps(cp.add(oc + 16))));
+            _mm256_storeu_ps(op.add(oc + 24), _mm256_mul_ps(a3, _mm256_loadu_ps(cp.add(oc + 24))));
+            oc += 32;
+        }
         while oc < HIDDEN {
             let mut acc = _mm256_setzero_ps();
             for kh in 0..3 {
@@ -1137,8 +1174,7 @@ unsafe fn spatial_conv_row_avx2(
                     acc = _mm256_fmadd_ps(_mm256_loadu_ps(ip), _mm256_loadu_ps(wp), acc);
                 }
             }
-            let g = _mm256_loadu_ps(cp.add(oc));
-            _mm256_storeu_ps(op.add(oc), _mm256_mul_ps(acc, g));
+            _mm256_storeu_ps(op.add(oc), _mm256_mul_ps(acc, _mm256_loadu_ps(cp.add(oc))));
             oc += 8;
         }
     }
@@ -4877,6 +4913,80 @@ mod tests {
                 absmax,
                 norm
             );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn spatial_conv_col_ref_avx2(
+        inp: *const f32,
+        w_t: *const f32,
+        proj: *const f32,
+        r: usize,
+        c: usize,
+        gh: usize,
+        gw: usize,
+        out: *mut f32,
+    ) {
+        let op = out.add((r * gw + c) * HIDDEN);
+        let cp = proj.add(((r * gw + c) * 3 + 1) * HIDDEN);
+        let mut oc = 0usize;
+        while oc < HIDDEN {
+            let mut acc = _mm256_setzero_ps();
+            for kh in 0..3 {
+                let rr = r as isize + kh as isize - 1;
+                if rr < 0 || rr >= gh as isize {
+                    continue;
+                }
+                for kw in 0..3 {
+                    let cc = c as isize + kw as isize - 1;
+                    if cc < 0 || cc >= gw as isize {
+                        continue;
+                    }
+                    let tap = kh * 3 + kw;
+                    let ip = inp.add((rr as usize * gw + cc as usize) * HIDDEN + oc);
+                    let wp = w_t.add(tap * HIDDEN + oc);
+                    acc = _mm256_fmadd_ps(_mm256_loadu_ps(ip), _mm256_loadu_ps(wp), acc);
+                }
+            }
+            _mm256_storeu_ps(op.add(oc), _mm256_mul_ps(acc, _mm256_loadu_ps(cp.add(oc))));
+            oc += 8;
+        }
+    }
+
+    #[test]
+    fn spatial_conv_dw_gated_bit_exact_vs_col_ref() {
+        // The channel-unrolled kernel must be bit-identical to computing
+        // every pixel with the original per-column AVX2 loop:
+        // same tap order, same FMA chain, same C-gate vector multiply.
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !has_avx2_fma() {
+                return;
+            }
+            for &(gh, gw) in &[(1usize, 1usize), (1, 4), (4, 1), (2, 2), (3, 5), (5, 3), (4, 6), (6, 10), (8, 8), (7, 9), (32, 32)] {
+                let n = gh * gw;
+                let mut s = 0x2545f491u32 ^ (gh as u32) << 8 ^ gw as u32;
+                let mut rnd = move || { s = s.wrapping_mul(1664525).wrapping_add(1013904223); (s >> 8) as f32 / (1u32 << 23) as f32 * 2.0 - 1.0 };
+                let inp: Vec<f32> = (0..n * HIDDEN).map(|_| rnd()).collect();
+                let proj: Vec<f32> = (0..n * 3 * HIDDEN).map(|_| rnd()).collect();
+                let w: Vec<f32> = (0..9 * HIDDEN).map(|_| rnd() * 0.3).collect();
+                let mut out_ref = vec![0f32; n * HIDDEN];
+                unsafe {
+                    for r in 0..gh {
+                        for c in 0..gw {
+                            spatial_conv_col_ref_avx2(inp.as_ptr(), w.as_ptr(), proj.as_ptr(), r, c, gh, gw, out_ref.as_mut_ptr());
+                        }
+                    }
+                }
+                for threads in [1usize, 4] {
+                    let mut got = vec![0f32; n * HIDDEN];
+                    spatial_conv_dw_gated(&inp, &w, &proj, gh, gw, &mut got, threads);
+                    for (i, (&a, &b)) in got.iter().zip(&out_ref).enumerate() {
+                        assert_eq!(a.to_bits(), b.to_bits(), "spatial conv mismatch gh={gh} gw={gw} threads={threads} i={i}: {a} vs {b}");
+                    }
+                }
+            }
         }
     }
 }
