@@ -472,6 +472,7 @@ fn load_f32_vec(g: &Gguf, name: &str) -> Result<Vec<f32>, String> {
     for c in b.chunks_exact(4) {
         v.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
     }
+    g.release_range(t.offset, t.nbytes);
     Ok(v)
 }
 
@@ -494,6 +495,7 @@ fn requant_q6_to_q4(g: &Gguf, name: &str, rows: usize, cols: usize) -> Result<Ma
         crate::quant::dequant_q6k_block(&raw[b * crate::quant::Q6_K_BLOCK_BYTES..(b + 1) * crate::quant::Q6_K_BLOCK_BYTES], &mut buf);
         crate::quant::quantize_q4k_block(&buf, &mut packed[b * crate::quant::Q4_K_PACKED_BYTES..(b + 1) * crate::quant::Q4_K_PACKED_BYTES]);
     }
+    g.release_range(t.offset, t.nbytes);
     Ok(Mat::from_q4k_quantized(rows, cols, packed))
 }
 
@@ -507,18 +509,20 @@ fn load_mat_expect_nt(g: &Gguf, name: &str, rows: usize, cols: usize, rep_nt: us
         return Err(format!("{name}: expected [{cols},{rows}], got [{c},{r}]"));
     }
     let b = g.tensor_bytes(name)?;
-    match t.ggml_type {
+    let mat = match t.ggml_type {
         GGML_TYPE_F32 => {
             let mut v = Vec::with_capacity(rows * cols);
             for x in b.chunks_exact(4) {
                 v.push(f32::from_le_bytes([x[0], x[1], x[2], x[3]]));
             }
-            Ok(Mat::from_f32(rows, cols, v))
+            Mat::from_f32(rows, cols, v)
         }
-        GGML_TYPE_Q4_K => Ok(Mat::from_q4k_raw_nt(rows, cols, b, rep_nt)),
-        GGML_TYPE_Q6_K => Ok(Mat::from_q6k_raw(rows, cols, b)),
-        ty => Err(format!("{name}: unsupported ggml type {ty}")),
-    }
+        GGML_TYPE_Q4_K => Mat::from_q4k_raw_nt(rows, cols, b, rep_nt),
+        GGML_TYPE_Q6_K => Mat::from_q6k_raw(rows, cols, b),
+        ty => return Err(format!("{name}: unsupported ggml type {ty}")),
+    };
+    g.release_range(t.offset, t.nbytes);
+    Ok(mat)
 }
 
 /// Load the conv kernel `[D, K]` from GGUF and transpose it to `[K][D]`.
@@ -545,6 +549,7 @@ fn load_conv_kernel(g: &Gguf, name: &str, d: usize, k: usize) -> Result<Vec<f32>
     } else {
         return Err(format!("{name}: unsupported conv type {}", t.ggml_type));
     }
+    g.release_range(t.offset, t.nbytes);
     Ok(out)
 }
 
@@ -574,8 +579,9 @@ impl Model {
                 assert_eq!(raw.len(), total_blocks * crate::quant::Q6_K_BLOCK_BYTES);
                 let mut packed = AlignedBytes::new(total_blocks * crate::quant::Q4_K_PACKED_BYTES);
                 let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(threads);
-                let nch = logical.min(8).max(1).min(total_blocks.max(1));
+                let nch = std::env::var("BRR_LOAD_HEAD_N").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0).map(|n| n.min(32)).unwrap_or_else(|| logical.min(8)).max(1).min(total_blocks.max(1));
                 let paddr = packed.as_mut_ptr() as usize;
+                let base_off = info.offset;
                 std::thread::scope(|scope| {
                     let mut handles = Vec::new();
                     for ci in 0..nch {
@@ -597,6 +603,7 @@ impl Model {
                                     out,
                                 );
                             }
+                            g.release_range(base_off + b0 * crate::quant::Q6_K_BLOCK_BYTES, (b1 - b0) * crate::quant::Q6_K_BLOCK_BYTES);
                         }));
                     }
                     for h in handles {
@@ -610,7 +617,7 @@ impl Model {
                 let t0h = std::time::Instant::now();
                 let row_bytes = d / 256 * crate::quant::Q4_K_BLOCK_BYTES;
                 let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(threads);
-                let nch = logical.min(8).max(1).min(cfg.vocab.max(1));
+                let nch = std::env::var("BRR_LOAD_HEAD_N").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0).map(|n| n.min(32)).unwrap_or_else(|| logical.min(8)).max(1).min(cfg.vocab.max(1));
                 let chunk_rows = cfg.vocab.div_ceil(nch);
                 let parts: Vec<Vec<u8>> = std::thread::scope(|scope| {
                     let mut handles = Vec::new();
@@ -646,11 +653,18 @@ impl Model {
         Ok(token_embd)
     }
 
-    fn load_layers(g: &Gguf, cfg: &Config) -> Result<Vec<Layer>, String> {
+    fn load_layers(g: &Gguf, cfg: &Config, default_workers: usize) -> Result<Vec<Layer>, String> {
         // Layers are independent tensors in the already-read GGUF buffer:
         // load them concurrently (single-threaded repack per tensor, since
         // layer-level parallelism already provides the concurrency).
-        let nworkers = crate::pool::physical_cores().min(8).max(1).min(cfg.n_layer.max(1));
+        // `default_workers` is chosen by the caller (see `load_weights`):
+        // when the head requantization runs concurrently on all logical
+        // threads, half the physical cores for layers measured fastest
+        // (fewer concurrent mmap fault streams / less fault-lock and DRAM
+        // contention); `BRR_LOAD_LAYERS_N` overrides either way.
+        let prof = std::env::var_os("BRR_LOAD_PROFILE").is_some();
+        let layer_times: std::sync::Mutex<Vec<(usize, f32)>> = std::sync::Mutex::new(Vec::new());
+        let nworkers = std::env::var("BRR_LOAD_LAYERS_N").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0).map(|n| n.min(32).max(1)).unwrap_or_else(|| default_workers.max(1)).min(cfg.n_layer.max(1));
         let slots: Vec<std::sync::Mutex<Option<Result<Layer, String>>>> =
             (0..cfg.n_layer).map(|_| std::sync::Mutex::new(None)).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -660,6 +674,7 @@ impl Model {
                 let slots = &slots;
                 let next = &next;
                 let first_err = &first_err;
+                let layer_times = &layer_times;
                 let g = &g;
                 let cfg = &cfg;
                 scope.spawn(move || loop {
@@ -670,7 +685,11 @@ impl Model {
                     if i >= cfg.n_layer {
                         break;
                     }
+                    let t_layer = if prof { Some(std::time::Instant::now()) } else { None };
                     let res = Self::load_layer_at(g, cfg, i);
+                    if let Some(t_layer) = t_layer {
+                        layer_times.lock().unwrap().push((i, t_layer.elapsed().as_secs_f32()));
+                    }
                     if let Err(e) = &res {
                         let mut er = first_err.lock().unwrap();
                         if er.is_none() {
@@ -681,6 +700,12 @@ impl Model {
                 });
             }
         });
+        if prof {
+            let mut lt = layer_times.into_inner().unwrap();
+            lt.sort_by_key(|&(i, _)| i);
+            let desc: Vec<String> = lt.iter().map(|(i, s)| format!("{i}:{s:.3}")).collect();
+            eprintln!("[loadprof] layers nworkers={nworkers} per-layer(s) {}", desc.join(" "));
+        }
         if let Some(e) = first_err.into_inner().unwrap() {
             return Err(e);
         }
@@ -696,9 +721,16 @@ impl Model {
     }
 
     pub fn load_weights(path: &Path, threads: usize) -> Result<Self, String> {
+        let prof = std::env::var_os("BRR_LOAD_PROFILE").is_some();
         let t0 = std::time::Instant::now();
         let g = Gguf::load(path)?;
+        if prof {
+            eprintln!("[loadprof] load_weights gguf+cfg start_after_gguf {:.3}s", t0.elapsed().as_secs_f32());
+        }
         let cfg = Config::from_gguf(&g)?;
+        if prof {
+            eprintln!("[loadprof] load_weights after_cfg {:.3}s", t0.elapsed().as_secs_f32());
+        }
         let d = cfg.n_embd;
         let hd = cfg.head_dim;
         // Head requantization is ALU-bound while per-layer Q4/Q6 loading is
@@ -706,21 +738,46 @@ impl Model {
         // fills memory stalls instead of adding its wall time on top of the
         // layer loads (measured ~15% faster weight-load compute phase).
         let overlap = std::env::var_os("BRR_NO_OVERLAP").is_none();
+        // Layer-worker count: with the concurrent head requantization
+        // (all logical threads) running, half the physical cores measured
+        // fastest for the layer repack streams (2 workers on this 4-core
+        // machine: -17% probe / `run` load time vs 4 workers; 1 worker and
+        // >4 workers were both slower). Without overlap (layers run alone
+        // after the head) or with `BRR_HEAD_FP=1` (head is a plain
+        // single-threaded Q6_K copy), all physical cores are used (capped
+        // at 8, as before). `BRR_LOAD_LAYERS_N` overrides in all cases.
+        let phys = crate::pool::physical_cores().min(8).max(1);
+        let head_requant = std::env::var_os("BRR_HEAD_FP").is_none();
+        let layer_workers = if overlap && head_requant { (phys / 2).max(1) } else { phys };
         let (token_embd, layers) = if overlap {
             std::thread::scope(|scope| -> Result<(Mat, Vec<Layer>), String> {
                 let hh = scope.spawn(|| Self::load_token_embd(&g, &cfg, threads));
-                let hl = scope.spawn(|| Self::load_layers(&g, &cfg));
+                let hl = scope.spawn(|| Self::load_layers(&g, &cfg, layer_workers));
                 let te = hh.join().map_err(|_| "head load thread panicked".to_string())??;
+                if prof {
+                    eprintln!("[loadprof] head done at {:.3}s (layers may still run)", t0.elapsed().as_secs_f32());
+                }
                 let ls = hl.join().map_err(|_| "layer load thread panicked".to_string())??;
+                if prof {
+                    eprintln!("[loadprof] layers done at {:.3}s", t0.elapsed().as_secs_f32());
+                }
                 Ok((te, ls))
             })?
         } else {
             let te = Self::load_token_embd(&g, &cfg, threads)?;
-            let ls = Self::load_layers(&g, &cfg)?;
+            let ls = Self::load_layers(&g, &cfg, layer_workers)?;
             (te, ls)
         };
+        let t_on = std::time::Instant::now();
         let output_norm = load_f32_vec(&g, "output_norm.weight")?;
+        if prof {
+            eprintln!("[loadprof] output_norm {:.3}s", t_on.elapsed().as_secs_f32());
+        }
+        let t_drop = std::time::Instant::now();
         drop(g);
+        if prof {
+            eprintln!("[loadprof] drop(gguf) {:.3}s", t_drop.elapsed().as_secs_f32());
+        }
 
         let mut kv: Vec<Option<KvCache>> = Vec::with_capacity(cfg.n_layer);
         let mut conv_states: Vec<Option<ConvState>> = Vec::with_capacity(cfg.n_layer);
@@ -738,7 +795,11 @@ impl Model {
             inv_freq_swa[i] = 1.0 / cfg.rope_theta_swa.powf((2 * i) as f32 / hd as f32);
         }
 
+        let t_pool = std::time::Instant::now();
         let pool = Pool::new(threads.max(1));
+        if prof {
+            eprintln!("[loadprof] pool_new {:.4}s", t_pool.elapsed().as_secs_f32());
+        }
         let load_s = t0.elapsed().as_secs_f32();
         eprintln!(
             "[brr] loaded {} layers, embd {}, vocab {}, threads {} in {:.2}s",

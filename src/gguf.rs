@@ -123,6 +123,44 @@ impl Gguf {
     pub fn data(&self) -> &[u8] {
         self.storage.bytes()
     }
+
+    /// Release (MADV_DONTNEED) the file pages covering `[offset, offset+len)`
+    /// after the caller has consumed them. The final `munmap` in `Drop` then
+    /// has almost no page tables left to zap serially (measured ~25 ms of
+    /// the ~290 ms load on this machine); the zapping is instead done by
+    /// the worker threads that faulted the pages, overlapped with compute.
+    /// Safe on a private file mapping: any later access (e.g. a boundary
+    /// page shared with a neighbouring tensor) simply re-faults the
+    /// page-cache page. No-op for the Vec fallback storage and when
+    /// `BRR_NO_RELEASE=1`. Range is expanded to whole pages.
+    pub fn release_range(&self, offset: usize, len: usize) {
+        #[cfg(target_os = "linux")]
+        {
+            static NO_RELEASE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *NO_RELEASE.get_or_init(|| std::env::var_os("BRR_NO_RELEASE").is_some()) {
+                return;
+            }
+            if let Storage::Mmap { ptr, .. } = &self.storage {
+                const PAGE: usize = 4096;
+                const MADV_DONTNEED: i32 = 4;
+                extern "C" {
+                    fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+                }
+                let start = (*ptr as usize) + (offset & !(PAGE - 1));
+                let end = (*ptr as usize) + offset + len;
+                let end = (end + PAGE - 1) & !(PAGE - 1);
+                if end > start {
+                    unsafe {
+                        madvise(start as *mut std::ffi::c_void, end - start, MADV_DONTNEED);
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (offset, len);
+        }
+    }
 }
 
 struct Cursor<'a> {
@@ -266,6 +304,8 @@ impl Gguf {
     /// Load GGUF metadata and the tensor data section. Tokenizer arrays are
     /// skipped to keep metadata memory small.
     pub fn load(path: &Path) -> Result<Self, String> {
+        let prof = std::env::var_os("BRR_LOAD_PROFILE").is_some();
+        let t_prof0 = std::time::Instant::now();
         let f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         let file_len = f.metadata().map_err(|e| e.to_string())?.len() as usize;
         if file_len < 24 {
@@ -312,6 +352,10 @@ impl Gguf {
                 Storage::Vec_(v)
             }
         };
+        if prof {
+            eprintln!("[loadprof] gguf storage ready {:.3}s", t_prof0.elapsed().as_secs_f32());
+        }
+        let t_parse = std::time::Instant::now();
         let parsed = (|| -> Result<(HashMap<String, MetaValue>, HashMap<String, TensorInfo>, usize), String> {
             let head = storage.bytes();
             if head.len() < 24 || &head[0..4] != b"GGUF" {
@@ -372,6 +416,9 @@ impl Gguf {
             }
             Ok((metadata, tensors, data_start))
         })();
+        if prof {
+            eprintln!("[loadprof] gguf parse {:.3}s (total {:.3}s)", t_parse.elapsed().as_secs_f32(), t_prof0.elapsed().as_secs_f32());
+        }
         match parsed {
             Ok((metadata, tensors, data_start)) => Ok(Self { storage, metadata, tensors, data_start }),
             Err(e) => Err(e),
