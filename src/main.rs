@@ -1322,8 +1322,8 @@ fn cmd_bench(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
 // Design: one scheduler thread owns the model and all sequence states;
 // connection threads only parse HTTP/JSON, enqueue a request, and wait for
 // the scheduler's reply. New requests enter a pending queue and are
-// prefilled in chunks (adaptive: 256 tokens per scheduler step, 64
-// while inside a prefix shared with a queued admission; env
+// prefilled in chunks (adaptive: 256 tokens per scheduler step,
+// split exactly at a prefix shared with a queued admission; env
 // BRR_PREFILL_CHUNK fixes the size) interleaved with batched decode
 // steps for active sequences, so a long admission no longer stalls the
 // batch for its whole prefill; KV/conv state is cloned into a SeqState
@@ -1627,9 +1627,9 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
         // BRR_PREFILL_CHUNK overrides the chunk size. Without it the
         // chunk adapts (see the admission block): 256 tokens normally
         // (t=256 reaches the fast 8x8 Q4 GEMM path; measured mixed-16
-        // wall 52.6s at chunk=128 vs 35.7s at 256), refined to 64-token
-        // snapshot boundaries while prefilling a prefix shared with a
-        // queued admission, so followers can restore it finely.
+        // wall 52.6s at chunk=128 vs 35.7s at 256), split exactly at
+        // the boundary of a prefix shared with a queued admission so
+        // one snapshot there serves all followers.
         let prefill_chunk_env: Option<usize> = std::env::var("BRR_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).map(|v: usize| v.max(1));
         let prefill_log = std::env::var_os("BRR_PREFILL_LOG").is_some();
         let serve_t0 = std::time::Instant::now();
@@ -1775,25 +1775,33 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                         Some(n) => n,
                         None => {
                             // While this admission is still inside a
-                            // prefix shared with a queued admission, use
-                            // 64-token chunks so snapshots land on a fine
-                            // grid for followers; elsewhere 256-token
-                            // chunks reach the fast GEMM paths. Short
-                            // shared prefixes (<64, e.g. a compact system
-                            // prompt) are split exactly at the shared
-                            // boundary so one snapshot serves all
-                            // followers instead of each re-prefilling it.
-                            if shared >= 64 && start < shared {
-                                64
-                            } else if shared >= 16 && shared < 64 && start < shared {
-                                shared - start
+                            // prefix shared with a queued admission, split
+                            // exactly at the shared boundary (in chunks
+                            // of at most 256 tokens, extending the last
+                            // chunk to 320 when that finishes the shared
+                            // segment in one chunk instead of leaving a
+                            // tiny final chunk) so one snapshot at the
+                            // boundary serves all followers instead of
+                            // each re-prefilling the shared prefix.
+                            // Previously shared prefixes >=64 tokens used
+                            // 64-token chunks throughout, which crawled
+                            // through a long shared system prompt at
+                            // t=64 GEMM efficiency and captured (then
+                            // mostly evicted) a snapshot every 64 tokens;
+                            // the exact split reaches the t>=256 fast
+                            // paths and captures only at 256-token chunk
+                            // ends plus the boundary itself. Elsewhere
+                            // 256-token chunks reach the fast GEMM paths.
+                            if shared >= 16 && start < shared {
+                                let rem = shared - start;
+                                if rem <= 320 { rem } else { 256 }
                             } else {
                                 256
                             }
                         }
                     };
                     let end = (start + chunk_tokens).min(plen);
-                    shared_boundary = shared >= 16 && shared < 64 && start < shared && end == shared && end < plen;
+                    shared_boundary = shared >= 16 && start < shared && end == shared && end < plen;
                     let mut logits = Vec::new();
                     if end == plen {
                         model.forward_embeddings_into(&pending[0].emb[start * embd..end * embd], end - start, &mut logits);

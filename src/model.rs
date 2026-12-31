@@ -172,9 +172,55 @@ struct ConvState {
     hist: Vec<f32>,
 }
 
+/// Vec of length `n` with uninitialized elements. Callers must
+/// overwrite every element that can be read before it is read; here
+/// the unread tail is stale cache space that attention never reads
+/// before the append that reuses the slot (see `PrefixSnap::restore`
+/// and `SeqState::clone_from_model`). Avoids zero-filling (and page
+/// faults on) whole `cap`-sized KV slabs for short prompts.
+fn uninit_f32_vec(n: usize) -> Vec<f32> {
+    let mut v = Vec::with_capacity(n);
+    // SAFETY: capacity is `n`; any element read later is written first
+    // (the written-before-read invariant of the KV caches above).
+    unsafe { v.set_len(n) };
+    v
+}
+
+/// Copy the first `valid` rows of each head slab from a strided
+/// `[nkv][cap][hd]` cache buffer into a compact `[nkv][valid][hd]` vec.
+fn compact_kv_rows(src: &[f32], cap: usize, hd: usize, nkv: usize, valid: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(nkv * valid * hd);
+    for hh in 0..nkv {
+        let b = hh * cap * hd;
+        out.extend_from_slice(&src[b..b + valid * hd]);
+    }
+    out
+}
+
+/// Inverse of [`compact_kv_rows`]: scatter a compact `[nkv][valid][hd]`
+/// buffer back into slots `0..valid` of each head slab of a strided
+/// `[nkv][cap][hd]` cache buffer. Slots at/after `valid` are untouched.
+fn scatter_kv_rows(dst: &mut [f32], src: &[f32], cap: usize, hd: usize, nkv: usize, valid: usize) {
+    for hh in 0..nkv {
+        let d = hh * cap * hd;
+        let s = hh * valid * hd;
+        dst[d..d + valid * hd].copy_from_slice(&src[s..s + valid * hd]);
+    }
+}
+
+/// Copy the first `valid` rows of each head slab between two strided
+/// `[nkv][cap][hd]` cache buffers (same `cap`). Rows at/after `valid`
+/// in `dst` are left untouched.
+fn copy_kv_valid_rows(dst: &mut [f32], src: &[f32], cap: usize, hd: usize, nkv: usize, valid: usize) {
+    for hh in 0..nkv {
+        let b = hh * cap * hd;
+        dst[b..b + valid * hd].copy_from_slice(&src[b..b + valid * hd]);
+    }
+}
+
 /// Compact prefix snapshot for serve-mode KV reuse: KV rows for
-/// positions `0..pos` only (full-attention layers), whole ring buffers
-/// (sliding layers), and short-conv histories. Restoring it into a
+/// positions `0..pos` only (full-attention layers), live ring slots
+/// only (sliding layers), and short-conv histories. Restoring it into a
 /// reset model reproduces the exact cache state after prefilling the
 /// same `pos` tokens, so a request sharing that token prefix can skip
 /// prefilling the prefix.
@@ -182,7 +228,13 @@ pub struct PrefixSnap {
     pub pos: usize,
     /// (layer, compact k `[n_kv][pos][hd]`, compact v) for Full layers.
     full: Vec<(usize, Vec<f32>, Vec<f32>)>,
-    /// (layer, whole ring k, whole ring v) for Sliding layers.
+    /// (layer, compact k `[n_kv][valid][hd]`, compact v) for Sliding
+    /// layers, where `valid = min(pos, cap)`: the live ring slots are
+    /// exactly slots `0..valid` (positions `0..pos` map to slots
+    /// `j % cap`, which is `0..pos` when `pos <= cap` and every slot
+    /// when `pos > cap`). Stale slots beyond `valid` are never read
+    /// before being overwritten (attention reads only positions
+    /// `<= current_pos`), so they are neither captured nor restored.
     ring: Vec<(usize, Vec<f32>, Vec<f32>)>,
     conv: Vec<Option<ConvState>>,
     /// LM-head logits of the last prompt token, set only for snapshots
@@ -204,18 +256,16 @@ impl PrefixSnap {
             match kind {
                 LayerKind::Full => {
                     let c = model.kv[li].as_ref().unwrap();
-                    let mut k = Vec::with_capacity(nkv * pos * hd);
-                    let mut v = Vec::with_capacity(nkv * pos * hd);
-                    for hh in 0..nkv {
-                        let b = hh * c.cap * hd;
-                        k.extend_from_slice(&c.k[b..b + pos * hd]);
-                        v.extend_from_slice(&c.v[b..b + pos * hd]);
-                    }
+                    let k = compact_kv_rows(&c.k, c.cap, hd, nkv, pos);
+                    let v = compact_kv_rows(&c.v, c.cap, hd, nkv, pos);
                     full.push((li, k, v));
                 }
                 LayerKind::Sliding => {
                     let c = model.kv[li].as_ref().unwrap();
-                    ring.push((li, c.k.clone(), c.v.clone()));
+                    let valid = pos.min(c.cap);
+                    let k = compact_kv_rows(&c.k, c.cap, hd, nkv, valid);
+                    let v = compact_kv_rows(&c.v, c.cap, hd, nkv, valid);
+                    ring.push((li, k, v));
                 }
                 LayerKind::Conv => {}
             }
@@ -235,10 +285,13 @@ impl PrefixSnap {
         n * 4
     }
 
-    /// Restore into `model`: KV/conv buffers are fully overwritten for
-    /// captured layers and `pos` is set to the snapshot position.
+    /// Restore into `model`: live KV rows and conv histories are
+    /// overwritten for captured layers and `pos` is set to the
+    /// snapshot position. Stale KV slots outside the live rows are
+    /// not written (see the invariant above).
     pub fn restore(&self, model: &mut Model) {
         let hd = model.config.head_dim;
+        let nkv = model.config.n_head_kv;
         let pos = self.pos;
         // No need to zero the caches: attention only reads positions
         // `<= current_pos` that were either restored here or written by the
@@ -247,17 +300,17 @@ impl PrefixSnap {
         // outside the active window are never read before being overwritten.
         for (li, k, v) in &self.full {
             let c = model.kv[*li].as_mut().unwrap();
-            for hh in 0..model.config.n_head_kv {
-                let dst = hh * c.cap * hd;
-                let src = hh * pos * hd;
-                c.k[dst..dst + pos * hd].copy_from_slice(&k[src..src + pos * hd]);
-                c.v[dst..dst + pos * hd].copy_from_slice(&v[src..src + pos * hd]);
-            }
+            scatter_kv_rows(&mut c.k, k, c.cap, hd, nkv, pos);
+            scatter_kv_rows(&mut c.v, v, c.cap, hd, nkv, pos);
         }
         for (li, k, v) in &self.ring {
             let c = model.kv[*li].as_mut().unwrap();
-            c.k.copy_from_slice(k);
-            c.v.copy_from_slice(v);
+            // Compact live slots `0..valid` (see `ring` doc); the stale
+            // tail of each head slab is left untouched and is never read
+            // before the tokens that reuse those slots are appended.
+            let valid = k.len() / (nkv * hd);
+            scatter_kv_rows(&mut c.k, k, c.cap, hd, nkv, valid);
+            scatter_kv_rows(&mut c.v, v, c.cap, hd, nkv, valid);
         }
         model.conv_states = self.conv.clone();
         model.pos = pos;
@@ -275,8 +328,37 @@ pub struct SeqState {
 
 impl SeqState {
     /// Deep-copy the model's current single-sequence cache state.
+    /// Only live rows are copied: for full layers slots `0..pos` per
+    /// head, for sliding layers slots `0..min(pos, cap)` per head
+    /// (positions `j < pos` live in slots `j % cap`). The remaining
+    /// cache space is allocated uninitialized and never read before
+    /// the append that writes it: batched pass 1 writes the token at
+    /// each sequence's `pos` before pass 2 reads positions
+    /// `j0..=pos` (`j0` is the sliding-window start). This avoids
+    /// copying (and faulting in) whole `max_seq`-sized slabs when
+    /// `pos << cap`, which is the common serve case. Values copied
+    /// are bit-identical to the previous whole-cache clone, and every
+    /// value the batched forward can read is among them.
     pub fn clone_from_model(model: &Model) -> Self {
-        Self { kv: model.kv.clone(), conv: model.conv_states.clone(), pos: model.pos }
+        let hd = model.config.head_dim;
+        let nkv = model.config.n_head_kv;
+        let pos = model.pos;
+        let mut kv: Vec<Option<KvCache>> = Vec::with_capacity(model.kv.len());
+        for cache in model.kv.iter() {
+            match cache {
+                None => kv.push(None),
+                Some(c) => {
+                    let valid = pos.min(c.cap);
+                    let n = nkv * c.cap * hd;
+                    let mut k = uninit_f32_vec(n);
+                    let mut v = uninit_f32_vec(n);
+                    copy_kv_valid_rows(&mut k, &c.k, c.cap, hd, nkv, valid);
+                    copy_kv_valid_rows(&mut v, &c.v, c.cap, hd, nkv, valid);
+                    kv.push(Some(KvCache { k, v, cap: c.cap }));
+                }
+            }
+        }
+        Self { kv, conv: model.conv_states.clone(), pos }
     }
     /// Fresh empty caches sized for `max_seq` positions (see init_cache).
     pub fn new_empty(model: &Model, max_seq: usize) -> Self {
@@ -3719,6 +3801,88 @@ mod tests {
         }
         for mode in 0..names.len() {
             println!("shortconv_phase_b {}: {:.1} us/call", names[mode], totals[mode] / rounds as f64 * 1e6);
+        }
+    }
+
+    /// Live-rows invariant behind compact snapshot capture/restore and
+    /// the partial `SeqState::clone_from_model`: copying only the first
+    /// `min(pos, cap)` slots of each head slab reproduces every entry
+    /// attention can read, bit-exactly, including after further appends
+    /// reuse ring slots. Simulated cache: appends write a position-
+    /// encoded row at slot `j % cap` (full layers use `cap > pos`, so
+    /// `j % cap == j`).
+    #[test]
+    fn kv_live_rows_compact_roundtrip_bit_exact() {
+        let (hd, nkv) = (4usize, 2usize);
+        let enc = |hh: usize, slot: usize, dim: usize| ((hh * 100_000 + slot * 1_000 + dim) as f32);
+        for &(cap, pos) in &[(8usize, 0usize), (8, 1), (8, 5), (8, 8), (8, 13), (256, 41), (256, 256), (256, 300)] {
+            for &sliding in &[true, false] {
+                let valid = if sliding { pos.min(cap) } else { pos };
+                if !sliding && pos > cap {
+                    continue;
+                }
+                // Reference cache after appending `pos` encoded rows.
+                let mut src = vec![-1.0f32; nkv * cap * hd];
+                let append = |cache: &mut [f32], j: usize| {
+                    let slot = j % cap;
+                    for hh in 0..nkv {
+                        for dim in 0..hd {
+                            cache[(hh * cap + slot) * hd + dim] = enc(hh, slot, dim) + j as f32;
+                        }
+                    }
+                };
+                for j in 0..pos {
+                    append(&mut src, j);
+                }
+                // Compact (snapshot) and scatter (restore) round-trip.
+                let compact = compact_kv_rows(&src, cap, hd, nkv, valid);
+                assert_eq!(compact.len(), nkv * valid * hd, "cap={cap} pos={pos} sliding={sliding}");
+                let mut dst = vec![-7.0f32; nkv * cap * hd];
+                scatter_kv_rows(&mut dst, &compact, cap, hd, nkv, valid);
+                for hh in 0..nkv {
+                    for slot in 0..cap {
+                        for dim in 0..hd {
+                            let got = dst[(hh * cap + slot) * hd + dim];
+                            if slot < valid {
+                                let want = src[(hh * cap + slot) * hd + dim];
+                                assert_eq!(got.to_bits(), want.to_bits(), "cap={cap} pos={pos} sliding={sliding} hh={hh} slot={slot} dim={dim}");
+                            } else {
+                                assert_eq!(got.to_bits(), (-7.0f32).to_bits(), "stale tail must be untouched");
+                            }
+                        }
+                    }
+                }
+                // Readable entries after restore + 3 further appends:
+                // full layers read `0..=p`, sliding reads the window
+                // `p+1-cap..=p`. Every such slot must hold the row of
+                // the position that wrote it last, exactly as in `src`
+                // extended by the same appends.
+                let readwant = |cache: &[f32], hh: usize, j: usize| cache[(hh * cap + (j % cap)) * hd..(hh * cap + (j % cap)) * hd + hd].to_vec();
+                let mut want_cache = src.clone();
+                for step in 0..3usize {
+                    let p = pos + step;
+                    append(&mut dst, p);
+                    append(&mut want_cache, p);
+                    let j0 = if sliding { (p + 1).saturating_sub(cap) } else { 0 };
+                    for hh in 0..nkv {
+                        for j in j0..=p {
+                            assert_eq!(readwant(&dst, hh, j), readwant(&want_cache, hh, j), "cap={cap} pos={pos} sliding={sliding} p={p} j={j} hh={hh}");
+                        }
+                    }
+                }
+                // Partial clone (uninit dst + valid rows) matches too.
+                let mut cloned = uninit_f32_vec(nkv * cap * hd);
+                assert_eq!(cloned.len(), nkv * cap * hd);
+                copy_kv_valid_rows(&mut cloned, &src, cap, hd, nkv, valid);
+                for hh in 0..nkv {
+                    for slot in 0..valid {
+                        for dim in 0..hd {
+                            let i = (hh * cap + slot) * hd + dim;
+                            assert_eq!(cloned[i].to_bits(), src[i].to_bits(), "clone cap={cap} pos={pos} sliding={sliding}");
+                        }
+                    }
+                }
+            }
         }
     }
 }

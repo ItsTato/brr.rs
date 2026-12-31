@@ -161,6 +161,78 @@ changes GEMM rounding).
   tok/s candidate in the final interleaved pair (-2.6%, code-layout noise
   range); serve n=4 still gains +17% from shared-prefix snapshots.
 
+## Wave 4: serve admission restore (2026-12-31)
+
+Audit of the remaining admission/restore overhead on top of wave 3, against a
+fresh build of unmodified `694a4ea` as base (`cargo test --release --lib`: 158
+passed, 0 failed, 4 ignored, incl. two new bit-exact KV-copy tests):
+
+- **Exact shared-boundary split for shared prefixes >= 64 tokens.** Wave 3
+  split 16-63 token shared prefixes exactly at the boundary, but >= 64 still
+  crawled through the shared segment in 64-token chunks (each capturing a
+  full snapshot that was then mostly evicted by the byte budget) while
+  unique segments used 256-token chunks. The head admission now splits at
+  the shared boundary for any shared prefix >= 16 tokens, in chunks of at
+  most 256 (the final chunk extends to 320 when that finishes the segment in
+  one chunk instead of leaving a tiny tail), and snapshots the boundary.
+  Followers restore the exact system-prompt length and prefill only their
+  suffix; intermediate snapshots land only at 256-token chunk ends.
+- **Compact sliding-ring snapshots.** `PrefixSnap` captured/restored whole
+  256-slot ring buffers per sliding layer (~12 MB at any `pos`), although
+  at `pos < 256` only slots `0..pos` are live and at `pos >= 256` every slot
+  is. Capture/restore now move only the live slots `0..min(pos, cap)` per
+  head (the same written-before-read invariant wave 3 used to drop the
+  zero-fill on restore; every attention reader respects its `j0..=p`
+  window). Snapshot byte accounting drops accordingly, so short-prefix
+  snapshots cost ~3 MB instead of ~14 MB against the 384 MiB budget.
+- **Partial `SeqState::clone_from_model`.** Admission cloned whole
+  `max_seq`-sized KV slabs (~63 MB at `--ctx 2048`) per sequence, including
+  stale slots past `pos` that batched pass 2 never reads before pass 1
+  overwrites them. It now allocates the slabs uninitialized and copies only
+  live rows (full: `0..pos`, sliding: `0..min(pos, cap)`), bit-identical for
+  every readable entry. This also speeds `bench-batch`'s per-sequence clones.
+- **Measured interleaved same-window serve A/B** (`serve --seqs N --ctx 2048
+  --threads 4`, greedy rp1.1, server restarted per run, order alternated):
+
+| workload | base wall (med) | cand wall (med) | delta |
+|---|---|---|---|
+| longshared16 (813-tok shared prefix + suffix, mixed shorts/mediums, 3 rounds) | 24.44 s | 18.91 s | **-22.6% wall (+29.2% agg)** |
+| longunique8 (813 shared + ~576 unique per prompt, 1389 tok, 2 rounds) | 65.37 s | 59.11 s | **-9.6% wall (+10.6% agg)** |
+| wave-3 mixed16 (41-tok shared, 2 rounds) | 11.86 s | 11.56 s | -2.5% (noise; ranges overlap) |
+| wave-3 mixed8 (2 rounds) | 5.60 s | 5.80 s | +3.5% wall (noise; ranges overlap) |
+
+  The wave-3 mixed workloads have < 64-token shared prefixes, so the chunk
+  split is unchanged there and only the copy reductions apply: no measurable
+  delta beyond noise (their walls overlap), i.e. the copies were already
+  small next to GEMM time for short prompts, and now cost strictly less
+  memory traffic. The prefill kernel curve is unchanged (`bench` 256 tok:
+  112.6 vs 112.9 tok/s base/cand), confirming `run` paths are untouched;
+  capture counts on long prompts drop sharply (longunique: 50 snapshot log
+  lines -> 18).
+- **Parity**: `brr run` 27/27 greedy/greedy-penalty/seed-42 identical vs
+  `brr_final6`; serve sequential, concurrent-8 and concurrent-long validation
+  prompts identical vs `brr_final6`; sequential long-shared restore
+  (813-token leader/follower/exact-repeat) identical vs both fresh base and
+  `brr_final6`; longunique concurrent contents identical round 0. On the
+  degenerate repetitive longshared prompts, concurrent contents differ
+  between base and candidate — but the base binary also differs against
+  itself between fresh-server repeats (1/8 requests; candidate 4/8), the
+  documented timing-dependent batch-composition near-tie flips. Splitting a
+  >= 64-token shared prefill at a different chunk boundary is the same class
+  as the existing chunked-prefill/prefix-cache and wave-3 short-shared
+  behaviour; deterministic (sequential `serve`, `run`) outputs are unchanged.
+- **Audited, not shipped**: raising the default prefix entry cap (32) — the
+  byte budget already bounds default memory use, and with
+  `BRR_PREFIX_CACHE_MB=0` (unlimited bytes) the entry cap is the only guard
+  against multi-GB retention of long snapshots; deferring prompt embedding
+  from ingest to admission (only the suffix is needed after a restore) —
+  dequantizing ~800 embedding rows is ~7 MB of writes against seconds of
+  prefill; caching the per-chunk `common_prefix_len` scan — at most
+  15 x prompt-length u32 compares per chunk, microseconds next to a chunk
+  forward; parallelizing restore/capture copies — single-thread memcpy of
+  the live rows is ~1 ms at 450 tokens against ~50-100 ms saved per restored
+  chunk pass it replaces.
+
 ## Limits / next steps
 
 - Admission prefill blocks the batch (a 512-token prefill stalls other
