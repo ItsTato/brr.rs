@@ -3487,6 +3487,40 @@ pub fn rmsnorm_rows(x: &[f32], t: usize, d: usize, w: &[f32], eps: f32, out: &mu
     }
 }
 
+/// In-place [`rmsnorm_rows`]: identical kernels and rounding (each row's
+/// `inv` is fully computed before its elements are overwritten, and the
+/// apply step reads each element before storing it), so results are
+/// bit-identical to norming into a separate output buffer.
+pub fn rmsnorm_rows_inplace(x: &mut [f32], t: usize, d: usize, w: &[f32], eps: f32) {
+    debug_assert_eq!(x.len(), t * d);
+    #[cfg(target_arch = "x86_64")]
+    if crate::kernels::has_avx2() && d % 8 == 0 && d >= 8 {
+        unsafe {
+            let mut ti = 0usize;
+            while ti + 8 <= t {
+                let xp = x.as_mut_ptr().add(ti * d);
+                let inv = rmsnorm8_inv(xp, d, d, eps);
+                rmsnorm8_apply_out(xp, xp, d, d, w.as_ptr(), inv);
+                ti += 8;
+            }
+            while ti + 4 <= t {
+                let xp = x.as_mut_ptr().add(ti * d);
+                let inv = rmsnorm4_inv(xp, d, d, eps);
+                rmsnorm4_apply_out(xp, xp, d, d, w.as_ptr(), inv);
+                ti += 4;
+            }
+            while ti < t {
+                rmsnorm_vec_inplace(&mut x[ti * d..(ti + 1) * d], w, eps);
+                ti += 1;
+            }
+        }
+        return;
+    }
+    for ti in 0..t {
+        rmsnorm_vec_inplace(&mut x[ti * d..(ti + 1) * d], w, eps);
+    }
+}
+
 // Helper used by `Mat::dequant_row`; kept here to avoid exposing internals.
 impl Mat {
     pub fn dequant_row(&self, r: usize, out: &mut [f32]) {
@@ -3720,6 +3754,12 @@ mod tests {
             rmsnorm_add_rows_par(&x, t, d, &w, eps, &mut got_add, &pool);
             for i in 0..want_add.len() {
                 assert_eq!(got_add[i].to_bits(), want_add[i].to_bits(), "par norm+add mismatch at {i}");
+            }
+            // In-place rows norm must match out-of-place bit-for-bit.
+            let mut got_ip = x.clone();
+            rmsnorm_rows_inplace(&mut got_ip, t, d, &w, eps);
+            for i in 0..want.len() {
+                assert_eq!(got_ip[i].to_bits(), want[i].to_bits(), "inplace norm mismatch at {i} (t={t}, d={d})");
             }
         }
     }

@@ -255,6 +255,7 @@ pub struct DraftModel {
     ws_base: Vec<f32>,
     ws_bias: Vec<f32>,
     ws_m: Vec<f32>,
+    ws_xnorm: Vec<f32>,
     ws_g: Vec<f32>,
     ws_kbuf: Vec<f32>,
     ws_vbuf: Vec<f32>,
@@ -567,6 +568,43 @@ fn argmax_base_bias(base: &[f32], bias: &[f32], bias_b: Option<&[f32]>, pool: &P
     bi
 }
 
+/// Per-layer inject post-processing: K RMSNorm (in place on the projected
+/// rows) + RoPE, then copy K/V rows into the layer's ring cache slots.
+/// `k_all`/`v_all` are `[n_pos, nkv]` row-major projected rows.
+#[allow(clippy::too_many_arguments)]
+fn inject_post_layer(
+    k_all: &mut [f32],
+    v_all: &[f32],
+    kc: &mut [f32],
+    vc: &mut [f32],
+    n_pos: usize,
+    nkv: usize,
+    n_head_kv: usize,
+    hd: usize,
+    k_norm: &[f32],
+    eps: f32,
+    pos0: usize,
+    cap: usize,
+    rope_cos: &[f32],
+    rope_sin: &[f32],
+    inv_freq: &[f32],
+) {
+    for r in 0..n_pos {
+        let p = pos0 + r;
+        let slot = p % cap;
+        let krow_all = &mut k_all[r * nkv..(r + 1) * nkv];
+        crate::model::rmsnorm_heads8_inplace(krow_all, n_head_kv, hd, k_norm, eps);
+        for kvh in 0..n_head_kv {
+            let krow = &mut krow_all[kvh * hd..(kvh + 1) * hd];
+            rope_apply(krow, p, cap, rope_cos, rope_sin, inv_freq);
+            let dst = (kvh * cap + slot) * hd;
+            kc[dst..dst + hd].copy_from_slice(krow);
+            let vrow = &v_all[r * nkv + kvh * hd..r * nkv + (kvh + 1) * hd];
+            vc[dst..dst + hd].copy_from_slice(vrow);
+        }
+    }
+}
+
 impl DraftModel {
     /// Load the drafter GGUF. `max_seq` bounds the feature-derived context KV
     /// ring (positions `0..max_seq` are kept; older positions are dropped from
@@ -678,6 +716,7 @@ impl DraftModel {
             ws_base: Vec::new(),
             ws_bias: Vec::new(),
             ws_m: Vec::new(),
+            ws_xnorm: Vec::new(),
             ws_g: Vec::new(),
             ws_kbuf: Vec::new(),
             ws_vbuf: Vec::new(),
@@ -767,72 +806,188 @@ impl DraftModel {
             return Ok(());
         }
 
+        // Optional phase profiling: BRR_DRAFT_INJECT_PROF=1 prints one line
+        // per inject (used by the wave-4 inject A/B measurements).
+        let prof = std::env::var_os("BRR_DRAFT_INJECT_PROF").is_some();
+        let t_start = std::time::Instant::now();
+
         // Optional per-target-layer RMSNorm before fc. When absent (the
         // shipped LFM3 drafter), borrow `taps` directly instead of copying
-        // what can be tens of MB on a long prefill.
-        let mut x_owned: Vec<f32>;
+        // what can be tens of MB on a long prefill. When present, norm into
+        // the reusable `ws_xnorm` scratch instead of allocating per call
+        // (same scalar rmsnorm_inplace arithmetic as before).
+        let mut x_scratch = std::mem::take(&mut self.ws_xnorm);
         let x: &[f32] = if let Some(fnw) = &self.fc_norm {
-            x_owned = taps.to_vec();
+            if x_scratch.len() < taps.len() {
+                x_scratch.resize(taps.len(), 0.0);
+            }
+            x_scratch[..taps.len()].copy_from_slice(taps);
             for r in 0..n_pos {
                 for k in 0..n_target {
                     let off = (r * n_target + k) * d;
-                    rmsnorm_inplace(&mut x_owned[off..off + d], &fnw[k * d..(k + 1) * d], c.eps);
+                    rmsnorm_inplace(&mut x_scratch[off..off + d], &fnw[k * d..(k + 1) * d], c.eps);
                 }
             }
-            &x_owned
+            &x_scratch[..taps.len()]
         } else {
             taps
         };
 
-        // Feature fusion: fc -> enc.output_norm. g: [n_pos, d].
+        // Feature fusion: fc -> enc.output_norm. g: [n_pos, d]. The norm is
+        // applied in place (bit-identical kernels to the out-of-place form;
+        // see `model::rmsnorm_rows_inplace`) instead of copying/allocating g.
         let mut g_v = std::mem::take(&mut self.ws_g);
         if g_v.len() < n_pos * d {
             g_v.resize(n_pos * d, 0.0);
         }
         let g: &mut [f32] = &mut g_v[..n_pos * d];
         matmul_rows(&self.fc, x, n_pos, g, &self.pool, self.fast_gemm);
-        let g_norm_in = g.to_vec();
-        crate::model::rmsnorm_rows(&g_norm_in, n_pos, d, &self.enc_norm, c.eps, g);
+        self.ws_xnorm = x_scratch;
+        let t_fc = t_start.elapsed();
+        crate::model::rmsnorm_rows_inplace(g, n_pos, d, &self.enc_norm, c.eps);
+        let t_norm = t_start.elapsed();
 
-        // Per-layer K/V projection + cache write.
+        // Per-layer K/V projection into stacked [layer][n_pos][nkv] buffers,
+        // then K norm/RoPE + cache copy (`inject_post_layer`). Small-t fast
+        // path (`n_pos <= 16`, the same guard as `matmul_many_rows`): one
+        // `Mat::matmul_many` over every layer's wk/wv (all share the normed
+        // input `g` and cols) instead of one quant build + barrier per
+        // layer; each matrix still runs its identical generic kernel.
+        // Larger t (prefill injection) keeps the per-layer calls and their
+        // default GEMM dispatch exactly as before (measured neutral at
+        // t=512: fused multi-GEMM panel contention offsets the shared ActB
+        // build). The slow f32 reference path and opt-in W6 also stay
+        // sequential.
         let nkv = c.n_head_kv * hd;
         let cap = self.cap;
+        let nl = c.n_layer;
+        let per = n_pos * nkv;
         let mut kbuf_v = std::mem::take(&mut self.ws_kbuf);
-        if kbuf_v.len() < n_pos * nkv {
-            kbuf_v.resize(n_pos * nkv, 0.0);
-        }
         let mut vbuf_v = std::mem::take(&mut self.ws_vbuf);
-        if vbuf_v.len() < n_pos * nkv {
-            vbuf_v.resize(n_pos * nkv, 0.0);
+        if kbuf_v.len() < nl * per {
+            kbuf_v.resize(nl * per, 0.0);
         }
-        let kbuf: &mut [f32] = &mut kbuf_v[..n_pos * nkv];
-        let vbuf: &mut [f32] = &mut vbuf_v[..n_pos * nkv];
-        for l in 0..c.n_layer {
-            let layer = &self.layers[l];
-            matmul_many_rows(
-                &[&layer.wk, &layer.wv],
-                g,
-                n_pos,
-                &mut [&mut *kbuf, &mut *vbuf],
-                &self.pool,
-                self.fast_gemm,
-            );
-            let kc = &mut self.kv_k[l];
-            let vc = &mut self.kv_v[l];
-            for r in 0..n_pos {
-                let p = pos0 + r;
-                let slot = p % cap;
-                let krow_all = &mut kbuf[r * nkv..(r + 1) * nkv];
-                crate::model::rmsnorm_heads8_inplace(krow_all, c.n_head_kv, hd, &layer.k_norm, c.eps);
-                for kvh in 0..c.n_head_kv {
-                    let krow = &mut krow_all[kvh * hd..(kvh + 1) * hd];
-                    rope_apply(krow, p, cap, &self.rope_cos, &self.rope_sin, &self.inv_freq);
-                    let dst = (kvh * cap + slot) * hd;
-                    kc[dst..dst + hd].copy_from_slice(krow);
-                    let vrow = &vbuf[r * nkv + kvh * hd..r * nkv + (kvh + 1) * hd];
-                    vc[dst..dst + hd].copy_from_slice(vrow);
+        if vbuf_v.len() < nl * per {
+            vbuf_v.resize(nl * per, 0.0);
+        }
+        let fused_all = self.fast_gemm
+            && n_pos <= 16
+            && std::env::var_os("BRR_W6").is_none()
+            && std::env::var_os("BRR_DRAFT_INJECT_SEQ").is_none();
+        let t_wkwv;
+        let t_post;
+        if fused_all && nl > 0 {
+            let mut mats: Vec<&Mat> = Vec::with_capacity(2 * nl);
+            for layer in &self.layers {
+                mats.push(&layer.wk);
+                mats.push(&layer.wv);
+            }
+            let mut ys: Vec<&mut [f32]> = Vec::with_capacity(2 * nl);
+            {
+                let mut kch = kbuf_v[..nl * per].chunks_mut(per);
+                let mut vch = vbuf_v[..nl * per].chunks_mut(per);
+                for _ in 0..nl {
+                    ys.push(kch.next().expect("kbuf chunk"));
+                    ys.push(vch.next().expect("vbuf chunk"));
                 }
             }
+            Mat::matmul_many(&mats, g, n_pos, &mut ys, &self.pool);
+        } else if nl > 0 {
+            for l in 0..nl {
+                let layer = &self.layers[l];
+                let k_l = &mut kbuf_v[l * per..(l + 1) * per];
+                let v_l = &mut vbuf_v[l * per..(l + 1) * per];
+                matmul_many_rows(
+                    &[&layer.wk, &layer.wv],
+                    g,
+                    n_pos,
+                    &mut [k_l, v_l],
+                    &self.pool,
+                    self.fast_gemm,
+                );
+            }
+        }
+        let t_wk = t_start.elapsed();
+        t_wkwv = t_wk - t_norm;
+        // Cache-write post-processing. Serial for small injects; parallel
+        // over (layer,row) tasks for large ones (prefill), where the serial
+        // norm+RoPE+copy otherwise costs several ms single-threaded. Each
+        // task runs the identical per-row arithmetic on disjoint rows/slots
+        // (slots are distinct iff `n_pos <= cap`, hence that guard), so the
+        // resulting KV cache is bit-identical either way.
+        let post_tasks = nl * n_pos;
+        let post_parallel = post_tasks * nkv >= 65536
+            && n_pos <= cap
+            && self.pool.threads() > 1
+            && std::env::var_os("BRR_DRAFT_INJECT_SEQPOST").is_none();
+        if post_parallel {
+            let nt = self.pool.threads().min(post_tasks).max(1);
+            let kaddr = kbuf_v.as_mut_ptr() as usize;
+            let vaddr = vbuf_v.as_ptr() as usize;
+            let kc_ptrs: Vec<usize> = self.kv_k.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
+            let vc_ptrs: Vec<usize> = self.kv_v.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
+            let kn_ptrs: Vec<usize> = self.layers.iter().map(|l| l.k_norm.as_ptr() as usize).collect();
+            let cosaddr = self.rope_cos.as_ptr() as usize;
+            let sinaddr = self.rope_sin.as_ptr() as usize;
+            let invaddr = self.inv_freq.as_ptr() as usize;
+            let eps = c.eps;
+            let n_head_kv = c.n_head_kv;
+            self.pool.run(|idx| {
+                if idx >= nt {
+                    return;
+                }
+                let (t0, t1) = split_range(post_tasks, nt, idx);
+                for task in t0..t1 {
+                    let l = task / n_pos;
+                    let r = task % n_pos;
+                    let p = pos0 + r;
+                    let slot = p % cap;
+                    unsafe {
+                        let krow_all = std::slice::from_raw_parts_mut((kaddr as *mut f32).add(l * per + r * nkv), nkv);
+                        let kn = std::slice::from_raw_parts(kn_ptrs[l] as *const f32, hd);
+                        crate::model::rmsnorm_heads8_inplace(krow_all, n_head_kv, hd, kn, eps);
+                        let cos = std::slice::from_raw_parts(cosaddr as *const f32, cap * (hd / 2));
+                        let sin = std::slice::from_raw_parts(sinaddr as *const f32, cap * (hd / 2));
+                        let invf = std::slice::from_raw_parts(invaddr as *const f32, hd / 2);
+                        let kc = kc_ptrs[l] as *mut f32;
+                        let vc = vc_ptrs[l] as *mut f32;
+                        for kvh in 0..n_head_kv {
+                            let krow = &mut krow_all[kvh * hd..(kvh + 1) * hd];
+                            rope_apply(krow, p, cap, cos, sin, invf);
+                            let dst = (kvh * cap + slot) * hd;
+                            std::ptr::copy_nonoverlapping(krow.as_ptr(), kc.add(dst), hd);
+                            let vrow = (vaddr as *const f32).add(l * per + r * nkv + kvh * hd);
+                            std::ptr::copy_nonoverlapping(vrow, vc.add(dst), hd);
+                        }
+                    }
+                }
+            });
+        } else {
+            for l in 0..nl {
+                let kc = &mut self.kv_k[l];
+                let vc = &mut self.kv_v[l];
+                let k_norm = &self.layers[l].k_norm;
+                let k_all = &mut kbuf_v[l * per..(l + 1) * per];
+                let v_all = &vbuf_v[l * per..(l + 1) * per];
+                inject_post_layer(
+                    k_all, v_all, kc, vc, n_pos, nkv, c.n_head_kv, hd, k_norm, c.eps, pos0, cap,
+                    &self.rope_cos, &self.rope_sin, &self.inv_freq,
+                );
+            }
+        }
+        t_post = t_start.elapsed() - t_wk;
+        if prof {
+            let t_end = t_start.elapsed();
+            eprintln!(
+                "[inject prof] n_pos={} fused={} fc {:.3} ms, norm {:.3} ms, wk_wv {:.3} ms, post {:.3} ms, total {:.3} ms",
+                n_pos,
+                fused_all,
+                t_fc.as_secs_f32() * 1e3,
+                (t_norm - t_fc).as_secs_f32() * 1e3,
+                t_wkwv.as_secs_f32() * 1e3,
+                t_post.as_secs_f32() * 1e3,
+                t_end.as_secs_f32() * 1e3
+            );
         }
         self.ws_g = g_v;
         self.ws_kbuf = kbuf_v;
@@ -1281,6 +1436,175 @@ mod tests {
             *v = u * (0.5 + 0.1 * layer as f32);
         }
         out
+    }
+
+    /// Build a tiny synthetic DraftModel (F32 weights) for inject tests.
+    fn synth_draft_model(n_pool: usize) -> DraftModel {
+        let (nl, d, nkvh, hd, nff) = (2usize, 256usize, 2usize, 64usize, 512usize);
+        let nkv = nkvh * hd;
+        let cap = 512usize;
+        let mut st = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((st >> 40) as f32) / ((1u64 << 24) as f32)) * 0.2 - 0.1
+        };
+        let rand_mat = |rows: usize, cols: usize, rnd: &mut dyn FnMut() -> f32| {
+            Mat::from_f32(rows, cols, (0..rows * cols).map(|_| rnd()).collect())
+        };
+        let rand_vec = |n: usize, rnd: &mut dyn FnMut() -> f32| (0..n).map(|_| rnd() + 0.5).collect::<Vec<f32>>();
+        let mut layers = Vec::new();
+        for _ in 0..nl {
+            layers.push(DraftLayer {
+                attn_norm: rand_vec(d, &mut rnd),
+                wq: rand_mat(d, d, &mut rnd),
+                wk: rand_mat(nkv, d, &mut rnd),
+                wv: rand_mat(nkv, d, &mut rnd),
+                wo: rand_mat(d, d, &mut rnd),
+                q_norm: rand_vec(hd, &mut rnd),
+                k_norm: rand_vec(hd, &mut rnd),
+                ffn_norm: rand_vec(d, &mut rnd),
+                ffn_gate: rand_mat(nff, d, &mut rnd),
+                ffn_up: rand_mat(nff, d, &mut rnd),
+                ffn_down: rand_mat(d, nff, &mut rnd),
+            });
+        }
+        let theta = 1_000_000.0f32;
+        let inv_freq: Vec<f32> = (0..hd / 2).map(|i| 1.0 / theta.powf((2 * i) as f32 / hd as f32)).collect();
+        let half = hd / 2;
+        let mut rope_cos = vec![0f32; cap * half];
+        let mut rope_sin = vec![0f32; cap * half];
+        for p in 0..cap {
+            for i in 0..half {
+                let (sn, cs) = (p as f32 * inv_freq[i]).sin_cos();
+                rope_cos[p * half + i] = cs;
+                rope_sin[p * half + i] = sn;
+            }
+        }
+        let kv_len = nkvh * cap * hd;
+        DraftModel {
+            config: DraftConfig {
+                n_layer: nl,
+                n_embd: d,
+                n_ff: nff,
+                n_head: 4,
+                n_head_kv: nkvh,
+                head_dim: hd,
+                vocab: 50,
+                eps: 1e-5,
+                rope_theta: theta,
+                block_size: 4,
+                markov_rank: 16,
+                target_layers: vec![0, 1],
+                mask_token_id: 1,
+                sample_from_anchor: true,
+                has_confidence_head: false,
+            },
+            pool: Pool::new(n_pool),
+            cap,
+            ctx_len: 0,
+            fast_gemm: true,
+            fc: rand_mat(d, 2 * d, &mut rnd),
+            fc_norm: None,
+            enc_norm: rand_vec(d, &mut rnd),
+            out_norm: rand_vec(d, &mut rnd),
+            layers,
+            markov_w1: rand_mat(50, 16, &mut rnd),
+            markov_w2: rand_mat(50, 16, &mut rnd),
+            markov_w2_b: None,
+            conf_w: None,
+            conf_b: 0.0,
+            inv_freq,
+            kv_k: (0..nl).map(|_| vec![0f32; kv_len]).collect(),
+            kv_v: (0..nl).map(|_| vec![0f32; kv_len]).collect(),
+            ws_base: Vec::new(),
+            ws_bias: Vec::new(),
+            ws_m: Vec::new(),
+            ws_xnorm: Vec::new(),
+            ws_g: Vec::new(),
+            ws_kbuf: Vec::new(),
+            ws_vbuf: Vec::new(),
+            ws_cur: Vec::new(),
+            ws_h: Vec::new(),
+            ws_q: Vec::new(),
+            ws_k: Vec::new(),
+            ws_v: Vec::new(),
+            ws_attn: Vec::new(),
+            ws_op: Vec::new(),
+            ws_h2: Vec::new(),
+            ws_gate: Vec::new(),
+            ws_up: Vec::new(),
+            ws_down: Vec::new(),
+            ws_hfin: Vec::new(),
+            rope_cos,
+            rope_sin,
+        }
+    }
+
+    /// Inject at a size that triggers the parallel post path must produce a
+    /// bit-identical KV cache to the serial per-layer reference computed
+    /// with the same kernels (fc -> inplace norm -> per-layer wk/wv ->
+    /// `inject_post_layer`).
+    #[test]
+    fn inject_parallel_post_matches_serial_ref() {
+        let (d, hd, nkvh) = (256usize, 64usize, 2usize);
+        let nkv = nkvh * hd;
+        let (nl, n_pos, cap) = (2usize, 300usize, 512usize);
+        let taps = synth_taps(n_pos, 2, d, 29);
+        let mut draft = synth_draft_model(4);
+        draft.inject(&taps, 0, n_pos).expect("inject 300");
+        assert_eq!(draft.ctx_len(), n_pos);
+
+        // Serial reference with the same fast kernels.
+        let mut g = vec![0f32; n_pos * d];
+        matmul_rows(&draft.fc, &taps, n_pos, &mut g, &draft.pool, true);
+        crate::model::rmsnorm_rows_inplace(&mut g, n_pos, d, &draft.enc_norm, draft.config.eps);
+        let mut kk = vec![vec![0f32; nkvh * cap * hd]; nl];
+        let mut vv = vec![vec![0f32; nkvh * cap * hd]; nl];
+        for l in 0..nl {
+            let layer = &draft.layers[l];
+            let mut kb = vec![0f32; n_pos * nkv];
+            let mut vb = vec![0f32; n_pos * nkv];
+            matmul_many_rows(&[&layer.wk, &layer.wv], &g, n_pos, &mut [&mut kb, &mut vb], &draft.pool, true);
+            inject_post_layer(
+                &mut kb, &vb, &mut kk[l], &mut vv[l], n_pos, nkv, nkvh, hd, &layer.k_norm,
+                draft.config.eps, 0, cap, &draft.rope_cos, &draft.rope_sin, &draft.inv_freq,
+            );
+        }
+        for l in 0..nl {
+            for i in 0..draft.kv_k[l].len() {
+                assert_eq!(draft.kv_k[l][i].to_bits(), kk[l][i].to_bits(), "kv_k mismatch layer {l} idx {i}");
+                assert_eq!(draft.kv_v[l][i].to_bits(), vv[l][i].to_bits(), "kv_v mismatch layer {l} idx {i}");
+            }
+        }
+        // Small inject (serial post, fused wk/wv path) must also match the
+        // same reference computed for 3 rows at pos0 = n_pos.
+        let taps3 = synth_taps(3, 2, d, 31);
+        draft.inject(&taps3, n_pos, 3).expect("inject 3 more");
+        let mut g3 = vec![0f32; 3 * d];
+        matmul_rows(&draft.fc, &taps3, 3, &mut g3, &draft.pool, true);
+        crate::model::rmsnorm_rows_inplace(&mut g3, 3, d, &draft.enc_norm, draft.config.eps);
+        for l in 0..nl {
+            let layer = &draft.layers[l];
+            let mut kb = vec![0f32; 3 * nkv];
+            let mut vb = vec![0f32; 3 * nkv];
+            matmul_many_rows(&[&layer.wk, &layer.wv], &g3, 3, &mut [&mut kb, &mut vb], &draft.pool, true);
+            let mut rk = vec![0f32; nkvh * cap * hd];
+            let mut rv = vec![0f32; nkvh * cap * hd];
+            inject_post_layer(
+                &mut kb, &vb, &mut rk, &mut rv, 3, nkv, nkvh, hd, &layer.k_norm,
+                draft.config.eps, n_pos, cap, &draft.rope_cos, &draft.rope_sin, &draft.inv_freq,
+            );
+            for kvh in 0..nkvh {
+                for r in 0..3usize {
+                    let slot = (n_pos + r) % cap;
+                    let base = (kvh * cap + slot) * hd;
+                    for x in 0..hd {
+                        assert_eq!(draft.kv_k[l][base + x].to_bits(), rk[base + x].to_bits(), "small kv_k l{l} h{kvh} r{r} x{x}");
+                        assert_eq!(draft.kv_v[l][base + x].to_bits(), rv[base + x].to_bits(), "small kv_v l{l} h{kvh} r{r} x{x}");
+                    }
+                }
+            }
+        }
     }
 
     /// Integration test against the real drafter GGUF. Skipped unless
