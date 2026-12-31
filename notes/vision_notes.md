@@ -170,5 +170,29 @@ Optimizations in final code:
   physical core count (4) and can be changed via `set_threads(n)`.
 * Non-x86_64 builds use the scalar path (compiled only on x86_64 here; scalar
   path was exercised via `BRR_VISION_SCALAR=1` on x86_64).
+
+## Wave-3 kernel measurements (2026-12-31, HEAD 85887f2)
+
+Phase profile of one 512x512 encode (4 threads, wall ~2.1 s): GEMM ~1.6-1.7 s
+(80%), attention kernel ~0.27-0.30 s (scores ~110 ms, value ~125 ms, softmax
+~30 ms), everything else ~0.18 s (rmsnorm 24 ms, conv_dw 15 ms, qk_norm_rope
+9 ms, kv_pack 6 ms). A direct GEMM microbench (`vision::tests::bench_gemm`,
+ignored) puts the 5x16 kernel at ~230-300 GFLOP/s across tower shapes
+(~80 GFLOP/s single-thread). Measured negative results (all bit-identical,
+reverted): 4x32 and 5x32 two-panel kernels (register spills, 1.5x slower),
+4x16 kernel (slower), row-block-outer tile order, KC=64..2048 / RB=32..192 /
+NC=64..128 blocking sweeps (all within noise; KC=2048 occasionally thrashes
+for k=2560), 8-query x 16-dim value phase (neutral), 8-thread GEMM (neutral).
+The 5x16 kernel + KC=256/RB=96/NC=32 blocking from wave 2 is at its local
+optimum on this CPU; the remaining kernel time is broadcast/FMA-port bound.
+
+Kept exact micro-wins: `rmsnorm_inplace` no longer allocates a Vec per row
+(pass 1 completes before writes; pass 2 is index-wise in-place safe), and
+the axial RoPE tables compute each distinct (row,k)/(col,k) sin_cos once
+instead of once per token (97% fewer sin_cos calls, bit-identical tables).
+Parity: lib tests 145 passed (incl. HF golden activations with
+VISION_GOLDEN set), bench_512 absmax/l2 unchanged (0.2820 / 19.4678), and
+e2e greedy generated_ids identical to the pre-change binary on
+shapes.png and cat_couch.png.
 * `encode` holds the workspace mutex for the whole call, so concurrent encodes
   from multiple threads serialize (safe, no aliasing).

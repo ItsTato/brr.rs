@@ -566,19 +566,38 @@ impl VisionEncoder {
         ensure(&mut ws.sin_h, rt_len);
         ensure(&mut ws.cos_w, rt_len);
         ensure(&mut ws.sin_w, rt_len);
+        // sin/cos depend only on the row (resp. column), so compute each
+        // distinct (row, k) / (col, k) pair once and expand per token.
+        // Identical sin_cos arguments => bit-identical tables.
+        let mut row_cos = vec![0f32; gh * ROPE_FREQS];
+        let mut row_sin = vec![0f32; gh * ROPE_FREQS];
+        let mut col_cos = vec![0f32; gw * ROPE_FREQS];
+        let mut col_sin = vec![0f32; gw * ROPE_FREQS];
+        for row in 0..gh {
+            for k in 0..ROPE_FREQS {
+                let (s, c) = (row as f32 * self.inv_freq[k]).sin_cos();
+                row_cos[row * ROPE_FREQS + k] = c;
+                row_sin[row * ROPE_FREQS + k] = s;
+            }
+        }
+        for col in 0..gw {
+            for k in 0..ROPE_FREQS {
+                let (s, c) = (col as f32 * self.inv_freq[k]).sin_cos();
+                col_cos[col * ROPE_FREQS + k] = c;
+                col_sin[col * ROPE_FREQS + k] = s;
+            }
+        }
         for row in 0..gh {
             for col in 0..gw {
                 let p = row * gw + col;
-                for k in 0..ROPE_FREQS {
-                    let a = row as f32 * self.inv_freq[k];
-                    let (s, c) = a.sin_cos();
-                    ws.cos_h[p * ROPE_FREQS + k] = c;
-                    ws.sin_h[p * ROPE_FREQS + k] = s;
-                    let a = col as f32 * self.inv_freq[k];
-                    let (s, c) = a.sin_cos();
-                    ws.cos_w[p * ROPE_FREQS + k] = c;
-                    ws.sin_w[p * ROPE_FREQS + k] = s;
-                }
+                ws.cos_h[p * ROPE_FREQS..(p + 1) * ROPE_FREQS]
+                    .copy_from_slice(&row_cos[row * ROPE_FREQS..(row + 1) * ROPE_FREQS]);
+                ws.sin_h[p * ROPE_FREQS..(p + 1) * ROPE_FREQS]
+                    .copy_from_slice(&row_sin[row * ROPE_FREQS..(row + 1) * ROPE_FREQS]);
+                ws.cos_w[p * ROPE_FREQS..(p + 1) * ROPE_FREQS]
+                    .copy_from_slice(&col_cos[col * ROPE_FREQS..(col + 1) * ROPE_FREQS]);
+                ws.sin_w[p * ROPE_FREQS..(p + 1) * ROPE_FREQS]
+                    .copy_from_slice(&col_sin[col * ROPE_FREQS..(col + 1) * ROPE_FREQS]);
             }
         }
         let rope = RopeTables {
@@ -1264,9 +1283,11 @@ fn rmsnorm_inplace(x: &mut [f32], weight: &[f32], eps: f32, threads: usize) {
         let (weight, eps) = (weight, eps);
         unsafe {
         let row = std::slice::from_raw_parts_mut(ptr.0.add(r * d), d);
-        // Copy to a stack-free temporary so the norm reads unmodified inputs.
-        let tmp: Vec<f32> = row.to_vec();
-        rmsnorm_row(&tmp, weight, eps, row);
+        // In-place is safe: pass 1 (sumsq) completes before any write, and
+        // pass 2 reads/writes each index independently (src[i] -> out[i]).
+        // (Previously copied each row to a fresh Vec.)
+        let src = std::slice::from_raw_parts(row.as_ptr(), d);
+        rmsnorm_row(src, weight, eps, row);
         }
     });
 }
@@ -2930,6 +2951,33 @@ mod tests {
         let wsum: f64 = layer_times.iter().map(|t| t.0).sum();
         let csum: f64 = layer_times.iter().map(|t| t.1).sum();
         eprintln!("  layer sum: wall {:.3}s cpu {:.2}s, total wall {:.3}s cpu {:.2}s, out {}", wsum, csum, embed_time.0 + wsum + proj_time.0, embed_time.1 + csum + proj_time.1, emb.len());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_gemm() {
+        // Direct GEMM microbench over the shapes the tower actually runs.
+        let threads: usize = std::env::var("VISION_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+        let shapes: &[(usize, usize, usize)] = &[
+            (1024, 1024, 5120), (1024, 2560, 1024), (1024, 1024, 3072),
+            (1024, 1024, 1024), (1024, 1024, 512), (1024, 1536, 1024),
+            (256, 4096, 4096), (256, 4096, 2048),
+        ];
+        let mut s = 0x9e3779b9u32;
+        let mut rnd = move || { s = s.wrapping_mul(1664525).wrapping_add(1013904223); (s >> 8) as f32 / (1u32 << 24) as f32 - 0.5 };
+        for &(m, k, n) in shapes {
+            let x: Vec<f32> = (0..m * k).map(|_| rnd()).collect();
+            let w: Vec<f32> = (0..n * k).map(|_| rnd()).collect();
+            let wp = pack_panels(&w, n, k);
+            let mut y = vec![0f32; m * n];
+            gemm(&x, m, k, &wp, n, &mut y, threads, None);
+            let reps = (2_000_000_000usize / (m * k * n).max(1)).max(1);
+            let t = Instant::now();
+            for _ in 0..reps { gemm(&x, m, k, &wp, n, &mut y, threads, None); }
+            let dt = t.elapsed().as_secs_f64();
+            let gflops = 2.0 * (m * k * n) as f64 * reps as f64 / dt / 1e9;
+            eprintln!("gemm m={m} k={k} n={n} threads={threads}: {:.3} ms/call, {:.1} GFLOP/s (y0={:.6})", dt * 1e3 / reps as f64, gflops, y[0]);
+        }
     }
 
     #[test]
