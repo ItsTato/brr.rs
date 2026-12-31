@@ -6996,9 +6996,11 @@ mod tests {
         if !has_avx2() {
             return;
         }
-        // Exercise the panel path specifically (gemm8x8 would otherwise
-        // take this t=256 Q4 case and use int8-quantized activations).
-        std::env::set_var("BRR_NO_GEMM8X8", "1");
+        // Exercise the panel path specifically, calling it directly:
+        // going through `matmul` dispatch would need BRR_NO_GEMM8X8=1,
+        // a process-global env var that races with parallel tests
+        // setting/removing it (observed flaky failure in the full
+        // parallel suite; passes isolated and serial).
         let mut st = 0xc0ffeeu64;
         let mut rnd = move || {
             st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -7026,7 +7028,7 @@ mod tests {
         let mat = Mat::from_q4k_quantized(rows, cols, data.clone());
         let pool = Pool::new(4);
         let mut y = vec![0f32; t * rows];
-        mat.matmul(&x, t, &mut y, &pool);
+        mat.matmul_f32_panel(&x, t, &mut y, &pool);
         // Reference: dequantized f32 dots.
         let mut wr = vec![0f32; cols];
         for r in 0..rows {
