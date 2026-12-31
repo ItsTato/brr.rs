@@ -2436,8 +2436,10 @@ fn gqa_axpy_heads(out: &mut [f32], vj: &[f32], scores: &[f32], npos: usize, idx:
 /// per-element mul+add order as the per-position `axpy_f32` loop; bit-exact).
 /// The 4-head AVX2 path processes all four query heads of a GQA group
 /// together, two 8-float column chunks at a time, into registers held across
-/// a 256-position L1-resident tile (score broadcasts and V cache-line loads
-/// are shared across all 4 heads; out is loaded/stored once per tile).
+/// a 64-position tile (32 KB of V at hd=128, L1-resident; score broadcasts
+/// and V cache-line loads are shared across all 4 heads; out is
+/// loaded/stored once per tile). The 64-position tile measured ~10% faster
+/// than 256 at ctx 1024-8192 in `gqa_values_long_microbench`.
 fn gqa_value_accumulate(
     out: &mut [f32],
     vslab: &[f32],
@@ -2449,6 +2451,23 @@ fn gqa_value_accumulate(
     npos: usize,
     ng: usize,
     hd: usize,
+) {
+    gqa_value_accumulate_jt(out, vslab, cap, sliding, j0, p, scores, npos, ng, hd, 64)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gqa_value_accumulate_jt(
+    out: &mut [f32],
+    vslab: &[f32],
+    cap: usize,
+    sliding: bool,
+    j0: usize,
+    p: usize,
+    scores: &[f32],
+    npos: usize,
+    ng: usize,
+    hd: usize,
+    jt_tile: usize,
 ) {
     debug_assert_eq!(vslab.len(), cap * hd);
     debug_assert!(p + 1 >= j0 && p + 1 - j0 == npos);
@@ -2463,11 +2482,11 @@ fn gqa_value_accumulate(
             let s1 = sc.add(npos);
             let s2 = sc.add(2 * npos);
             let s3 = sc.add(3 * npos);
-            const JT: usize = 256;
+            let jt_cap = jt_tile.max(1);
             let mut jb = 0usize;
             let mut first = true;
             while jb < npos {
-                let je = (jb + JT).min(npos);
+                let je = (jb + jt_cap).min(npos);
                 let jstart = j0 + jb;
                 let slot_tile = if sliding {
                     if jstart < cap { jstart } else { jstart % cap }
@@ -3708,7 +3727,6 @@ mod tests {
         }
         }
     }
-
     /// `attn_tail_range` (GQA-grouped and partially-owned-group scalar paths)
     /// must be bit-identical to the per-head scalar reference for every
     /// query row / head in range, and must not touch out-of-range heads.
@@ -4102,6 +4120,69 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn gqa_values_variants_bit_exact() {
+        if !crate::kernels::has_avx2() {
+            return;
+        }
+        let mut s = 0x9e3779b9u64;
+        for &(hd, cap, sliding, p) in &[
+            (128usize, 8192usize, false, 8191usize),
+            (128, 256, true, 5000usize),
+            (64, 1024, false, 999usize),
+            (128, 512, false, 37usize),
+        ] {
+            let j0 = if sliding { (p + 1).saturating_sub(cap) } else { 0 };
+            let npos = p + 1 - j0;
+            let vslab: Vec<f32> = (0..cap * hd).map(|_| test_rnd(&mut s)).collect();
+            let scores: Vec<f32> = (0..4 * npos).map(|_| test_rnd(&mut s)).collect();
+            let mut got_tiled = vec![0f32; 4 * hd];
+            gqa_value_accumulate(&mut got_tiled, &vslab, cap, sliding, j0, p, &scores, npos, 4, hd);
+            for &jt in &[1usize, 16, 48, 64, 128, 256, 512, 4096] {
+                let mut got = vec![0f32; 4 * hd];
+                gqa_value_accumulate_jt(&mut got, &vslab, cap, sliding, j0, p, &scores, npos, 4, hd, jt);
+                assert_eq!(got.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), got_tiled.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "jt={jt} hd={hd} sliding={sliding} p={p}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn gqa_values_long_microbench() {
+        if !crate::kernels::has_avx2() {
+            return;
+        }
+        let mut s = 0x1234567u64;
+        let hd = 128usize;
+        let cap = 8192usize;
+        for &pos in &[1024usize, 4096, 8192] {
+            let npos = pos;
+            let p = pos - 1;
+            let vslab: Vec<f32> = (0..cap * hd).map(|_| test_rnd(&mut s)).collect();
+            let scores: Vec<f32> = (0..4 * npos).map(|_| test_rnd(&mut s)).collect();
+            let mut out = vec![0f32; 4 * hd];
+            let reps = (8_000_000 / pos).max(8);
+            let kinds = ["jt64", "jt128", "jt256", "jt512", "jt16384"];
+            let mut best = [f64::MAX; 5];
+            for _round in 0..3 {
+                for (ki, &name) in kinds.iter().enumerate() {
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..reps {
+                        let jt: usize = name[2..].parse().unwrap();
+                        gqa_value_accumulate_jt(&mut out, &vslab, cap, false, 0, p, &scores, npos, 4, hd, jt);
+                        std::hint::black_box(&out[..16]);
+                    }
+                    let t = t0.elapsed().as_secs_f64() / reps as f64 * 1e6;
+                    if t < best[ki] {
+                        best[ki] = t;
+                    }
+                }
+            }
+            let line: Vec<String> = kinds.iter().enumerate().map(|(i, n)| format!("{n} {:.1}us", best[i])).collect();
+            eprintln!("decode_values pos={pos}: {}", line.join("  "));
         }
     }
 }
