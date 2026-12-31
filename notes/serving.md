@@ -233,6 +233,44 @@ passed, 0 failed, 4 ignored, incl. two new bit-exact KV-copy tests):
   the live rows is ~1 ms at 450 tokens against ~50-100 ms saved per restored
   chunk pass it replaces.
 
+## Wave 4: small-batch (seqs 2/3/4) dispatch tuning — measured negatives (2026-12-31)
+
+All experiments below were bit-exact vs the generic per-row kernels
+(unit tests asserted `to_bits` equality) and measured interleaved
+same-window with `bench-batch` (tokens 64, max 33, 4 threads, medians
+of 3 alternating rounds) against the wave-3 final binary. None beat
+the current dispatch (per-row generic kernels below the W8 batch
+threshold of 8), so no defaults changed:
+
+- **Multi-row Q4 tiles in `matmul_rows`** (existing bench kernels
+  `dot_q4k_4rows_q8_2t` / `dot_q4k_2rows_q8_4t`, plus a new
+  2rows x 3t variant sharing activation loads across rows):
+  seqs2 **27.00 -> 21.71 tok/s (-19.6%)**, seqs3 **32.04 -> 27.99
+  (-12.6%)**, seqs4 **37.81 -> 31.80 (-15.9%)**; seqs8/16 neutral
+  (path inactive). Interleaving 2-4 weight-row streams defeats the
+  sequential-stream prefetch the per-row panel loop relies on, and
+  the saved activation loads were mostly L1 hits already.
+- **Bit-exact Q6 repack (`W6E`) at batch t=2..4**
+  (`BRR_BATCH_Q6EXACT_MIN_T=2`, kernel generalized to partial
+  4-token groups; bit-identical to the generic nt kernels at every
+  t, unit-tested): seqs2 **-3.5%**, seqs3 **+0.5%**, seqs4 **+1.1%**
+  vs generic on the same binary — noise at best. The 1.25 B/weight
+  repack footprint (vs 0.82 packed) and per-token panel re-reads
+  offset the saved unpack at tiny t.
+- **Q4 scales/mins cache** (lazy per-row cache of decoded f32
+  scales+mins, 0.25 B/weight; the 2t/3t/4t kernels load two vectors
+  instead of re-decoding the shuffle-heavy packed header per row per
+  call; bit-exact unit tests passed): seqs2 **27.01 -> 22.00
+  (-18.6%)**, seqs3 **31.13 -> 29.95 (-3.8%)**, seqs4 **38.35 ->
+  36.47 (-4.9%)** vs wave-3 final; same-binary scales-off was
+  +22/+9/+8% faster. The extra streamed bytes outweigh the header
+  shuffle savings — at t<=4 the step is sensitive to footprint.
+
+Conclusion: the wave-3 split (per-row generic below 8, W8 at >=8)
+is already the right small-batch dispatch on this machine; further
+wins need kernels that cut *both* instruction count and streamed
+bytes at t=2..4, not either alone.
+
 ## Limits / next steps
 
 - Admission prefill blocks the batch (a 512-token prefill stalls other
