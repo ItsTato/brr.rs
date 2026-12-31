@@ -1136,6 +1136,10 @@ impl Model {
         };
         let mut conv_snap = conv_snap;
         let mut conv_idx = 0usize;
+        // Set when the previous layer's fused post-FFN add already computed
+        // this layer's pre-norm into `h` (see the end of the loop body), so
+        // the back-to-back norm pool region at the top can be skipped.
+        let mut h_ready = false;
         for li in 0..self.config.n_layer {
             if let Some(k) = tap_map[li] {
                 for r in 0..t {
@@ -1149,6 +1153,11 @@ impl Model {
             // (see `Mat::matmul_rmsnorm` / `Mat::matmul_many_rmsnorm`).
             ensure_len(&mut h_v, t * d);
             let h: &mut [f32] = &mut h_v[..t * d];
+            // Previous layer's fused post-FFN add+norm may already have
+            // materialized this layer's pre-norm into `h` (attn-op layers
+            // only); the lazy fallback materializations below skip when so.
+            let h_precomputed = h_ready;
+            h_ready = false;
 
             ensure_len(&mut op_out_v, t * d);
             let op_out: &mut [f32] = &mut op_out_v[..t * d];
@@ -1162,7 +1171,9 @@ impl Model {
                     let fused = cw.in_proj.matmul_rmsnorm(&cur, &layer.attn_norm, self.config.eps, t, &mut *bcx, &self.pool);
                     if !fused {
                         let tp_n = std::time::Instant::now();
-                        rmsnorm_rows_par(&cur, t, d, &layer.attn_norm, self.config.eps, &mut *h, &self.pool);
+                        if !h_precomputed {
+                            rmsnorm_rows_par(&cur, t, d, &layer.attn_norm, self.config.eps, &mut *h, &self.pool);
+                        }
                         prof_add(9, tp_n);
                         cw.in_proj.matmul(&h, t, &mut *bcx, &self.pool);
                     }
@@ -1220,7 +1231,9 @@ impl Model {
                     );
                     if !fused {
                         let tp_n = std::time::Instant::now();
-                        rmsnorm_rows_par(&cur, t, d, &layer.attn_norm, self.config.eps, &mut *h, &self.pool);
+                        if !h_precomputed {
+                            rmsnorm_rows_par(&cur, t, d, &layer.attn_norm, self.config.eps, &mut *h, &self.pool);
+                        }
                         prof_add(9, tp_n);
                         Mat::matmul_many(
                             &[&aw.q_proj, &aw.k_proj, &aw.v_proj, &aw.gate_proj],
@@ -1804,14 +1817,14 @@ impl Model {
                 }
             }
 
-            // sandwich post-attention norm + residual
+            // sandwich post-attention norm + residual (the FFN pre-norm
+            // below fuses into the 8x8 GEMM activation quantization when
+            // eligible, so no separate norm pool region is charged here).
+            ensure_len(&mut h2_v, t * d);
+            let h2: &mut [f32] = &mut h2_v[..t * d];
             let tp_n = std::time::Instant::now();
             rmsnorm_add_rows_par(&op_out, t, d, &layer.post_attn_norm, self.config.eps, &mut *cur, &self.pool);
             prof_add(10, tp_n);
-
-            // ---- FFN ----
-            ensure_len(&mut h2_v, t * d);
-            let h2: &mut [f32] = &mut h2_v[..t * d];
             let nf = self.config.n_ff;
             ensure_len(&mut gate_f_v, t * nf);
             let gate_f: &mut [f32] = &mut gate_f_v[..t * nf];
@@ -1858,8 +1871,20 @@ impl Model {
                 layer.ffn_down.matmul(&gate_f, t, &mut *down, &self.pool);
                 prof_add(6, tp);
             }
+            // Post-FFN residual add fused with the NEXT layer's pre-norm
+            // (one pool region instead of two back-to-back ones; identical
+            // per-row arithmetic). The next iteration's tap capture reads
+            // only `cur`, which the add half has already completed, and
+            // `h_ready` tells it `h` is already normed. Combined time is
+            // charged to profile slot 13.
             let tp_n = std::time::Instant::now();
-            rmsnorm_add_rows_par(&down, t, d, &layer.post_ffn_norm, self.config.eps, &mut *cur, &self.pool);
+            if li + 1 < self.config.n_layer && matches!(self.layers[li + 1].op, OpWeights::Attn(_)) {
+                ensure_len(&mut h_v, t * d);
+                rmsnorm_add_norm_rows_par(&down, t, d, &layer.post_ffn_norm, self.config.eps, &mut *cur, &self.layers[li + 1].attn_norm, &mut h_v[..t * d], &self.pool);
+                h_ready = true;
+            } else {
+                rmsnorm_add_rows_par(&down, t, d, &layer.post_ffn_norm, self.config.eps, &mut *cur, &self.pool);
+            }
             prof_add(13, tp_n);
         }
         self.pos += t;
@@ -2081,11 +2106,17 @@ impl Model {
                 rope_sin_swa_v[b * 64 + i] = a.sin();
             }
         }
+        // See forward_core: previous layer's fused post-FFN add precomputes
+        // this layer's pre-norm into `h` when set.
+        let mut h_ready = false;
         for li in 0..self.config.n_layer {
             let layer = &self.layers[li];
             ensure_len(&mut h_v, bsz * d);
             let h: &mut [f32] = &mut h_v[..bsz * d];
-            rmsnorm_rows_par(cur, bsz, d, &layer.attn_norm, self.config.eps, &mut *h, &self.pool);
+            if !h_ready {
+                rmsnorm_rows_par(cur, bsz, d, &layer.attn_norm, self.config.eps, &mut *h, &self.pool);
+            }
+            h_ready = false;
             ensure_len(&mut op_out_v, bsz * d);
             let op_out: &mut [f32] = &mut op_out_v[..bsz * d];
             match &layer.op {
@@ -2278,10 +2309,9 @@ impl Model {
                     aw.o_proj.matmul_batch(&attn_out[..bsz * d], bsz, &mut *op_out, &self.pool);
                 }
             }
-            rmsnorm_add_rows_par(op_out, bsz, d, &layer.post_attn_norm, self.config.eps, &mut *cur, &self.pool);
             ensure_len(&mut h2_v, bsz * d);
             let h2: &mut [f32] = &mut h2_v[..bsz * d];
-            rmsnorm_rows_par(cur, bsz, d, &layer.ffn_norm, self.config.eps, &mut *h2, &self.pool);
+            rmsnorm_add_norm_rows_par(op_out, bsz, d, &layer.post_attn_norm, self.config.eps, &mut *cur, &layer.ffn_norm, &mut *h2, &self.pool);
             let nf = self.config.n_ff;
             ensure_len(&mut gate_f_v, bsz * nf);
             ensure_len(&mut up_f_v, bsz * nf);
@@ -2298,7 +2328,13 @@ impl Model {
             ensure_len(&mut down_v, bsz * d);
             let down: &mut [f32] = &mut down_v[..bsz * d];
             layer.ffn_down.matmul_batch(gate_f, bsz, &mut *down, &self.pool);
-            rmsnorm_add_rows_par(down, bsz, d, &layer.post_ffn_norm, self.config.eps, &mut *cur, &self.pool);
+            if li + 1 < self.config.n_layer {
+                ensure_len(&mut h_v, bsz * d);
+                rmsnorm_add_norm_rows_par(down, bsz, d, &layer.post_ffn_norm, self.config.eps, &mut *cur, &self.layers[li + 1].attn_norm, &mut h_v[..bsz * d], &self.pool);
+                h_ready = true;
+            } else {
+                rmsnorm_add_rows_par(down, bsz, d, &layer.post_ffn_norm, self.config.eps, &mut *cur, &self.pool);
+            }
         }
         for seq in seqs.iter_mut() {
             seq.pos += 1;
@@ -2375,6 +2411,9 @@ thread_local! {
     /// score block is megabytes per prefill).
     static ATTN_SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
     static ATTN_SCORES8: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Per-thread halo scratch for the fused shortconv phases (the few
+    /// gated rows a worker's conv rows read from the previous worker).
+    static SHORTCONV_HALO: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Per-thread embedding scratch for single-token decode.
     static EMB_SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -2755,7 +2794,11 @@ fn attn_tail_range(
 /// and the history is advanced by `t` rows. Exact same per-element arithmetic
 /// order as the sequential per-token loop (`conv_depthwise` + history shift), so
 /// outputs and final history are bit-identical; rows and channels are
-/// parallelized across the pool.
+/// parallelized across the pool. For `t >= 48` both phases run in a single
+/// pool region: each worker recomputes its `km1` halo gated rows into
+/// thread-local scratch (identical b*x values) instead of needing a
+/// barrier between the phases (measured -9% at t=16 but +9% at t=48, hence
+/// the gate; see `conv_fused` below).
 fn shortconv_prefill(
     bcx: &[f32],
     t: usize,
@@ -2776,6 +2819,13 @@ fn shortconv_prefill(
     let nt = pool.threads();
     let use_par = t >= 16 && nt > 1;
     let tp = use_par.then(|| nt.min(t));
+    // The single-region fused phases below recompute `km1` halo gated rows
+    // per worker instead of paying a second barrier. Interleaved A/B
+    // (4 threads, same binary, runtime toggles) measured this at -9%
+    // prefill tok/s for t=16 (worker row range 4 < km1 halo) but +9% at
+    // t=48 and neutral at t=512, so fuse only from t=48 up and keep the
+    // original two-phase parallel path below that.
+    let conv_fused = tp.is_some() && t >= 48;
     // Phase A: gated = b * x.
     {
         let gaddr = gated.as_mut_ptr() as usize;
@@ -2793,7 +2843,12 @@ fn shortconv_prefill(
                 }
             }
         };
-        if let Some(nt) = tp {
+        // Parallel fused path computes gated rows inside the single combined
+        // pool region in Phase B below; unfused/serial paths compute here.
+        if tp.is_none() {
+            do_gated(0, t);
+        } else if !conv_fused {
+            let nt = tp.unwrap();
             pool.run(|wid| {
                 if wid >= nt {
                     return;
@@ -2801,8 +2856,6 @@ fn shortconv_prefill(
                 let (a, b) = crate::pool::split_range(t, nt, wid);
                 do_gated(a, b);
             });
-        } else {
-            do_gated(0, t);
         }
     }
     // Phase B: causal depthwise conv over [hist ++ gated] then multiply by c.
@@ -2821,7 +2874,87 @@ fn shortconv_prefill(
                 shortconv_phase_b_row(ti, d, km1, hist_addr, gaddr, baddr, yaddr, w_addr);
             }
         };
-        if let Some(nt) = tp {
+        if conv_fused {
+            let nt = tp.unwrap();
+            // Single pool region for phases A+B: each worker computes its
+            // owned gated rows (into `gated`) plus the `km1` halo rows its
+            // conv rows read from the previous worker's range (conv row
+            // `ti` reads gated rows `ti-km1..ti-1` when `ti >= km1`; into a
+            // per-thread scratch; same b*x values bit-for-bit), then runs
+            // the conv for its rows. Saves one fork-join barrier per conv
+            // layer; per-element arithmetic order is unchanged.
+            let halo_rows = km1;
+            let gaddr_mut = gated.as_mut_ptr() as usize;
+            pool.run(|wid| {
+                if wid >= nt {
+                    return;
+                }
+                let (a, b) = crate::pool::split_range(t, nt, wid);
+                let halo_start = a.saturating_sub(halo_rows);
+                with_score_scratch(&SHORTCONV_HALO, halo_rows * d, |scratch| {
+                    let saddr = scratch.as_mut_ptr() as usize;
+                    for r in halo_start..a {
+                        unsafe {
+                            let g = std::slice::from_raw_parts_mut((saddr as *mut f32).add((r - halo_start) * d), d);
+                            let row = std::slice::from_raw_parts((baddr as *const f32).add(r * 3 * d), 3 * d);
+                            let bb = &row[0..d];
+                            let x = &row[2 * d..3 * d];
+                            for j in 0..d {
+                                g[j] = bb[j] * x[j];
+                            }
+                        }
+                    }
+                    for ti in a..b {
+                        unsafe {
+                            let g = std::slice::from_raw_parts_mut((gaddr_mut as *mut f32).add(ti * d), d);
+                            let row = std::slice::from_raw_parts((baddr as *const f32).add(ti * 3 * d), 3 * d);
+                            let bb = &row[0..d];
+                            let x = &row[2 * d..3 * d];
+                            for j in 0..d {
+                                g[j] = bb[j] * x[j];
+                            }
+                        }
+                    }
+                    for ti in a..b {
+                        unsafe {
+                            let ydst = std::slice::from_raw_parts_mut((yaddr as *mut f32).add(ti * d), d);
+                            for j in 0..d {
+                                ydst[j] = 0.0;
+                            }
+                            for k in 0..km1 {
+                                let s = ti + k;
+                                let xptr = if s < km1 {
+                                    (hist_addr as *const f32).add(s * d)
+                                } else {
+                                    let r = s - km1;
+                                    if r >= a {
+                                        (gaddr as *const f32).add(r * d)
+                                    } else {
+                                        (saddr as *const f32).add((r - halo_start) * d)
+                                    }
+                                };
+                                let w = std::slice::from_raw_parts((w_addr as *const f32).add(k * d), d);
+                                let x = std::slice::from_raw_parts(xptr, d);
+                                for j in 0..d {
+                                    ydst[j] += x[j] * w[j];
+                                }
+                            }
+                            {
+                                let w = std::slice::from_raw_parts((w_addr as *const f32).add(km1 * d), d);
+                                let x = std::slice::from_raw_parts((gaddr as *const f32).add(ti * d), d);
+                                for j in 0..d {
+                                    ydst[j] += x[j] * w[j];
+                                }
+                            }
+                            let c = std::slice::from_raw_parts((baddr as *const f32).add(ti * 3 * d + d), d);
+                            for j in 0..d {
+                                ydst[j] = c[j] * ydst[j];
+                            }
+                        }
+                    }
+                });
+            });
+        } else if let Some(nt) = tp {
             pool.run(|wid| {
                 if wid >= nt {
                     return;
@@ -3462,6 +3595,99 @@ pub fn rmsnorm_add_rows_par(x: &[f32], t: usize, d: usize, w: &[f32], eps: f32, 
     });
 }
 
+/// Fused `cur += rmsnorm(x, w_add)` followed by `out = rmsnorm(cur, w_norm)`
+/// in ONE pool region instead of two back-to-back `rmsnorm_add_rows_par` +
+/// `rmsnorm_rows_par` runs. Each row's two ops are independent of every
+/// other row (the norm reads only that row of `cur` after its own add), and
+/// the worker partition (8-row blocks, tail on the last worker) matches the
+/// unfused pair exactly, so every element's arithmetic order and rounding
+/// is unchanged; the only difference is one saved fork-join barrier and
+/// that a block's `cur` rows are still cache-hot for the second op.
+/// Serial fallbacks (small `t`, single thread) run the two existing
+/// helpers back to back, i.e. the identical code path as before.
+fn rmsnorm_add_norm_rows_par(x: &[f32], t: usize, d: usize, w_add: &[f32], eps: f32, cur: &mut [f32], w_norm: &[f32], out: &mut [f32], pool: &Pool) {
+    let nt = pool.threads();
+    #[cfg(target_arch = "x86_64")]
+    if crate::kernels::has_avx2() && d % 8 == 0 && d >= 8 {
+        if t < 16 || nt <= 1 {
+            rmsnorm_add_rows(x, t, d, w_add, eps, cur);
+            rmsnorm_rows(cur, t, d, w_norm, eps, out);
+            return;
+        }
+        let nblk = t / 8;
+        let tail0 = nblk * 8;
+        let xaddr = x.as_ptr() as usize;
+        let caddr = cur.as_mut_ptr() as usize;
+        let oaddr = out.as_mut_ptr() as usize;
+        let wadd = w_add.as_ptr() as usize;
+        let wnorm = w_norm.as_ptr() as usize;
+        pool.run(|idx| {
+            if idx >= nt {
+                return;
+            }
+            let (b0, b1) = crate::pool::split_range(nblk, nt, idx);
+            unsafe {
+                for b in b0..b1 {
+                    let xp = (xaddr as *const f32).add(b * 8 * d);
+                    let cp = (caddr as *mut f32).add(b * 8 * d);
+                    let inv = rmsnorm8_inv(xp, d, d, eps);
+                    rmsnorm8_apply_add(xp, cp, d, d, wadd as *const f32, inv);
+                    let inv2 = rmsnorm8_inv(cp as *const f32, d, d, eps);
+                    rmsnorm8_apply_out(cp as *const f32, (oaddr as *mut f32).add(b * 8 * d), d, d, wnorm as *const f32, inv2);
+                }
+            }
+            if idx == nt - 1 {
+                let mut ti = tail0;
+                while ti + 4 <= t {
+                    unsafe {
+                        let xp = (xaddr as *const f32).add(ti * d);
+                        let cp = (caddr as *mut f32).add(ti * d);
+                        let inv = rmsnorm4_inv(xp, d, d, eps);
+                        rmsnorm4_apply_add(xp, cp, d, d, wadd as *const f32, inv);
+                        let inv2 = rmsnorm4_inv(cp as *const f32, d, d, eps);
+                        rmsnorm4_apply_out(cp as *const f32, (oaddr as *mut f32).add(ti * d), d, d, wnorm as *const f32, inv2);
+                    }
+                    ti += 4;
+                }
+                while ti < t {
+                    unsafe {
+                        let xs = std::slice::from_raw_parts((xaddr as *const f32).add(ti * d), d);
+                        let cs = std::slice::from_raw_parts_mut((caddr as *mut f32).add(ti * d), d);
+                        rmsnorm_vec_add(xs, w_add, eps, cs);
+                        let os = std::slice::from_raw_parts_mut((oaddr as *mut f32).add(ti * d), d);
+                        rmsnorm_vec(cs, w_norm, eps, os);
+                    }
+                    ti += 1;
+                }
+            }
+        });
+        return;
+    }
+    if t < 8 || nt <= 1 {
+        rmsnorm_add_rows(x, t, d, w_add, eps, cur);
+        rmsnorm_rows(cur, t, d, w_norm, eps, out);
+        return;
+    }
+    let xaddr = x.as_ptr() as usize;
+    let caddr = cur.as_mut_ptr() as usize;
+    let oaddr = out.as_mut_ptr() as usize;
+    pool.run(|idx| {
+        if idx >= nt {
+            return;
+        }
+        let (a, b) = crate::pool::split_range(t, nt, idx);
+        for ti in a..b {
+            unsafe {
+                let xs = std::slice::from_raw_parts((xaddr as *const f32).add(ti * d), d);
+                let cs = std::slice::from_raw_parts_mut((caddr as *mut f32).add(ti * d), d);
+                rmsnorm_vec_add(xs, w_add, eps, cs);
+                let os = std::slice::from_raw_parts_mut((oaddr as *mut f32).add(ti * d), d);
+                rmsnorm_vec(cs, w_norm, eps, os);
+            }
+        }
+    });
+}
+
 /// In-place RMSNorm over `nheads` contiguous heads (each `hd` values, same
 /// weight vector). Processes 8 heads at a time with 8-row AVX2 lanes,
 /// bit-identical to calling `rmsnorm_vec_inplace` per head.
@@ -3875,6 +4101,35 @@ mod tests {
     }
 
     #[test]
+    fn rmsnorm_add_norm_par_bit_parity() {
+        // Fused add->norm must be bit-identical to the unfused pair
+        // (rmsnorm_add_rows then rmsnorm_rows), for serial (t<16),
+        // parallel-with-tail, and non-multiple-of-8 d cases.
+        let mut st = 0xabcd_1234_5678_9ef0u64;
+        for &(t, d) in &[(1usize, 128usize), (5, 128), (16, 128), (19, 128), (23, 128), (32, 2048), (33, 96), (21, 100)] {
+            let x: Vec<f32> = (0..t * d).map(|_| test_rnd(&mut st)).collect();
+            let w1: Vec<f32> = (0..d).map(|_| 0.5 + test_rnd(&mut st) * 0.5).collect();
+            let w2: Vec<f32> = (0..d).map(|_| 0.5 + test_rnd(&mut st) * 0.5).collect();
+            let cur0: Vec<f32> = (0..t * d).map(|_| test_rnd(&mut st)).collect();
+            let eps = 1e-5f32;
+            let mut cur_ref = cur0.clone();
+            rmsnorm_add_rows(&x, t, d, &w1, eps, &mut cur_ref);
+            let mut out_ref = vec![0f32; t * d];
+            rmsnorm_rows(&cur_ref, t, d, &w2, eps, &mut out_ref);
+            for &threads in &[1usize, 4usize] {
+                let pool = Pool::new(threads);
+                let mut cur_got = cur0.clone();
+                let mut out_got = vec![0f32; t * d];
+                rmsnorm_add_norm_rows_par(&x, t, d, &w1, eps, &mut cur_got, &w2, &mut out_got, &pool);
+                for i in 0..cur_ref.len() {
+                    assert_eq!(cur_got[i].to_bits(), cur_ref[i].to_bits(), "fused cur mismatch i={i} t={t} d={d} th={threads}");
+                    assert_eq!(out_got[i].to_bits(), out_ref[i].to_bits(), "fused out mismatch i={i} t={t} d={d} th={threads}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rmsnorm_heads8_bit_parity() {
         let mut st = 0x0fed_cba9_8765_4321u64;
         for &(nheads, hd) in &[(16usize, 128usize), (12usize, 128usize)] {
@@ -3932,7 +4187,7 @@ mod tests {
         let d = 64usize;
         let ksize = 7usize;
         let km1 = ksize - 1;
-        for &t in &[7usize, 23usize] {
+        for &t in &[7usize, 16, 17, 23, 64] {
             let bcx: Vec<f32> = (0..t * 3 * d).map(|_| test_rnd(&mut st)).collect();
             let conv_w: Vec<f32> = (0..ksize * d).map(|_| test_rnd(&mut st)).collect();
             let hist0: Vec<f32> = (0..km1 * d).map(|_| test_rnd(&mut st)).collect();
@@ -3956,7 +4211,7 @@ mod tests {
                 hist_ref.copy_within(d..km1 * d, 0);
                 hist_ref[(km1 - 1) * d..].copy_from_slice(g);
             }
-            for &threads in &[1usize, 4usize] {
+            for &threads in &[1usize, 2, 4, 8] {
                 let pool = Pool::new(threads);
                 let mut hist = hist0.clone();
                 let mut gated = vec![0f32; t * d];
