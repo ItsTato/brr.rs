@@ -252,18 +252,38 @@ struct PromptInfo {
     image_sizes: Vec<(usize, usize)>,
 }
 
-fn prepare_prompt(c: &Common, tok: &Tokenizer) -> Result<(PromptInfo, Vec<VisionImage>), String> {
+fn preprocess_image_paths(paths: &[PathBuf]) -> Result<Vec<image::ProcessedImage>, String> {
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        let img = RgbImage::load_with_fallback(p).map_err(|e| format!("image {}: {e}", p.display()))?;
+        let proc = image::preprocess_image(&img).map_err(|e| format!("preprocess {}: {e}", p.display()))?;
+        out.push(proc);
+    }
+    Ok(out)
+}
+
+fn prepare_prompt(
+    c: &Common,
+    tok: &Tokenizer,
+    pre: Option<Vec<image::ProcessedImage>>,
+) -> Result<(PromptInfo, Vec<VisionImage>), String> {
     let mut pending: Vec<VisionImage> = Vec::new();
     let mut grid_sizes = Vec::new();
     let mut total_img_tokens = 0usize;
     if !c.images.is_empty() {
-        for p in &c.images {
-            let img = RgbImage::load_with_fallback(p).map_err(|e| format!("image {}: {e}", p.display()))?;
-            let proc = image::preprocess_image(&img).map_err(|e| format!("preprocess {}: {e}", p.display()))?;
-            let vi = VisionImage { grid_h: proc.grid_h, grid_w: proc.grid_w, patches: proc.pixel_values };
+        let procs = match pre {
+            Some(v) => v,
+            None => preprocess_image_paths(&c.images)?,
+        };
+        if procs.len() != c.images.len() {
+            return Err("internal: preprocessed image count mismatch".into());
+        }
+        for proc in procs {
+            let gh = proc.grid_h;
+            let gw = proc.grid_w;
             total_img_tokens += proc.num_image_tokens;
-            grid_sizes.push((proc.grid_h, proc.grid_w));
-            pending.push(vi);
+            grid_sizes.push((gh, gw));
+            pending.push(VisionImage { grid_h: gh, grid_w: gw, patches: proc.pixel_values });
         }
     }
     let ids;
@@ -327,7 +347,7 @@ fn prepare_prompt(c: &Common, tok: &Tokenizer) -> Result<(PromptInfo, Vec<Vision
 }
 
 fn build_prompt(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) -> Result<PromptInfo, String> {
-    let (mut pinfo, pending) = prepare_prompt(c, tok)?;
+    let (mut pinfo, pending) = prepare_prompt(c, tok, None)?;
     if !pending.is_empty() {
         let enc = encoder.ok_or("--image requires --mmproj <path>")?;
         let mut feats = Vec::new();
@@ -354,18 +374,25 @@ fn build_prompt(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) ->
 
 fn build_embeddings(model: &Model, p: &PromptInfo, tok: &Tokenizer) -> Vec<f32> {
     let d = model.config.n_embd;
-    let mut emb = model.embed_ids(&p.prompt_ids);
-    if p.num_image_tokens > 0 {
-        let img_tok = tok.token_to_id("<|image|>").unwrap_or(125030);
-        let mut fi = 0usize;
-        for (ti, &id) in p.prompt_ids.iter().enumerate() {
-            if id == img_tok {
-                let src = &p.image_features[fi * d..(fi + 1) * d];
-                emb[ti * d..(ti + 1) * d].copy_from_slice(src);
-                fi += 1;
-            }
+    if p.num_image_tokens == 0 {
+        return model.embed_ids(&p.prompt_ids);
+    }
+    let img_tok = tok.token_to_id("<|image|>").unwrap_or(125030);
+    let n_feat = p.image_features.len() / d;
+    let mut emb = vec![0f32; p.prompt_ids.len() * d];
+    let mut fi = 0usize;
+    for (ti, &id) in p.prompt_ids.iter().enumerate() {
+        let dst = &mut emb[ti * d..(ti + 1) * d];
+        if id == img_tok && fi < n_feat {
+            let src = &p.image_features[fi * d..(fi + 1) * d];
+            dst.copy_from_slice(src);
+            fi += 1;
+        } else {
+            model.embed_token(id, dst);
         }
     }
+    // Extra image features beyond the image-token count are ignored as before;
+    // a missing feature falls back to the token embedding.
     emb
 }
 
@@ -802,7 +829,12 @@ fn cmd_info(c: &Common, tok: &Tokenizer, model_path: &Path, mmproj: Option<&Path
     Ok(())
 }
 
-fn cmd_run(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, String>>, encoder: Option<&VisionEncoder>) -> Result<(), String> {
+fn cmd_run(
+    c: &Common,
+    tok_handle: std::thread::JoinHandle<Result<Tokenizer, String>>,
+    encoder: Option<&VisionEncoder>,
+    pre_images: Option<std::thread::JoinHandle<Result<Vec<image::ProcessedImage>, String>>>,
+) -> Result<(), String> {
     // Overlap weight loading with tokenizer parsing and prompt/image
     // preparation: spawn weight loads first, then join the tokenizer.
     let overlap = std::env::var_os("BRR_NO_OVERLAP").is_none();
@@ -827,7 +859,11 @@ fn cmd_run(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, Str
         None
     };
     let tok = tok_handle.join().map_err(|_| "tokenizer thread panicked".to_string())??;
-    let (mut pinfo, pending) = prepare_prompt(c, &tok)?;
+    let pre = match pre_images {
+        Some(h) => Some(h.join().map_err(|_| "image preprocess thread panicked".to_string())??),
+        None => None,
+    };
+    let (mut pinfo, pending) = prepare_prompt(c, &tok, pre)?;
     if pinfo.prompt_ids.is_empty() {
         return Err("empty prompt".into());
     }
@@ -1906,6 +1942,15 @@ fn main() {
             let tok = tok_handle.join().map_err(|_| "tokenizer thread panicked".to_string())??;
             return cmd_info(&c, &tok, &c.model, c.mmproj.as_deref());
         }
+        // Start image loading/preprocessing concurrently with the vision
+        // encoder weight load (and tokenizer parse) so it is hidden behind
+        // startup rather than added before the vision forward.
+        let pre_images = if cmd == "run" && !c.images.is_empty() {
+            let paths = c.images.clone();
+            Some(std::thread::spawn(move || preprocess_image_paths(&paths)))
+        } else {
+            None
+        };
         let mut encoder = match &c.mmproj {
             Some(p) if !c.images.is_empty() => Some(VisionEncoder::load(p)?),
             _ => None,
@@ -1918,7 +1963,7 @@ fn main() {
                 if !c.quiet && !c.json {
                     eprintln!("[brr] {} — LFM3-VL-2B, {} threads", VERSION, c.threads);
                 }
-                cmd_run(&c, tok_handle, encoder.as_ref())
+                cmd_run(&c, tok_handle, encoder.as_ref(), pre_images)
             }
             "bench" => cmd_bench(&c, tok_handle, encoder.as_ref()),
             "bench-batch" => cmd_bench_batch(&c, tok_handle, encoder.as_ref()),
