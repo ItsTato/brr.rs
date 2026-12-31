@@ -406,6 +406,51 @@ pub struct ForwardExOut {
     pub conv_snap: Option<ConvSnap>,
 }
 
+/// Prefill chunk size from `BRR_PREFILL_CHUNK` (see `chunk_mode_for`).
+/// There is deliberately no adaptive default chunking: wave-4
+/// measurements (notes/w4_prefill_chunk.md) showed every chunking of a
+/// >256-token prompt changes outputs versus the full forward — both
+/// because chunk `t` changes GEMM dispatch/rounding (a
+/// non-multiple-of-4 prompt at t>=256 falls to the fp32-panel path;
+/// chunking it into the 8x8 regime is ~2x faster but flips greedy
+/// trajectories on realistic long prompts, and staying in the panel
+/// regime still flips them via the sliding-window ring semantics
+/// below), and because sliding-layer pass 1 writes the whole ring
+/// before pass 2 reads it, making full-forward sliding outputs
+/// inherently chunk-size-dependent. So chunking is opt-in only,
+/// matching `BRR_GEMM8X8_TAIL`/`BRR_W6` precedent for
+/// rounding-changing fast paths (serve's scheduler chunks are the
+/// existing shipped exception there).
+///
+/// Resolve the prefill chunk size for a forward of `t` tokens:
+/// `BRR_PREFILL_CHUNK=n` (the same env `serve` uses for its scheduler
+/// chunks) fixes the chunk size for `run`/`bench`/`bench-batch`/`probe`
+/// prefills too; `n=0` or unset means one full forward (the default,
+/// bit-identical to previous releases).
+fn chunk_mode_for(t: usize) -> Option<usize> {
+    if t <= 1 {
+        return None;
+    }
+    let v = std::env::var("BRR_PREFILL_CHUNK").ok()?;
+    match v.parse::<usize>() {
+        Ok(0) => None,
+        Ok(n) => Some(n.max(1)),
+        Err(_) => None,
+    }
+}
+
+/// Split `t` tokens into plain fixed-size chunks with a short tail.
+fn chunk_plan(t: usize, chunk: usize) -> Vec<usize> {
+    let mut plan = Vec::new();
+    let mut rem = t;
+    while rem > 0 {
+        let c = chunk.min(rem);
+        plan.push(c);
+        rem -= c;
+    }
+    plan
+}
+
 /// Reusable forward-pass scratch buffers (taken out of `Model` for the
 /// duration of a forward and put back afterwards). Avoids ~20 large
 /// zero-initialized allocations (plus mmap/munmap churn and page faults)
@@ -1051,8 +1096,51 @@ impl Model {
         self.forward_core(input, t, tap_layers, all_logits, capture_conv, true, true, None)
     }
 
+    /// Forward over `t` embeddings, optionally split into sequential
+    /// chunks (see `chunk_mode_for`). Intermediate chunks run without the
+    /// LM head (their logits would be discarded anyway, exactly like
+    /// serve's chunked prefill); only the last chunk computes it, and tap
+    /// rows are concatenated in token order. Speculative-verify forwards
+    /// (`all_logits`/`capture_conv`) and single-token decode are never
+    /// chunked. Each chunk appends to the same KV/conv caches at
+    /// `self.pos`, so chunk composition is the sequential prefill.
     #[allow(clippy::too_many_arguments)]
     fn forward_core(&mut self, input: &[f32], t: usize, tap_layers: &[usize], all_logits: bool, capture_conv: bool, want_last_logits: bool, compute_head: bool, mut out_logits: Option<&mut [f32]>) -> ForwardExOut {
+        let d = self.config.n_embd;
+        assert_eq!(input.len(), t * d);
+        if all_logits || capture_conv {
+            return self.forward_core_once(input, t, tap_layers, all_logits, capture_conv, want_last_logits, compute_head, out_logits);
+        }
+        let Some(chunk) = chunk_mode_for(t) else {
+            return self.forward_core_once(input, t, tap_layers, all_logits, capture_conv, want_last_logits, compute_head, out_logits);
+        };
+        let plan = chunk_plan(t, chunk);
+        let mut off = 0usize;
+        let mut logits = Vec::new();
+        let mut taps_all: Vec<f32> = Vec::new();
+        for c in plan {
+            let last = off + c == t;
+            let out = self.forward_core_once(
+                &input[off * d..(off + c) * d],
+                c,
+                tap_layers,
+                false,
+                false,
+                want_last_logits && last,
+                compute_head && last,
+                if last { out_logits.take() } else { None },
+            );
+            taps_all.extend(out.taps);
+            if last {
+                logits = out.logits;
+            }
+            off += c;
+        }
+        ForwardExOut { logits, argmax_all: Vec::new(), taps: taps_all, conv_snap: None }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_core_once(&mut self, input: &[f32], t: usize, tap_layers: &[usize], all_logits: bool, capture_conv: bool, want_last_logits: bool, compute_head: bool, mut out_logits: Option<&mut [f32]>) -> ForwardExOut {
         let d = self.config.n_embd;
         assert_eq!(input.len(), t * d);
         if t == 0 {
@@ -4439,5 +4527,93 @@ mod tests {
             let line: Vec<String> = kinds.iter().enumerate().map(|(i, n)| format!("{n} {:.1}us", best[i])).collect();
             eprintln!("decode_values pos={pos}: {}", line.join("  "));
         }
+    }
+
+    #[test]
+    fn chunked_conv_stack_bit_exact() {
+        let mut st = 0x77aa55aa12345678u64;
+        let mut rnd = move || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((st >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        };
+        fn mkmat(rnd: &mut dyn FnMut() -> f32, rows: usize, cols: usize) -> Mat {
+            Mat::from_f32(rows, cols, (0..rows * cols).map(|_| rnd() * 0.05).collect())
+        }
+        let build = |kinds: &[LayerKind], threads: usize, rnd: &mut dyn FnMut() -> f32| -> Model {
+            let (d, hd, nh, nkv, nf, vocab, win) = (256usize, 128usize, 2usize, 1usize, 512usize, 64usize, 32usize);
+            let cfg = Config {
+                n_layer: kinds.len(), n_embd: d, n_ff: nf, n_head: nh, n_head_kv: nkv, head_dim: hd,
+                vocab, eps: 1e-5, rope_theta_full: 10000.0, rope_theta_swa: 10000.0,
+                rope_partial_full: 32, sliding_window: win, l_cache: 4,
+                layer_kinds: kinds.to_vec(), bos_id: 0, eos_id: 1,
+            };
+            let nvec = |rnd: &mut dyn FnMut() -> f32, n: usize| -> Vec<f32> { (0..n).map(|_| 0.5 + rnd().abs() * 0.5).collect() };
+            let layers: Vec<Layer> = kinds.iter().map(|&k| {
+                let op = match k {
+                    LayerKind::Conv => OpWeights::Conv(ConvWeights {
+                        in_proj: mkmat(rnd, 3 * d, d), out_proj: mkmat(rnd, d, d),
+                        conv_w: (0..4 * d).map(|_| rnd() * 0.1).collect(),
+                    }),
+                    _ => OpWeights::Attn(AttnWeights {
+                        q_proj: mkmat(rnd, d, d), k_proj: mkmat(rnd, nkv * hd, d), v_proj: mkmat(rnd, nkv * hd, d),
+                        gate_proj: mkmat(rnd, nh, d), o_proj: mkmat(rnd, d, d),
+                        q_norm: nvec(rnd, hd), k_norm: nvec(rnd, hd),
+                    }),
+                };
+                Layer { kind: k, attn_norm: nvec(rnd, d), post_attn_norm: nvec(rnd, d), ffn_norm: nvec(rnd, d), post_ffn_norm: nvec(rnd, d), ffn_gate: mkmat(rnd, nf, d), ffn_up: mkmat(rnd, nf, d), ffn_down: mkmat(rnd, d, nf), op }
+            }).collect();
+            let mut inv_full = [0f32; 64];
+            for i in 0..32 { inv_full[i] = 1.0 / 10000f32.powf((2 * i) as f32 / hd as f32); }
+            let mut inv_swa = [0f32; 64];
+            for i in 0..64 { inv_swa[i] = 1.0 / 10000f32.powf((2 * i) as f32 / hd as f32); }
+            let mut m = Model {
+                config: cfg, token_embd: mkmat(rnd, vocab, d), output_norm: nvec(rnd, d), layers,
+                kv: Vec::new(), conv_states: Vec::new(), pos: 0, max_seq: 0,
+                pool: Pool::new(threads), ws: ForwardWs::default(), inv_freq_full: inv_full, inv_freq_swa: inv_swa,
+            };
+            m.init_cache(600);
+            m
+        };
+        let (t, d) = (302usize, 256usize);
+        let input: Vec<f32> = (0..t * d).map(|_| rnd()).collect();
+        // Chunked composition must be bit-identical for conv-only
+        // stacks (per-token short-conv math + history carry). Attention
+        // stacks are deliberately not asserted here: blocked-attention
+        // kernels differ from the scalar path at ulp level depending
+        // on chunk-local block grouping, and sliding-layer ring
+        // writes make full-forward outputs chunk-size-dependent for
+        // t > window (see notes/w4_prefill_chunk.md).
+        let compare = |kinds: &[LayerKind], threads: usize, chunks: &[usize]| {
+            let mut st2 = 0xabcdef0123456789u64;
+            let mut r2 = move || { st2 = st2.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((st2 >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0 };
+            let mut m = build(kinds, threads, &mut r2);
+            let whole = m.forward_core_once(&input, t, &[], false, false, true, true, None).logits;
+            m.reset();
+            let mut chunked = Vec::new();
+            let mut off = 0usize;
+            for &c in chunks {
+                let last = off + c == t;
+                let out = m.forward_core_once(&input[off * d..(off + c) * d], c, &[], false, false, last, last, None);
+                if last { chunked = out.logits; }
+                off += c;
+            }
+            for i in 0..whole.len() {
+                assert_eq!(whole[i].to_bits(), chunked[i].to_bits(), "chunk composition mismatch th={threads} chunks={chunks:?} i={i}");
+            }
+        };
+        for th in [1usize, 4] {
+            compare(&[LayerKind::Conv, LayerKind::Conv], th, &[150, 152]);
+            compare(&[LayerKind::Conv, LayerKind::Conv], th, &[258, 44]);
+            compare(&[LayerKind::Conv, LayerKind::Conv], th, &[302]);
+        }
+    }
+
+    #[test]
+    fn chunk_plan_is_plain_fixed_tiling() {
+        assert_eq!(chunk_plan(1000, 256), vec![256, 256, 256, 232]);
+        assert_eq!(chunk_plan(1024, 256), vec![256, 256, 256, 256]);
+        assert_eq!(chunk_plan(7, 256), vec![7]);
+        assert_eq!(chunk_plan(258, 258), vec![258]);
+        assert_eq!(chunk_plan(259, 258), vec![258, 1]);
     }
 }

@@ -76,7 +76,10 @@ still trails (see README performance table).
 - **Adaptive prefill chunk.** Default chunk is 256 tokens (t=256 reaches
   the fast 8x8 Q4 GEMM path), refined to 64 while the head admission is
   inside a prefix shared with a queued admission, so followers restore
-  on a fine grid. `BRR_PREFILL_CHUNK` still fixes the size.
+  on a fine grid. `BRR_PREFILL_CHUNK` still fixes the size (wave 4:
+  the same env now also fixes the chunk size for `run`/`bench` prefills
+  as an opt-in; it is not a default there — see
+  `notes/w4_prefill_chunk.md`).
 - **GQA-grouped batch attention.** `forward_batch_step` pass 2 now tasks
   over (seq, kv-head) groups and streams each K/V row once per group
   instead of once per query head (per-head dot/softmax/axpy order is

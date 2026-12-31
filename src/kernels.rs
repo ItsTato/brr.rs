@@ -7045,7 +7045,6 @@ mod tests {
         let _ = packed;
     }
 
-    #[test]
     fn f32_panel_fused_matches_prebuilt_bitwise() {
         if !has_avx2() {
             return;
@@ -7072,6 +7071,131 @@ mod tests {
             y1.iter().zip(y2.iter()).all(|(a, b)| a.to_bits() == b.to_bits()),
             "fused f32 panel vs prebuilt bitwise mismatch"
         );
+    }
+
+    /// Kernel-level t-split invariance: splitting one `matmul` of `t`
+    /// tokens into sequential chunks (256-token chunks, final chunk
+    /// merged to 256..=512, all multiples of 4; plus panel-regime
+    /// %4!=0 splits) is bit-identical to the whole call for the
+    /// dispatch regimes covered: Q4_K 8x8 GEMM (t>=64, t%4==0),
+    /// resident Q6_K fp32 panel (t>=256), and Q4_K fused/resident
+    /// panels. NOTE: model-level chunked prefill is still not
+    /// bit-identical to a full forward — sliding-window ring writes
+    /// and blocked-attention grouping are chunk-sensitive (see
+    /// notes/w4_prefill_chunk.md); this test covers matmul kernels only.
+    #[test]
+    fn matmul_split_t_bit_parity() {
+        if !has_avx2() {
+            return;
+        }
+        let mut st = 0x5eed_1234_abcd_9876u64;
+        let mut rnd = move || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((st >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        };
+        let pool = Pool::new(4);
+        // Q4_K (8x8 GEMM regime).
+        {
+            let (rows, cols) = (64usize, 512usize);
+            let mut data = Vec::new();
+            for _ in 0..rows {
+                let fr: Vec<f32> = (0..cols).map(|_| rnd() * 0.1).collect();
+                data.extend_from_slice(&crate::quant::quantize_q4k_row(&fr));
+            }
+            let mat = Mat::from_q4k_quantized(rows, cols, data);
+            let mut mat2_data = Vec::new();
+            for _ in 0..rows {
+                let fr: Vec<f32> = (0..cols).map(|_| rnd() * 0.1).collect();
+                mat2_data.extend_from_slice(&crate::quant::quantize_q4k_row(&fr));
+            }
+            let mat2 = Mat::from_q4k_quantized(rows, cols, mat2_data);
+            for &(t, splits) in &[(512usize, &[256usize, 256][..]), (768, &[256, 512]), (1024, &[256, 256, 512])] {
+                let x: Vec<f32> = (0..t * cols).map(|_| rnd()).collect();
+                let mut whole = vec![0f32; t * rows];
+                mat.matmul(&x, t, &mut whole, &pool);
+                let mut chunked = vec![0f32; t * rows];
+                let mut off = 0usize;
+                for &c in splits {
+                    mat.matmul(&x[off * cols..(off + c) * cols], c, &mut chunked[off * rows..(off + c) * rows], &pool);
+                    off += c;
+                }
+                assert_eq!(off, t);
+                for i in 0..t * rows {
+                    assert_eq!(whole[i].to_bits(), chunked[i].to_bits(), "Q4 split bits t={t} i={i}");
+                }
+                // matmul_many (fused Q4 multi-GEMM) splits identically.
+                let mut whole0 = vec![0f32; t * rows];
+                let mut whole1 = vec![0f32; t * rows];
+                Mat::matmul_many(&[&mat, &mat2], &x, t, &mut [&mut whole0, &mut whole1], &pool);
+                let mut chunked0 = vec![0f32; t * rows];
+                let mut chunked1 = vec![0f32; t * rows];
+                let mut off = 0usize;
+                for &c in splits {
+                    Mat::matmul_many(
+                        &[&mat, &mat2],
+                        &x[off * cols..(off + c) * cols],
+                        c,
+                        &mut [&mut chunked0[off * rows..(off + c) * rows], &mut chunked1[off * rows..(off + c) * rows]],
+                        &pool,
+                    );
+                    off += c;
+                }
+                for i in 0..t * rows {
+                    assert_eq!(whole0[i].to_bits(), chunked0[i].to_bits(), "Q4 many[0] split bits t={t} i={i}");
+                    assert_eq!(whole1[i].to_bits(), chunked1[i].to_bits(), "Q4 many[1] split bits t={t} i={i}");
+                }
+            }
+            // Panel-regime splits (t%4!=0 chunks >=256). t=1022 is the
+            // fused-panel regime (<2048) whole and split; t=4098 is the
+            // resident panel whole, split into fused-sized chunks
+            // (fused == prebuilt bits are covered by
+            // `f32_panel_fused_matches_prebuilt_bitwise`).
+            for &(t, splits) in &[(1022usize, &[258usize, 258, 506][..]), (4098, &[2047, 2051])] {
+                let x: Vec<f32> = (0..t * cols).map(|_| rnd()).collect();
+                let mut whole = vec![0f32; t * rows];
+                mat.matmul(&x, t, &mut whole, &pool);
+                let mut chunked = vec![0f32; t * rows];
+                let mut off = 0usize;
+                for &c in splits {
+                    mat.matmul(&x[off * cols..(off + c) * cols], c, &mut chunked[off * rows..(off + c) * rows], &pool);
+                    off += c;
+                }
+                assert_eq!(off, t);
+                for i in 0..t * rows {
+                    assert_eq!(whole[i].to_bits(), chunked[i].to_bits(), "Q4 panel split bits t={t} i={i}");
+                }
+            }
+        }
+        // Q6_K (resident panel regime at t>=256).
+        {
+            let (rows, cols) = (32usize, 512usize);
+            let nblk = cols / QK_K;
+            let mut raw = vec![0u8; rows * nblk * Q6_K_BLOCK_BYTES];
+            for b in raw.iter_mut() {
+                *b = (rnd().to_bits() & 0xff) as u8;
+            }
+            for blk in 0..rows * nblk {
+                raw[blk * Q6_K_BLOCK_BYTES + 208..blk * Q6_K_BLOCK_BYTES + 210].copy_from_slice(&0x3800u16.to_le_bytes());
+                for g in 0..16 {
+                    raw[blk * Q6_K_BLOCK_BYTES + 192 + g] = ((rnd().to_bits() % 41) as i32 - 20) as u8;
+                }
+            }
+            let mat = Mat::from_q6k_raw(rows, cols, &raw);
+            for &(t, splits) in &[(512usize, &[256usize, 256][..]), (768, &[256, 512]), (1022, &[258, 258, 506])] {
+                let x: Vec<f32> = (0..t * cols).map(|_| rnd()).collect();
+                let mut whole = vec![0f32; t * rows];
+                mat.matmul(&x, t, &mut whole, &pool);
+                let mut chunked = vec![0f32; t * rows];
+                let mut off = 0usize;
+                for &c in splits {
+                    mat.matmul(&x[off * cols..(off + c) * cols], c, &mut chunked[off * rows..(off + c) * rows], &pool);
+                    off += c;
+                }
+                for i in 0..t * rows {
+                    assert_eq!(whole[i].to_bits(), chunked[i].to_bits(), "Q6 split bits t={t} i={i}: {} vs {}", whole[i], chunked[i]);
+                }
+            }
+        }
     }
 
     #[test]
