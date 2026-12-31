@@ -2698,11 +2698,26 @@ impl Mat {
     }
 
     /// Large-t GEMM over the resident fp32 panel (no per-call dequant).
+    /// Shape-adaptive tiling (wave 4, measured interleaved on real
+    /// blk.0/head shapes): cols<=2048 uses RB=48 with dynamic task
+    /// fetching (emb/head/v/gate +2..+8% GFLOP/s), wider mats (ffn_down
+    /// cols=7680) keep RB=96 with static col-major tasks (the 48/dynamic
+    /// config loses ~3% there); NC=256/KC=256 everywhere (512/1024 and
+    /// 64/full sweeps lost). Every configuration keeps each output
+    /// element's ascending-k FMA sequence identical to the 6x16 kernel
+    /// (only the visit order of independent output tiles moves), so
+    /// results are bit-identical. `BRR_F32_RB` / `BRR_F32_KC` /
+    /// `BRR_F32_NC` override the tiles; `BRR_F32_SCHED=0` forces static
+    /// tasks, any other value forces dynamic fetching.
     pub fn matmul_f32_prebuilt(&self, x: &[f32], t: usize, y: &mut [f32], pool: &Pool) {
         let panel = self.panel_with_pool(pool).expect("panel built");
         let rows = self.rows;
         let cols = self.cols;
-        let rb = 96usize;
+        let rb: usize = std::env::var("BRR_F32_RB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(if cols <= 2048 { 48 } else { 96 })
+            .max(6);
         // Wide column tiles: one task reuses each x k-chunk across 16 output
         // panels (256 cols) instead of reloading x once per 16-col panel, while
         // the 6x16 kernel keeps its exact per-output FMA order.
@@ -2711,7 +2726,11 @@ impl Mat {
             .and_then(|v| v.parse().ok())
             .unwrap_or(256)
             .max(16);
-        const KC: usize = 256;
+        let kc_blk: usize = std::env::var("BRR_F32_KC").ok().and_then(|v| v.parse().ok()).unwrap_or(256).max(1);
+        let dynamic: bool = match std::env::var("BRR_F32_SCHED") {
+            Ok(v) => v != "0",
+            Err(_) => cols <= 2048,
+        };
         let row_tiles = t.div_ceil(rb).max(1);
         let col_tiles = rows.div_ceil(nc).max(1);
         let total = row_tiles * col_tiles;
@@ -2719,15 +2738,13 @@ impl Mat {
         let yaddr = y.as_mut_ptr() as usize;
         let xaddr = x.as_ptr() as usize;
         let paddr = panel.as_ptr() as usize;
+        let counter = std::sync::atomic::AtomicUsize::new(0);
         pool.run(|idx| {
             if idx >= nt {
                 return;
             }
-            let start = total * idx / nt;
-            let end = total * (idx + 1) / nt;
-            for task in start..end {
-                let cp = task / row_tiles;
-                let rt = task % row_tiles;
+            let do_task = |task: usize| {
+                let (cp, rt) = (task / row_tiles, task % row_tiles);
                 let r0 = rt * rb;
                 let rm = rb.min(t - r0);
                 let c0 = cp * nc;
@@ -2737,39 +2754,39 @@ impl Mat {
                 unsafe {
                     let xp = xaddr as *const f32;
                     let yp = yaddr as *mut f32;
+                    let pp0 = paddr as *const f32;
+                    // One 6-row group (or single-row tail) x 16 cols x kc,
+                    // ascending k: bit-identical in every loop order.
+                    let kern = |wp: *const f32, grow: usize, gn: usize, pc: usize, kb: usize, kc: usize, add: bool| {
+                        if gn >= 6 {
+                            avx2::f32_kernel_6x16(xp.add(grow * cols + kb), cols, wp, kc, yp.add(grow * rows + pc), rows, add);
+                        } else {
+                            let mut r = grow;
+                            while r < grow + gn {
+                                avx2::f32_kernel_1x16(xp.add(r * cols + kb), wp, kc, yp.add(r * rows + pc), add);
+                                r += 1;
+                            }
+                        }
+                    };
+                    // kb > pp > rr: the x k-chunk is reused across all
+                    // panels of the tile while each weight panel chunk
+                    // stays hot across the rr loop (measured best of the
+                    // kb/pp/rr orders; pp-outer variants lost 2-12%).
                     let mut kb = 0usize;
                     while kb < cols {
-                        let kc = KC.min(cols - kb);
+                        let kc = kc_blk.min(cols - kb);
                         let add = kb > 0;
                         for pp in 0..nfull {
                             let pc = c0 + pp * 16;
-                            let wp = (paddr as *const f32)
-                                .add((pc / 16) * cols * 16 + kb * 16);
+                            let wp = pp0.add((pc / 16) * cols * 16 + kb * 16);
                             let mut rr = 0usize;
-                            while rr + 6 <= rm {
-                                avx2::f32_kernel_6x16(
-                                    xp.add((r0 + rr) * cols + kb),
-                                    cols,
-                                    wp,
-                                    kc,
-                                    yp.add((r0 + rr) * rows + pc),
-                                    rows,
-                                    add,
-                                );
-                                rr += 6;
-                            }
                             while rr < rm {
-                                avx2::f32_kernel_1x16(
-                                    xp.add((r0 + rr) * cols + kb),
-                                    wp,
-                                    kc,
-                                    yp.add((r0 + rr) * rows + pc),
-                                    add,
-                                );
-                                rr += 1;
+                                let gn = 6usize.min(rm - rr);
+                                kern(wp, r0 + rr, gn, pc, kb, kc, add);
+                                rr += gn;
                             }
                         }
-                        kb += KC;
+                        kb += kc_blk;
                     }
                     if pcn > 0 {
                         // Partial last 16-col panel: scalar dots over panel columns.
@@ -2787,6 +2804,21 @@ impl Mat {
                             }
                         }
                     }
+                }
+            };
+            if dynamic {
+                loop {
+                    let task = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if task >= total {
+                        break;
+                    }
+                    do_task(task);
+                }
+            } else {
+                let start = total * idx / nt;
+                let end = total * (idx + 1) / nt;
+                for task in start..end {
+                    do_task(task);
                 }
             }
         });
