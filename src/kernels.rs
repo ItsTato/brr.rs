@@ -1846,6 +1846,107 @@ impl XQuant {
         fill_actb_par(&out.q32, t, cols, ng32, ntt, pool, &mut out.actb.b);
         out
     }
+
+    /// Fused RMSNorm + [`XQuant::new_gemm8x8`] activation build:
+    /// bit-identical to RMSNorming `x` into an f32 buffer (same scalar
+    /// `ss += v*v` order and per-element `x * inv * w` rounding) and then
+    /// building the 8x8 GEMM activation from it, without materializing
+    /// the normed f32 rows.
+    pub fn new_gemm8x8_rmsnorm(x: &[f32], w: &[f32], eps: f32, t: usize, cols: usize, pool: &Pool) -> Self {
+        assert_eq!(x.len(), t * cols);
+        assert_eq!(w.len(), cols);
+        assert_eq!(cols % 32, 0);
+        let ng32 = cols / 32;
+        let tpad = (t + 7) / 8 * 8 + 8;
+        let ntt = (t + 3) / 4;
+        let mut out = XQuant {
+            t,
+            cols,
+            q32: Vec::new(),
+            q32_gm: Vec::new(),
+            actb: ActB::default(),
+            actb6: ActB::default(),
+            s32: Vec::new(),
+            sum32: Vec::new(),
+            q16: Vec::new(),
+            q16_gm: Vec::new(),
+            s16: Vec::new(),
+            sum16: Vec::new(),
+            s32_g: Vec::new(),
+            sum32_g: Vec::new(),
+            s16_g: Vec::new(),
+            sum16_g: Vec::new(),
+            ng32,
+            ng16: cols / 16,
+            tpad,
+        };
+        XQ_POOL.with(|p| {
+            let mut p = p.borrow_mut();
+            out.q32 = take_vec(&mut p.q32, t * cols);
+            out.s32 = take_vec(&mut p.s32, t * ng32);
+            out.sum32 = take_vec(&mut p.sum32, t * ng32);
+            out.actb = ActB { t, cols, ng: ng32, ntt, b: take_vec(&mut p.actb_b, ntt * ng32 * 128) };
+        });
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2() {
+            let qaddr = out.q32.as_mut_ptr() as usize;
+            let saddr = out.s32.as_mut_ptr() as usize;
+            let sumaddr = out.sum32.as_mut_ptr() as usize;
+            if t >= 8 && pool.threads() > 1 {
+                let nblk = t / 8;
+                let nt = pool.threads().min(nblk).max(1);
+                let xaddr = x.as_ptr() as usize;
+                pool.run(|idx| {
+                    if idx >= nt {
+                        return;
+                    }
+                    let (b0, b1) = split_range(nblk, nt, idx);
+                    let t0 = b0 * 8;
+                    let t1 = if idx == nt - 1 { t } else { b1 * 8 };
+                    unsafe {
+                        let xs = std::slice::from_raw_parts((xaddr as *const f32).add(t0 * cols), (t1 - t0) * cols);
+                        avx2::quantize_groups_rmsnorm_avx2(
+                            xs,
+                            w,
+                            eps,
+                            t1 - t0,
+                            ng32,
+                            cols,
+                            (qaddr as *mut i8).add(t0 * cols),
+                            (saddr as *mut f32).add(t0 * ng32),
+                            (sumaddr as *mut f32).add(t0 * ng32),
+                        );
+                    }
+                });
+            } else {
+                unsafe {
+                    avx2::quantize_groups_rmsnorm_avx2(
+                        x, w, eps, t, ng32, cols,
+                        qaddr as *mut i8, saddr as *mut f32, sumaddr as *mut f32,
+                    );
+                }
+            }
+            fill_actb_par(&out.q32, t, cols, ng32, ntt, pool, &mut out.actb.b);
+            return out;
+        }
+        // Scalar fallback (non-AVX2): materialize the normed rows with the
+        // exact scalar RMSNorm expression, then quantize as usual.
+        let mut tmp = vec![0f32; t * cols];
+        for ti in 0..t {
+            let row = &x[ti * cols..(ti + 1) * cols];
+            let mut ss = 0f32;
+            for &v in row {
+                ss += v * v;
+            }
+            let inv = 1.0 / (ss / cols as f32 + eps).sqrt();
+            for i in 0..cols {
+                tmp[ti * cols + i] = row[i] * inv * w[i];
+            }
+        }
+        quantize_groups(&tmp, t, cols, 32, &mut out.q32, &mut out.s32, &mut out.sum32);
+        fill_actb_par(&out.q32, t, cols, ng32, ntt, pool, &mut out.actb.b);
+        out
+    }
 }
 
 impl Drop for XQuant {
@@ -3098,6 +3199,71 @@ impl Mat {
         true
     }
 
+    /// Fused RMSNorm + `self.matmul(x, t, y)` for the 8x8 Q4_K GEMM path
+    /// only: quantizes `rmsnorm(x) * norm_w` activations on the fly (see
+    /// `XQuant::new_gemm8x8_rmsnorm`) instead of materializing the normed
+    /// activations first. Returns `false` (without touching `y`) when this
+    /// matrix would not take that path; the caller must then materialize
+    /// the normed activations and call `self.matmul(...)`. When it returns
+    /// `true`, outputs are bit-identical to the unfused pair.
+    pub fn matmul_rmsnorm(&self, x: &[f32], norm_w: &[f32], eps: f32, t: usize, y: &mut [f32], pool: &Pool) -> bool {
+        assert_eq!(x.len(), t * self.cols);
+        assert_eq!(norm_w.len(), self.cols);
+        assert_eq!(y.len(), t * self.rows);
+        if !(t >= gemm8x8_min_t()
+            && t % 4 == 0
+            && self.rows % 8 == 0
+            && self.cols % 256 == 0
+            && matches!(self.data, MatData::Q4K(_))
+            && has_avx2()
+            && std::env::var_os("BRR_NO_GEMM8X8").is_none())
+        {
+            return false;
+        }
+        let Some(w8) = self.w8_with_pool(pool) else {
+            return false;
+        };
+        let xq = XQuant::new_gemm8x8_rmsnorm(x, norm_w, eps, t, self.cols, pool);
+        unsafe { matmul_q4k_gemm8x8(pool, w8, &xq.actb, &xq, t, y) };
+        true
+    }
+
+    /// Fused RMSNorm + multi-matrix 8x8 Q4_K GEMM over `mats` sharing one
+    /// activation input: same contract as `matmul_rmsnorm` for
+    /// `Mat::matmul_many`. Returns `false` (without touching any `ys`)
+    /// unless every matrix would take the 8x8 Q4_K multi path.
+    pub fn matmul_many_rmsnorm(mats: &[&Mat], x: &[f32], norm_w: &[f32], eps: f32, t: usize, ys: &mut [&mut [f32]], pool: &Pool) -> bool {
+        assert!(!mats.is_empty() && mats.len() == ys.len());
+        let cols = mats[0].cols;
+        for (m, y) in mats.iter().zip(ys.iter()) {
+            assert_eq!(m.cols, cols);
+            assert_eq!(y.len(), t * m.rows);
+        }
+        assert_eq!(x.len(), t * cols);
+        assert_eq!(norm_w.len(), cols);
+        if !(mats.len() >= 2
+            && t >= gemm8x8_min_t()
+            && t % 4 == 0
+            && cols % 256 == 0
+            && has_avx2()
+            && std::env::var_os("BRR_NO_GEMM8X8").is_none()
+            && mats.iter().all(|m| matches!(m.data, MatData::Q4K(_)) && m.rows % 8 == 0))
+        {
+            return false;
+        }
+        let mut ws: Vec<&W8> = Vec::with_capacity(mats.len());
+        for m in mats.iter() {
+            match m.w8_with_pool(pool) {
+                Some(w) => ws.push(w),
+                None => return false,
+            }
+        }
+        let xq = XQuant::new_gemm8x8_rmsnorm(x, norm_w, eps, t, cols, pool);
+        let yaddrs: Vec<usize> = ys.iter_mut().map(|y| y.as_mut_ptr() as usize).collect();
+        unsafe { matmul_q4k_gemm8x8_multi(pool, &ws, &yaddrs, &xq, t) };
+        true
+    }
+
     /// Fused SwiGLU + `self.matmul(gate, t, y)` for the 8x8 Q4_K GEMM path
     /// only. Returns `false` (without touching `y` or consuming `gate`) when
     /// `self` would not take that path; the caller must then run
@@ -4221,6 +4387,134 @@ pub mod avx2 {
                     _mm256_storeu_si256(dst as *mut __m256i, out);
                 }
             }
+        }
+    }
+
+    /// One row of fused RMSNorm + per-32-group quantization. The f32
+    /// values fed into the quantization math are `(x * inv) * w` computed
+    /// with separate muls, identical to the materialized RMSNorm row.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn quantize_row_rmsnorm32_avx2(
+        row: *const f32,
+        w: *const f32,
+        inv: f32,
+        ng: usize,
+        qp: *mut i8,
+        sp: *mut f32,
+        sump: *mut f32,
+    ) {
+        let lo_v = _mm256_set1_ps(-127.0);
+        let hi_v = _mm256_set1_ps(127.0);
+        let absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+        let idx = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        let zero = _mm256_setzero_si256();
+        let invv = _mm256_set1_ps(inv);
+        for g in 0..ng {
+            let xp = row.add(g * 32);
+            let wp = w.add(g * 32);
+            let v0 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(xp), invv), _mm256_loadu_ps(wp));
+            let v1 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(xp.add(8)), invv), _mm256_loadu_ps(wp.add(8)));
+            let v2 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(xp.add(16)), invv), _mm256_loadu_ps(wp.add(16)));
+            let v3 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(xp.add(24)), invv), _mm256_loadu_ps(wp.add(24)));
+            let m01 = _mm256_max_ps(_mm256_and_ps(v0, absmask), _mm256_and_ps(v1, absmask));
+            let m23 = _mm256_max_ps(_mm256_and_ps(v2, absmask), _mm256_and_ps(v3, absmask));
+            let mx = hmax256(_mm256_max_ps(m01, m23));
+            let sx = hsum256(_mm256_add_ps(_mm256_add_ps(v0, v1), _mm256_add_ps(v2, v3)));
+            *sump.add(g) = sx;
+            let dst = qp.add(g * 32);
+            if mx == 0.0 {
+                *sp.add(g) = 0.0;
+                _mm256_storeu_si256(dst as *mut __m256i, zero);
+            } else {
+                *sp.add(g) = mx / 127.0;
+                let invq = _mm256_set1_ps(127.0 / mx);
+                let c0 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(v0, invq), lo_v), hi_v));
+                let c1 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(v1, invq), lo_v), hi_v));
+                let c2 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(v2, invq), lo_v), hi_v));
+                let c3 = _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(v3, invq), lo_v), hi_v));
+                let p16 = _mm256_packs_epi32(c0, c1);
+                let p23 = _mm256_packs_epi32(c2, c3);
+                let p8 = _mm256_packs_epi16(p16, p23);
+                let out = _mm256_permutevar8x32_epi32(p8, idx);
+                _mm256_storeu_si256(dst as *mut __m256i, out);
+            }
+        }
+    }
+
+    /// Fused RMSNorm + per-32-group dynamic int8 quantization for `t` rows
+    /// of `x` (row-major, `cols` each) with norm weight `w`. The inverse
+    /// RMS per row uses the same lane-per-row accumulation as
+    /// `rmsnorm8_inv` in model.rs (8 rows at a time, `ss += v*v` in
+    /// column order with separate mul/add), and tail rows use the exact
+    /// scalar loop, so `q`/`s`/`sum` are byte-identical to materializing
+    /// the RMSNorm output with `rmsnorm_rows` and then running
+    /// `quantize_groups_avx2` (group 32) on it.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn quantize_groups_rmsnorm_avx2(
+        x: &[f32],
+        w: &[f32],
+        eps: f32,
+        t: usize,
+        ng: usize,
+        cols: usize,
+        qp: *mut i8,
+        sp: *mut f32,
+        sump: *mut f32,
+    ) {
+        debug_assert_eq!(x.len(), t * cols);
+        debug_assert_eq!(w.len(), cols);
+        debug_assert_eq!(cols % 32, 0);
+        debug_assert_eq!(ng, cols / 32);
+        let one = _mm256_set1_ps(1.0);
+        let nv = _mm256_set1_ps(cols as f32);
+        let epsv = _mm256_set1_ps(eps);
+        let wp = w.as_ptr();
+        let mut ti = 0usize;
+        while ti + 8 <= t {
+            let base = x.as_ptr().add(ti * cols);
+            let mut acc = _mm256_setzero_ps();
+            let mut c = 0usize;
+            while c < cols {
+                let cols8 = transpose8_rows_avx2(base, cols, c);
+                for &col in cols8.iter() {
+                    acc = _mm256_add_ps(acc, _mm256_mul_ps(col, col));
+                }
+                c += 8;
+            }
+            let inv_vec = _mm256_div_ps(one, _mm256_sqrt_ps(_mm256_add_ps(_mm256_div_ps(acc, nv), epsv)));
+            let mut invs = [0f32; 8];
+            _mm256_storeu_ps(invs.as_mut_ptr(), inv_vec);
+            for r in 0..8 {
+                quantize_row_rmsnorm32_avx2(
+                    base.add(r * cols),
+                    wp,
+                    invs[r],
+                    ng,
+                    qp.add((ti + r) * cols),
+                    sp.add((ti + r) * ng),
+                    sump.add((ti + r) * ng),
+                );
+            }
+            ti += 8;
+        }
+        while ti < t {
+            let row = std::slice::from_raw_parts(x.as_ptr().add(ti * cols), cols);
+            let mut ss = 0f32;
+            for &v in row {
+                ss += v * v;
+            }
+            let inv = 1.0 / (ss / cols as f32 + eps).sqrt();
+            quantize_row_rmsnorm32_avx2(
+                row.as_ptr(),
+                wp,
+                inv,
+                ng,
+                qp.add(ti * cols),
+                sp.add(ti * ng),
+                sump.add(ti * ng),
+            );
+            ti += 1;
         }
     }
 
@@ -7470,6 +7764,108 @@ mod tests {
             assert_eq!(fused.sum32[i].to_bits(), refq.sum32[i].to_bits(), "sum32 mismatch at {i}");
         }
         assert_eq!(fused.actb.b, refq.actb.b, "actb mismatch");
+    }
+
+    #[test]
+    fn xquant_rmsnorm_matches_unfused() {
+        if !has_avx2() {
+            return;
+        }
+        let mut st = 0x2545f491u64;
+        let mut rnd = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((st >> 40) as f32) / ((1u64 << 24) as f32)) * 4.0 - 2.0
+        };
+        let pool = Pool::new(4);
+        let eps = 1e-5f32;
+        for &(t, cols) in &[(1usize, 256usize), (3, 512), (8, 512), (19, 2048), (37, 2048), (64, 2048)] {
+            let x: Vec<f32> = (0..t * cols).map(|_| rnd()).collect();
+            let w: Vec<f32> = (0..cols).map(|_| 0.5 + rnd().abs()).collect();
+            // Reference: scalar rmsnorm (same expression/order as
+            // `rmsnorm_vec`) materialized, then the regular GEMM XQuant.
+            let mut h = vec![0f32; t * cols];
+            for ti in 0..t {
+                let row = &x[ti * cols..(ti + 1) * cols];
+                let mut ss = 0f32;
+                for &v in row {
+                    ss += v * v;
+                }
+                let inv = 1.0 / (ss / cols as f32 + eps).sqrt();
+                for i in 0..cols {
+                    h[ti * cols + i] = row[i] * inv * w[i];
+                }
+            }
+            let refq = XQuant::new_gemm8x8(&h, t, cols, &pool);
+            let fused = XQuant::new_gemm8x8_rmsnorm(&x, &w, eps, t, cols, &pool);
+            assert_eq!(fused.q32, refq.q32, "q32 mismatch t={t} cols={cols}");
+            for i in 0..refq.s32.len() {
+                assert_eq!(fused.s32[i].to_bits(), refq.s32[i].to_bits(), "s32 mismatch t={t} at {i}");
+                assert_eq!(fused.sum32[i].to_bits(), refq.sum32[i].to_bits(), "sum32 mismatch t={t} at {i}");
+            }
+            assert_eq!(fused.actb.b, refq.actb.b, "actb mismatch t={t} cols={cols}");
+        }
+    }
+
+    #[test]
+    fn matmul_rmsnorm_matches_unfused() {
+        if !has_avx2() {
+            return;
+        }
+        // This test asserts the dispatch-level fused entries are taken;
+        // normalize the env gates other tests mutate, then restore.
+        std::env::remove_var("BRR_NO_GEMM8X8");
+        std::env::set_var("BRR_GEMM8X8_MIN_T", "64");
+        let mut st = 0x51ab3c9u64;
+        let mut rnd = move || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((st >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        };
+        let pool = Pool::new(4);
+        let eps = 1e-5f32;
+        let (rows, cols, t) = (64usize, 512usize, 64usize);
+        let mkmat = |rnd: &mut dyn FnMut() -> f32| {
+            let mut data = Vec::new();
+            for _ in 0..rows {
+                let fr: Vec<f32> = (0..cols).map(|_| rnd() * 0.1).collect();
+                data.extend_from_slice(&crate::quant::quantize_q4k_row(&fr));
+            }
+            Mat::from_q4k_quantized(rows, cols, data)
+        };
+        let m0 = mkmat(&mut rnd);
+        let m1 = mkmat(&mut rnd);
+        let x: Vec<f32> = (0..t * cols).map(|_| rnd()).collect();
+        let w: Vec<f32> = (0..cols).map(|_| 0.5 + rnd().abs()).collect();
+        let mut h = vec![0f32; t * cols];
+        for ti in 0..t {
+            let row = &x[ti * cols..(ti + 1) * cols];
+            let mut ss = 0f32;
+            for &v in row {
+                ss += v * v;
+            }
+            let inv = 1.0 / (ss / cols as f32 + eps).sqrt();
+            for i in 0..cols {
+                h[ti * cols + i] = row[i] * inv * w[i];
+            }
+        }
+        // Single-matrix fused entry.
+        let mut y_ref = vec![0f32; t * rows];
+        m0.matmul(&h, t, &mut y_ref, &pool);
+        let mut y_got = vec![0f32; t * rows];
+        assert!(m0.matmul_rmsnorm(&x, &w, eps, t, &mut y_got, &pool), "single rmsnorm matmul should fuse at t=64");
+        for i in 0..y_ref.len() {
+            assert_eq!(y_got[i].to_bits(), y_ref[i].to_bits(), "single matmul_rmsnorm mismatch at {i}");
+        }
+        // Multi-matrix fused entry.
+        let mut yr0 = vec![0f32; t * rows];
+        let mut yr1 = vec![0f32; t * rows];
+        Mat::matmul_many(&[&m0, &m1], &h, t, &mut [&mut yr0[..], &mut yr1[..]], &pool);
+        let mut yg0 = vec![0f32; t * rows];
+        let mut yg1 = vec![0f32; t * rows];
+        assert!(Mat::matmul_many_rmsnorm(&[&m0, &m1], &x, &w, eps, t, &mut [&mut yg0[..], &mut yg1[..]], &pool), "many rmsnorm matmul should fuse at t=64");
+        for i in 0..yr0.len() {
+            assert_eq!(yg0[i].to_bits(), yr0[i].to_bits(), "many matmul_rmsnorm[0] mismatch at {i}");
+            assert_eq!(yg1[i].to_bits(), yr1[i].to_bits(), "many matmul_rmsnorm[1] mismatch at {i}");
+        }
     }
 
     #[test]

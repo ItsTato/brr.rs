@@ -1083,11 +1083,11 @@ impl Model {
                 }
             }
             // ---- operator pre-norm ----
+            // Materialized into `h` lazily inside each arm: the 8x8 GEMM
+            // arms fuse the norm into activation quantization instead
+            // (see `Mat::matmul_rmsnorm` / `Mat::matmul_many_rmsnorm`).
             ensure_len(&mut h_v, t * d);
             let h: &mut [f32] = &mut h_v[..t * d];
-            let tp_n = std::time::Instant::now();
-            rmsnorm_rows_par(&cur, t, d, &self.layers[li].attn_norm, self.config.eps, &mut *h, &self.pool);
-            prof_add(9, tp_n);
 
             ensure_len(&mut op_out_v, t * d);
             let op_out: &mut [f32] = &mut op_out_v[..t * d];
@@ -1098,7 +1098,13 @@ impl Model {
                     ensure_len(&mut bcx_v, t * 3 * d);
                     let bcx: &mut [f32] = &mut bcx_v[..t * 3 * d];
                     let tp = std::time::Instant::now();
-                    cw.in_proj.matmul(&h, t, &mut *bcx, &self.pool);
+                    let fused = cw.in_proj.matmul_rmsnorm(&cur, &layer.attn_norm, self.config.eps, t, &mut *bcx, &self.pool);
+                    if !fused {
+                        let tp_n = std::time::Instant::now();
+                        rmsnorm_rows_par(&cur, t, d, &layer.attn_norm, self.config.eps, &mut *h, &self.pool);
+                        prof_add(9, tp_n);
+                        cw.in_proj.matmul(&h, t, &mut *bcx, &self.pool);
+                    }
                     prof_add(0, tp);
                     ensure_len(&mut y_v, t * d);
                     let y: &mut [f32] = &mut y_v[..t * d];
@@ -1142,13 +1148,27 @@ impl Model {
                     ensure_len(&mut gate_v, t * self.config.n_head);
                     let gate: &mut [f32] = &mut gate_v[..t * self.config.n_head];
                     let tp = std::time::Instant::now();
-                    Mat::matmul_many(
+                    let fused = Mat::matmul_many_rmsnorm(
                         &[&aw.q_proj, &aw.k_proj, &aw.v_proj, &aw.gate_proj],
-                        &h,
+                        &cur,
+                        &layer.attn_norm,
+                        self.config.eps,
                         t,
                         &mut [&mut q[..], &mut k[..], &mut v[..], &mut gate[..]],
                         &self.pool,
                     );
+                    if !fused {
+                        let tp_n = std::time::Instant::now();
+                        rmsnorm_rows_par(&cur, t, d, &layer.attn_norm, self.config.eps, &mut *h, &self.pool);
+                        prof_add(9, tp_n);
+                        Mat::matmul_many(
+                            &[&aw.q_proj, &aw.k_proj, &aw.v_proj, &aw.gate_proj],
+                            &h,
+                            t,
+                            &mut [&mut q[..], &mut k[..], &mut v[..], &mut gate[..]],
+                            &self.pool,
+                        );
+                    }
                     prof_add(2, tp);
 
                     let tp_attn = std::time::Instant::now();
@@ -1731,22 +1751,33 @@ impl Model {
             // ---- FFN ----
             ensure_len(&mut h2_v, t * d);
             let h2: &mut [f32] = &mut h2_v[..t * d];
-            let tp_n = std::time::Instant::now();
-            rmsnorm_rows_par(&cur, t, d, &layer.ffn_norm, self.config.eps, &mut *h2, &self.pool);
-            prof_add(12, tp_n);
             let nf = self.config.n_ff;
             ensure_len(&mut gate_f_v, t * nf);
             let gate_f: &mut [f32] = &mut gate_f_v[..t * nf];
             ensure_len(&mut up_f_v, t * nf);
             let up_f: &mut [f32] = &mut up_f_v[..t * nf];
             let tp = std::time::Instant::now();
-            Mat::matmul_many(
+            let fused = Mat::matmul_many_rmsnorm(
                 &[&layer.ffn_gate, &layer.ffn_up],
-                &h2,
+                &cur,
+                &layer.ffn_norm,
+                self.config.eps,
                 t,
                 &mut [&mut gate_f[..], &mut up_f[..]],
                 &self.pool,
             );
+            if !fused {
+                let tp_n = std::time::Instant::now();
+                rmsnorm_rows_par(&cur, t, d, &layer.ffn_norm, self.config.eps, &mut *h2, &self.pool);
+                prof_add(12, tp_n);
+                Mat::matmul_many(
+                    &[&layer.ffn_gate, &layer.ffn_up],
+                    &h2,
+                    t,
+                    &mut [&mut gate_f[..], &mut up_f[..]],
+                    &self.pool,
+                );
+            }
             prof_add(5, tp);
             ensure_len(&mut down_v, t * d);
             let down: &mut [f32] = &mut down_v[..t * d];
