@@ -470,20 +470,14 @@ impl Model {
     /// allocating KV/conv caches. Call [`Model::init_cache`] once the prompt
     /// length (hence required capacity) is known; this split lets callers
     /// overlap weight loading with tokenizer parsing / image preparation.
-    pub fn load_weights(path: &Path, threads: usize) -> Result<Self, String> {
-        let t0 = std::time::Instant::now();
-        let g = Gguf::load(path)?;
-        let cfg = Config::from_gguf(&g)?;
+    fn load_token_embd(g: &Gguf, cfg: &Config, threads: usize) -> Result<Mat, String> {
         let d = cfg.n_embd;
-        let hd = cfg.head_dim;
-        let _ = hd;
-
         // Tied embedding / LM head. When requantizing Q6_K -> Q4_K, work
         // block-by-block directly on the raw tensor bytes (no 215 MB Q6_K
         // Mat copy, no per-row Vec allocations): each 256-value block is
         // dequantized, requantized into its output slice, and the block
-        // range is split across logical threads (this latency-bound scalar
-        // phase measured ~20% faster with 8 logical threads than 4).
+        // range is split across logical threads (this latency-bound phase
+        // measured ~20% faster with 8 logical threads than 4).
         let head_q4 = std::env::var("BRR_HEAD_FP").is_err();
         let token_embd = if head_q4 {
             let info = g.tensor_info("token_embd.weight")?;
@@ -508,19 +502,17 @@ impl Model {
                             continue;
                         }
                         handles.push(scope.spawn(move || {
-                            let mut buf = [0f32; QK_K];
                             for b in b0..b1 {
-                                crate::quant::dequant_q6k_block(
-                                    &raw[b * crate::quant::Q6_K_BLOCK_BYTES..(b + 1) * crate::quant::Q6_K_BLOCK_BYTES],
-                                    &mut buf,
-                                );
                                 let out = unsafe {
                                     std::slice::from_raw_parts_mut(
                                         (paddr as *mut u8).add(b * crate::quant::Q4_K_PACKED_BYTES),
                                         crate::quant::Q4_K_PACKED_BYTES,
                                     )
                                 };
-                                crate::quant::quantize_q4k_block(&buf, out);
+                                crate::quant::requant_q6k_to_q4k_block(
+                                    &raw[b * crate::quant::Q6_K_BLOCK_BYTES..(b + 1) * crate::quant::Q6_K_BLOCK_BYTES],
+                                    out,
+                                );
                             }
                         }));
                     }
@@ -568,8 +560,10 @@ impl Model {
         } else {
             load_mat_expect(&g, "token_embd.weight", cfg.vocab, d)?
         };
-        let output_norm = load_f32_vec(&g, "output_norm.weight")?;
+        Ok(token_embd)
+    }
 
+    fn load_layers(g: &Gguf, cfg: &Config) -> Result<Vec<Layer>, String> {
         // Layers are independent tensors in the already-read GGUF buffer:
         // load them concurrently (single-threaded repack per tensor, since
         // layer-level parallelism already provides the concurrency).
@@ -615,6 +609,34 @@ impl Model {
                 .ok_or_else(|| format!("model load layer {i} did not run"))?;
             layers.push(v?);
         }
+        Ok(layers)
+    }
+
+    pub fn load_weights(path: &Path, threads: usize) -> Result<Self, String> {
+        let t0 = std::time::Instant::now();
+        let g = Gguf::load(path)?;
+        let cfg = Config::from_gguf(&g)?;
+        let d = cfg.n_embd;
+        let hd = cfg.head_dim;
+        // Head requantization is ALU-bound while per-layer Q4/Q6 loading is
+        // memory/page-fault-bound; run them concurrently so the requantization
+        // fills memory stalls instead of adding its wall time on top of the
+        // layer loads (measured ~15% faster weight-load compute phase).
+        let overlap = std::env::var_os("BRR_NO_OVERLAP").is_none();
+        let (token_embd, layers) = if overlap {
+            std::thread::scope(|scope| -> Result<(Mat, Vec<Layer>), String> {
+                let hh = scope.spawn(|| Self::load_token_embd(&g, &cfg, threads));
+                let hl = scope.spawn(|| Self::load_layers(&g, &cfg));
+                let te = hh.join().map_err(|_| "head load thread panicked".to_string())??;
+                let ls = hl.join().map_err(|_| "layer load thread panicked".to_string())??;
+                Ok((te, ls))
+            })?
+        } else {
+            let te = Self::load_token_embd(&g, &cfg, threads)?;
+            let ls = Self::load_layers(&g, &cfg)?;
+            (te, ls)
+        };
+        let output_norm = load_f32_vec(&g, "output_norm.weight")?;
         drop(g);
 
         let mut kv: Vec<Option<KvCache>> = Vec::with_capacity(cfg.n_layer);

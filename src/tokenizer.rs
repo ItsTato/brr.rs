@@ -22,9 +22,8 @@
 //!   whole token sequence before doing a lossy UTF-8 conversion, so tokens
 //!   that split a multi-byte character round-trip correctly.
 
-use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::Path;
 
 // ---------------------------------------------------------------------------
@@ -45,37 +44,7 @@ const GGUF_TYPE_UINT64: u32 = 10;
 const GGUF_TYPE_INT64: u32 = 11;
 const GGUF_TYPE_FLOAT64: u32 = 12;
 
-fn read_bytes<R: Read>(r: &mut R, n: usize) -> Result<Vec<u8>, String> {
-    let mut buf = vec![0u8; n];
-    r.read_exact(&mut buf)
-        .map_err(|e| format!("GGUF read error: {e}"))?;
-    Ok(buf)
-}
-
-fn read_u32<R: Read>(r: &mut R) -> Result<u32, String> {
-    let mut buf = [0u8; 4];
-    r.read_exact(&mut buf)
-        .map_err(|e| format!("GGUF read error: {e}"))?;
-    Ok(u32::from_le_bytes(buf))
-}
-
-fn read_u64<R: Read>(r: &mut R) -> Result<u64, String> {
-    let mut buf = [0u8; 8];
-    r.read_exact(&mut buf)
-        .map_err(|e| format!("GGUF read error: {e}"))?;
-    Ok(u64::from_le_bytes(buf))
-}
-
-fn read_string<R: Read>(r: &mut R) -> Result<String, String> {
-    let len = read_u64(r)?;
-    if len > (1u64 << 31) {
-        return Err(format!("GGUF string too large ({len} bytes)"));
-    }
-    let buf = read_bytes(r, len as usize)?;
-    String::from_utf8(buf).map_err(|e| format!("GGUF string is not valid UTF-8: {e}"))
-}
-
-fn fixed_type_size(ty: u32) -> Option<u64> {
+fn fixed_type_size(ty: u32) -> Option<usize> {
     match ty {
         GGUF_TYPE_UINT8 | GGUF_TYPE_INT8 | GGUF_TYPE_BOOL => Some(1),
         GGUF_TYPE_UINT16 | GGUF_TYPE_INT16 => Some(2),
@@ -85,91 +54,332 @@ fn fixed_type_size(ty: u32) -> Option<u64> {
     }
 }
 
-fn skip_bytes<R: Read + Seek>(r: &mut R, n: u64) -> Result<(), String> {
-    if n > i64::MAX as u64 {
-        return Err(format!("GGUF value too large to skip ({n} bytes)"));
-    }
-    r.seek(SeekFrom::Current(n as i64))
-        .map_err(|e| format!("GGUF seek error: {e}"))?;
-    Ok(())
+/// Slice-backed GGUF metadata cursor: no per-value allocations unless the
+/// caller copies the value out.
+struct SliceCur<'a> {
+    data: &'a [u8],
+    pos: usize,
 }
 
-fn skip_value<R: Read + Seek>(r: &mut R, ty: u32) -> Result<(), String> {
+impl<'a> SliceCur<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self.pos.checked_add(n).ok_or_else(|| "GGUF seek overflow".to_string())?;
+        if end > self.data.len() {
+            return Err(format!("unexpected EOF at {} (need {} bytes)", self.pos, n));
+        }
+        let s = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn u64(&mut self) -> Result<u64, String> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+    /// Raw string bytes (length prefix consumed, no copy, no UTF-8 check).
+    fn string_bytes(&mut self) -> Result<&'a [u8], String> {
+        let len = self.u64()?;
+        if len > (1u64 << 31) {
+            return Err(format!("GGUF string too large ({len} bytes)"));
+        }
+        self.take(len as usize)
+    }
+}
+
+fn skip_value_slice(cur: &mut SliceCur, ty: u32) -> Result<(), String> {
     if let Some(size) = fixed_type_size(ty) {
-        return skip_bytes(r, size);
+        cur.take(size)?;
+        return Ok(());
     }
     match ty {
         GGUF_TYPE_STRING => {
-            let len = read_u64(r)?;
-            skip_bytes(r, len)
+            let len = cur.u64()?;
+            if len > i64::MAX as u64 {
+                return Err(format!("GGUF value too large to skip ({len} bytes)"));
+            }
+            cur.take(len as usize)?;
         }
         GGUF_TYPE_ARRAY => {
-            let elem_ty = read_u32(r)?;
-            let len = read_u64(r)?;
+            let elem_ty = cur.u32()?;
+            let len = cur.u64()?;
             if let Some(size) = fixed_type_size(elem_ty) {
-                let total = size
+                let total = (size as u64)
                     .checked_mul(len)
                     .ok_or_else(|| "GGUF array size overflow".to_string())?;
-                skip_bytes(r, total)
-            } else if elem_ty == GGUF_TYPE_STRING {
-                for _ in 0..len {
-                    let n = read_u64(r)?;
-                    skip_bytes(r, n)?;
+                if total > usize::MAX as u64 {
+                    return Err("GGUF array size overflow".to_string());
                 }
-                Ok(())
+                cur.take(total as usize)?;
+            } else if elem_ty == GGUF_TYPE_STRING {
+                if len > (1u64 << 30) {
+                    return Err(format!("GGUF string array too large ({len} elements)"));
+                }
+                for _ in 0..len {
+                    let n = cur.u64()?;
+                    if n > i64::MAX as u64 {
+                        return Err(format!("GGUF value too large to skip ({n} bytes)"));
+                    }
+                    cur.take(n as usize)?;
+                }
             } else {
-                Err(format!("unsupported GGUF array element type {elem_ty}"))
+                for _ in 0..len {
+                    skip_value_slice(cur, elem_ty)?;
+                }
             }
         }
-        _ => Err(format!("unsupported GGUF value type {ty}")),
+        _ => return Err(format!("unsupported GGUF value type {ty}")),
+    }
+    Ok(())
+}
+
+/// Read-only file bytes: mmap on Unix (metadata pages fault in on demand,
+/// zero copy, no read syscalls), falling back to a full read elsewhere.
+struct MappedFile {
+    #[cfg(unix)]
+    mmap: Option<(*mut u8, usize)>,
+    v: Vec<u8>,
+}
+
+impl MappedFile {
+    fn open(path: &Path) -> Result<Self, String> {
+        let mut f = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+        let file_len = f.metadata().map_err(|e| e.to_string())?.len() as usize;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn mmap(addr: *mut std::ffi::c_void, length: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut std::ffi::c_void;
+                fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
+            }
+            const PROT_READ: i32 = 1;
+            const MAP_PRIVATE: i32 = 2;
+            let ptr = unsafe { mmap(std::ptr::null_mut(), file_len, PROT_READ, MAP_PRIVATE, f.as_raw_fd(), 0) };
+            if ptr != (-1isize) as *mut std::ffi::c_void && !ptr.is_null() {
+                let _ = munmap;
+                return Ok(Self { mmap: Some((ptr as *mut u8, file_len)), v: Vec::new() });
+            }
+        }
+        let mut v = Vec::with_capacity(file_len);
+        f.read_to_end(&mut v).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        if v.len() != file_len {
+            return Err(format!("{}: file size changed while reading", path.display()));
+        }
+        Ok(Self { mmap: None, v })
+    }
+    fn bytes(&self) -> &[u8] {
+        #[cfg(unix)]
+        if let Some((ptr, len)) = self.mmap {
+            return unsafe { std::slice::from_raw_parts(ptr, len) };
+        }
+        &self.v
     }
 }
 
-fn read_string_array<R: Read>(r: &mut R) -> Result<Vec<String>, String> {
-    let elem_ty = read_u32(r)?;
-    if elem_ty != GGUF_TYPE_STRING {
-        return Err(format!(
-            "expected string array, got element type {elem_ty}"
-        ));
+#[cfg(unix)]
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        if let Some((ptr, len)) = self.mmap.take() {
+            extern "C" {
+                fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
+            }
+            unsafe {
+                let _ = munmap(ptr as *mut std::ffi::c_void, len);
+            }
+        }
     }
-    let len = read_u64(r)?;
-    if len > (1u64 << 30) {
-        return Err(format!("GGUF string array too large ({len} elements)"));
-    }
-    let mut out = Vec::with_capacity(len as usize);
-    for _ in 0..len {
-        out.push(read_string(r)?);
-    }
-    Ok(out)
 }
 
-fn read_int_array<R: Read>(r: &mut R) -> Result<Vec<u32>, String> {
-    let elem_ty = read_u32(r)?;
-    let elem_size = match elem_ty {
-        GGUF_TYPE_UINT8 | GGUF_TYPE_INT8 => 1usize,
-        GGUF_TYPE_UINT16 | GGUF_TYPE_INT16 => 2,
-        GGUF_TYPE_UINT32 | GGUF_TYPE_INT32 => 4,
-        GGUF_TYPE_UINT64 | GGUF_TYPE_INT64 => 8,
-        _ => return Err(format!("expected integer array, got element type {elem_ty}")),
-    };
-    let len = read_u64(r)?;
-    if len > (1u64 << 30) {
-        return Err(format!("GGUF integer array too large ({len} elements)"));
+// ---------------------------------------------------------------------------
+// Compact string-token vocab index and BPE merge table
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn hash_bytes(b: &[u8]) -> u64 {
+    // FNV-1a over 8-byte words with a final avalanche (keys are short).
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (b.len() as u64);
+    let mut i = 0usize;
+    while i + 8 <= b.len() {
+        let w = u64::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4], b[i + 5], b[i + 6], b[i + 7]]);
+        h = (h ^ w).wrapping_mul(0x100_0000_01b3);
+        i += 8;
     }
-    let mut out = Vec::with_capacity(len as usize);
-    let mut buf = [0u8; 8];
-    for _ in 0..len {
-        r.read_exact(&mut buf[..elem_size])
-            .map_err(|e| format!("GGUF read error: {e}"))?;
-        let value = match elem_size {
-            1 => buf[0] as u64,
-            2 => u16::from_le_bytes([buf[0], buf[1]]) as u64,
-            4 => u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64,
-            _ => u64::from_le_bytes(buf),
-        };
-        out.push(value as u32);
+    if i < b.len() {
+        let mut w = 0u64;
+        for &x in &b[i..] {
+            w = (w << 8) | x as u64;
+        }
+        h = (h ^ w).wrapping_mul(0x100_0000_01b3);
     }
-    Ok(out)
+    h ^= h >> 29;
+    h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h ^ (h >> 32)
+}
+
+#[inline]
+fn mix_u64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Open-addressed token-string -> id table. Each 16-byte slot stores the
+/// first 8 bytes of the key inline plus packed `(arena offset, length,
+/// id + 1)` so most lookups resolve with a single random cache-line read
+/// instead of chaining slots -> spans -> arena (the merge-parse loop does
+/// ~900k lookups at startup and is latency-bound when weight loading is
+/// streaming DRAM). `meta == 0` marks an empty slot.
+///
+/// meta layout: off (32 bits) | len capped to 12 bits (0xfff = long) |
+/// (id + 1) (20 bits, so vocab size must be < 2^20).
+#[derive(Clone, Copy)]
+struct VSlot {
+    key: u64,
+    meta: u64,
+}
+
+const VSLOT_LEN_MASK: u64 = 0xfff;
+const VSLOT_LEN_LONG: u64 = 0xfff;
+const VSLOT_ID_SHIFT: u32 = 44;
+
+#[inline]
+fn first8(b: &[u8]) -> u64 {
+    let mut a = [0u8; 8];
+    let n = b.len().min(8);
+    a[..n].copy_from_slice(&b[..n]);
+    u64::from_le_bytes(a)
+}
+
+struct VocabIndex {
+    slots: Vec<VSlot>,
+    mask: usize,
+}
+
+impl VocabIndex {
+    fn with_capacity(n: usize) -> Self {
+        let cap = n.saturating_mul(2).max(16).next_power_of_two();
+        Self { slots: vec![VSlot { key: 0, meta: 0 }; cap], mask: cap - 1 }
+    }
+    #[inline]
+    fn slot_matches_arena(&self, arena: &[u8], spans: &[(u32, u32)], s: VSlot, key: &[u8]) -> bool {
+        let slen = ((s.meta >> 32) & VSLOT_LEN_MASK) as usize;
+        let id = ((s.meta >> VSLOT_ID_SHIFT) as u32) - 1;
+        let off = (s.meta & 0xffff_ffff) as usize;
+        let full_len = if slen as u64 == VSLOT_LEN_LONG { spans[id as usize].1 as usize } else { slen };
+        if full_len != key.len() {
+            return false;
+        }
+        &arena[off..off + full_len] == key
+    }
+    fn get(&self, arena: &[u8], spans: &[(u32, u32)], key: &[u8]) -> Option<u32> {
+        let qk = first8(key);
+        let qlen = key.len();
+        let mut i = (hash_bytes(key) as usize) & self.mask;
+        loop {
+            let s = self.slots[i];
+            if s.meta == 0 {
+                return None;
+            }
+            if s.key == qk && qlen < VSLOT_LEN_LONG as usize {
+                let slen = ((s.meta >> 32) & VSLOT_LEN_MASK) as usize;
+                if slen == qlen {
+                    if qlen <= 8 {
+                        return Some(((s.meta >> VSLOT_ID_SHIFT) as u32) - 1);
+                    }
+                    let id = ((s.meta >> VSLOT_ID_SHIFT) as u32) - 1;
+                    let off = (s.meta & 0xffff_ffff) as usize;
+                    if &arena[off + 8..off + qlen] == &key[8..] {
+                        return Some(id);
+                    }
+                }
+            } else if self.slot_matches_arena(arena, spans, s, key) {
+                return Some(((s.meta >> VSLOT_ID_SHIFT) as u32) - 1);
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+    #[inline]
+    fn prefetch(&self, key: &[u8]) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let i = (hash_bytes(key) as usize) & self.mask;
+            unsafe {
+                std::arch::x86_64::_mm_prefetch(
+                    self.slots.as_ptr().add(i) as *const i8,
+                    std::arch::x86_64::_MM_HINT_T0,
+                );
+            }
+        }
+    }
+    /// Insert unless an equal key is already present (first id wins).
+    fn insert(&mut self, arena: &[u8], spans: &[(u32, u32)], key: &[u8], id: u32) {
+        let off = spans[id as usize].0 as u64;
+        let capped = key.len().min(VSLOT_LEN_LONG as usize) as u64;
+        let meta = off | (capped << 32) | (((id as u64) + 1) << VSLOT_ID_SHIFT);
+        let k = first8(key);
+        let mut i = (hash_bytes(key) as usize) & self.mask;
+        loop {
+            let s = self.slots[i];
+            if s.meta == 0 {
+                self.slots[i] = VSlot { key: k, meta };
+                return;
+            }
+            if s.key == k && self.slot_matches_arena(arena, spans, s, key) {
+                return;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+}
+
+/// Open-addressed `(left_id << 32 | right_id) -> (rank, merged_id)` table.
+/// Ranks are u32, so `rank == u32::MAX` marks an empty slot; no SipHash.
+struct MergeTable {
+    keys: Vec<u64>,
+    vals: Vec<(u32, u32)>,
+    mask: usize,
+}
+
+impl MergeTable {
+    fn with_capacity(n: usize) -> Self {
+        let cap = n.saturating_mul(2).max(16).next_power_of_two();
+        Self { keys: vec![0u64; cap], vals: vec![(u32::MAX, 0u32); cap], mask: cap - 1 }
+    }
+    #[inline]
+    fn get(&self, key: u64) -> Option<(u32, u32)> {
+        let mut i = (mix_u64(key) as usize) & self.mask;
+        loop {
+            let v = self.vals[i];
+            if v.0 == u32::MAX {
+                return None;
+            }
+            if self.keys[i] == key {
+                return Some(v);
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+    #[inline]
+    fn insert_first(&mut self, key: u64, rank: u32, merged: u32) {
+        let mut i = (mix_u64(key) as usize) & self.mask;
+        loop {
+            let v = self.vals[i];
+            if v.0 == u32::MAX {
+                self.keys[i] = key;
+                self.vals[i] = (rank, merged);
+                return;
+            }
+            if self.keys[i] == key {
+                return;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -467,12 +677,14 @@ const NON_SPECIAL_ADDED: [&str; 16] = [
 ];
 
 pub struct Tokenizer {
-    /// Raw token strings as stored in the GGUF, indexed by token id. Normal
-    /// tokens are in GPT-2 byte-level unicode form; added tokens are literal.
-    tokens: Vec<String>,
-    /// Raw token string -> id (normal and added tokens; unused padding slots
+    /// All raw token strings packed contiguously (normal tokens are in GPT-2
+    /// byte-level unicode form; added tokens are literal). `spans[id]` is the
+    /// `(offset, len)` range within `arena`.
+    arena: Vec<u8>,
+    spans: Vec<(u32, u32)>,
+    /// Token bytes -> id index (normal and added tokens; unused padding slots
     /// are not included).
-    vocab: HashMap<String, u32>,
+    vocab: VocabIndex,
     /// Kind of each token id.
     kinds: Vec<TokenKind>,
     /// Whether `decode(..., skip_special_tokens = true)` skips this token.
@@ -480,7 +692,7 @@ pub struct Tokenizer {
     /// Char trie of added token strings (leftmost-longest literal matching).
     trie: Vec<TrieNode>,
     /// BPE merges keyed by `(left_id << 32) | right_id` -> `(rank, merged_id)`.
-    merges: HashMap<u64, (u32, u32)>,
+    merges: MergeTable,
     /// GPT-2 byte -> byte-level unicode char.
     byte_to_char: [char; 256],
     /// Single-byte token id for each byte value.
@@ -490,58 +702,128 @@ pub struct Tokenizer {
 impl Tokenizer {
     /// Parse GGUF metadata (`tokenizer.ggml.tokens`, `.token_type`, `.merges`)
     /// directly from the model file. Only the metadata section is read; tensor
-    /// data is never touched.
+    /// data is never touched. The file is mmap'd and parsed in place so the
+    /// token/merge arrays need no per-string allocation (only the token string
+    /// bytes are packed into `arena`; merge strings are consumed as slices).
     pub fn from_gguf(path: &Path) -> Result<Self, String> {
-        let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-        let mut r = BufReader::with_capacity(1 << 20, file);
+        let mapped = MappedFile::open(path)?;
+        let data = mapped.bytes();
+        let mut r = SliceCur::new(data);
 
-        let mut magic = [0u8; 4];
-        r.read_exact(&mut magic)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        if &magic != b"GGUF" {
+        let magic = r.take(4).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        if magic != b"GGUF" {
             return Err(format!("{} is not a GGUF file", path.display()));
         }
-        let version = read_u32(&mut r)?;
+        let version = r.u32().map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         if version != 2 && version != 3 {
             return Err(format!("unsupported GGUF version {version}"));
         }
-        let _tensor_count = read_u64(&mut r)?;
-        let kv_count = read_u64(&mut r)?;
+        let _tensor_count = r.u64()?;
+        let kv_count = r.u64()?;
 
-        let mut tokens_raw: Option<Vec<String>> = None;
+        let mut arena: Vec<u8> = Vec::new();
+        let mut token_spans: Option<Vec<(u32, u32)>> = None;
         let mut token_types_raw: Option<Vec<u32>> = None;
-        let mut merges_raw: Option<Vec<String>> = None;
+        // `tokenizer.ggml.merges` needs the vocabulary for its id lookups;
+        // record the byte range of the array now and parse it after the loop
+        // (metadata keys may appear in any order).
+        let mut merges_span: Option<(usize, usize)> = None;
         let mut tokenizer_model: Option<String> = None;
 
         for _ in 0..kv_count {
-            let key = read_string(&mut r)?;
-            let vtype = read_u32(&mut r)?;
-            match key.as_str() {
+            let key_b = r.string_bytes()?;
+            let key = std::str::from_utf8(key_b).map_err(|e| format!("tokenizer metadata key is not valid UTF-8: {e}"))?;
+            let vtype = r.u32()?;
+            match key {
                 "tokenizer.ggml.tokens" => {
                     if vtype != GGUF_TYPE_ARRAY {
                         return Err(format!("{key}: expected array, got value type {vtype}"));
                     }
-                    tokens_raw = Some(read_string_array(&mut r).map_err(|e| format!("{key}: {e}"))?);
+                    let elem_ty = r.u32()?;
+                    if elem_ty != GGUF_TYPE_STRING {
+                        return Err(format!("expected string array, got element type {elem_ty}"));
+                    }
+                    let len = r.u64()?;
+                    if len > (1u64 << 30) {
+                        return Err(format!("GGUF string array too large ({len} elements)"));
+                    }
+                    let len = len as usize;
+                    arena.clear();
+                    arena.reserve(len * 8);
+                    let mut spans = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        let sb = r.string_bytes()?;
+                        std::str::from_utf8(sb).map_err(|e| format!("GGUF string is not valid UTF-8: {e}"))?;
+                        let off = arena.len();
+                        if off > u32::MAX as usize || sb.len() > u32::MAX as usize {
+                            return Err("tokenizer vocabulary metadata too large".into());
+                        }
+                        arena.extend_from_slice(sb);
+                        spans.push((off as u32, sb.len() as u32));
+                    }
+                    token_spans = Some(spans);
                 }
                 "tokenizer.ggml.token_type" => {
                     if vtype != GGUF_TYPE_ARRAY {
                         return Err(format!("{key}: expected array, got value type {vtype}"));
                     }
-                    token_types_raw = Some(read_int_array(&mut r).map_err(|e| format!("{key}: {e}"))?);
+                    let elem_ty = r.u32()?;
+                    let elem_size = match elem_ty {
+                        GGUF_TYPE_UINT8 | GGUF_TYPE_INT8 => 1usize,
+                        GGUF_TYPE_UINT16 | GGUF_TYPE_INT16 => 2,
+                        GGUF_TYPE_UINT32 | GGUF_TYPE_INT32 => 4,
+                        GGUF_TYPE_UINT64 | GGUF_TYPE_INT64 => 8,
+                        _ => return Err(format!("expected integer array, got element type {elem_ty}")),
+                    };
+                    let len = r.u64()?;
+                    if len > (1u64 << 30) {
+                        return Err(format!("GGUF integer array too large ({len} elements)"));
+                    }
+                    let len = len as usize;
+                    let nbytes = len.checked_mul(elem_size).ok_or("GGUF array size overflow")?;
+                    let raw = r.take(nbytes)?;
+                    let mut out = Vec::with_capacity(len);
+                    match elem_size {
+                        1 => for &b in raw { out.push(b as u32); },
+                        2 => for c in raw.chunks_exact(2) { out.push(u16::from_le_bytes([c[0], c[1]]) as u32); },
+                        4 => for c in raw.chunks_exact(4) { out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]])); },
+                        _ => for c in raw.chunks_exact(8) {
+                            out.push(u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as u32);
+                        },
+                    }
+                    token_types_raw = Some(out);
                 }
                 "tokenizer.ggml.merges" => {
                     if vtype != GGUF_TYPE_ARRAY {
                         return Err(format!("{key}: expected array, got value type {vtype}"));
                     }
-                    merges_raw = Some(read_string_array(&mut r).map_err(|e| format!("{key}: {e}"))?);
+                    let elem_ty = r.u32()?;
+                    if elem_ty != GGUF_TYPE_STRING {
+                        return Err(format!("expected string array, got element type {elem_ty}"));
+                    }
+                    let len = r.u64()?;
+                    if len > (1u64 << 30) {
+                        return Err(format!("GGUF string array too large ({len} elements)"));
+                    }
+                    let start = r.pos;
+                    for _ in 0..len {
+                        let n = r.u64()?;
+                        if n > (1u64 << 31) {
+                            return Err(format!("GGUF string too large ({n} bytes)"));
+                        }
+                        r.take(n as usize)?;
+                    }
+                    merges_span = Some((start, len as usize));
                 }
                 "tokenizer.ggml.model" => {
                     if vtype != GGUF_TYPE_STRING {
                         return Err(format!("{key}: expected string, got value type {vtype}"));
                     }
-                    tokenizer_model = Some(read_string(&mut r)?);
+                    let sb = r.string_bytes()?;
+                    let s = std::str::from_utf8(sb).map_err(|e| format!("GGUF string is not valid UTF-8: {e}"))?;
+                    tokenizer_model = Some(s.to_string());
                 }
-                _ => skip_value(&mut r, vtype).map_err(|e| format!("{key}: {e}"))?,
+                _ => skip_value_slice(&mut r, vtype).map_err(|e| format!("{key}: {e}"))?,
             }
         }
 
@@ -552,16 +834,16 @@ impl Tokenizer {
                 ));
             }
         }
-        let tokens = tokens_raw.ok_or_else(|| "GGUF is missing tokenizer.ggml.tokens".to_string())?;
+        let spans = token_spans.ok_or_else(|| "GGUF is missing tokenizer.ggml.tokens".to_string())?;
         let token_types =
             token_types_raw.ok_or_else(|| "GGUF is missing tokenizer.ggml.token_type".to_string())?;
-        let merges_raw =
-            merges_raw.ok_or_else(|| "GGUF is missing tokenizer.ggml.merges".to_string())?;
-        let n = tokens.len();
+        let (merges_start, merges_count) =
+            merges_span.ok_or_else(|| "GGUF is missing tokenizer.ggml.merges".to_string())?;
+        let n = spans.len();
         if n == 0 {
             return Err("GGUF vocabulary is empty".to_string());
         }
-        if n > u32::MAX as usize {
+        if n >= (1usize << 20) {
             return Err("GGUF vocabulary is too large".to_string());
         }
         if token_types.len() != n {
@@ -573,28 +855,37 @@ impl Tokenizer {
 
         let mut kinds = Vec::with_capacity(n);
         let mut skip_on_decode_special = vec![false; n];
-        let mut vocab: HashMap<String, u32> = HashMap::with_capacity(n);
+        let mut vocab = VocabIndex::with_capacity(n);
         let mut added_ids: Vec<u32> = Vec::new();
+        fn token_bytes<'a>(arena: &'a [u8], spans: &[(u32, u32)], id: u32) -> &'a [u8] {
+            let (o, l) = spans[id as usize];
+            &arena[o as usize..(o + l) as usize]
+        }
+        fn token_str<'a>(arena: &'a [u8], spans: &[(u32, u32)], id: u32) -> &'a str {
+            // Validated when the token array was parsed.
+            unsafe { std::str::from_utf8_unchecked(token_bytes(arena, spans, id)) }
+        }
 
-        for (i, (&ty, tok)) in token_types.iter().zip(tokens.iter()).enumerate() {
+        for (i, &ty) in token_types.iter().enumerate() {
             let id = i as u32;
             match ty {
                 1 => {
                     // NORMAL
                     kinds.push(TokenKind::Normal);
-                    vocab.entry(tok.clone()).or_insert(id);
+                    vocab.insert(&arena, &spans, token_bytes(&arena, &spans, id), id);
                 }
                 5 => {
                     // UNUSED (padding slot; not a token)
                     kinds.push(TokenKind::Unused);
                 }
                 _ => {
-                    // CONTROL (3), USER_DEFINED (4), and anything else that is
+                    // CONTROL (3), USER_DEFINED (4), and anything else is
                     // matched literally before BPE.
                     kinds.push(TokenKind::Added);
-                    vocab.entry(tok.clone()).or_insert(id);
+                    vocab.insert(&arena, &spans, token_bytes(&arena, &spans, id), id);
                     added_ids.push(id);
-                    let special = ty != 4 && !NON_SPECIAL_ADDED.contains(&tok.as_str());
+                    let s = token_str(&arena, &spans, id);
+                    let special = ty != 4 && !NON_SPECIAL_ADDED.contains(&s);
                     skip_on_decode_special[i] = special;
                 }
             }
@@ -608,8 +899,8 @@ impl Tokenizer {
             byte_to_char[b] = ch;
             let mut buf = [0u8; 4];
             let s = ch.encode_utf8(&mut buf);
-            match vocab.get(s) {
-                Some(&id) if kinds[id as usize] == TokenKind::Normal => byte_to_id[b] = id,
+            match vocab.get(&arena, &spans, s.as_bytes()) {
+                Some(id) if kinds[id as usize] == TokenKind::Normal => byte_to_id[b] = id,
                 _ => {
                     return Err(format!(
                         "vocabulary is missing the GPT-2 byte token for byte 0x{b:02x}"
@@ -621,7 +912,7 @@ impl Tokenizer {
         // Added-token trie.
         let mut trie = vec![TrieNode::default()];
         for &id in &added_ids {
-            let content = &tokens[id as usize];
+            let content = token_str(&arena, &spans, id);
             if content.is_empty() {
                 return Err(format!("added token {id} has empty content"));
             }
@@ -645,32 +936,40 @@ impl Tokenizer {
         }
 
         // Merges: pair of token ids -> (rank, merged id).
-        let mut merges: HashMap<u64, (u32, u32)> =
-            HashMap::with_capacity(merges_raw.len() + merges_raw.len() / 3 + 1);
+        let mut merges = MergeTable::with_capacity(merges_count);
+        let mut mr = SliceCur::new(&data[merges_start..]);
         let mut merged = String::new();
-        for (rank, m) in merges_raw.iter().enumerate() {
+        for rank in 0..merges_count {
+            let mb = mr.string_bytes()?;
+            let m = std::str::from_utf8(mb).map_err(|e| format!("GGUF string is not valid UTF-8: {e}"))?;
             let (a, b) = m
                 .split_once(' ')
                 .ok_or_else(|| format!("malformed merge #{rank}: {m:?}"))?;
-            let &left = vocab
-                .get(a)
-                .ok_or_else(|| format!("merge #{rank} references unknown token {a:?}"))?;
-            let &right = vocab
-                .get(b)
-                .ok_or_else(|| format!("merge #{rank} references unknown token {b:?}"))?;
             merged.clear();
             merged.push_str(a);
             merged.push_str(b);
-            let &merged_id = vocab
-                .get(merged.as_str())
+            // Resolve the three lookups' random vocab slots concurrently:
+            // under concurrent weight loading these DRAM misses dominate
+            // merge-build latency.
+            vocab.prefetch(a.as_bytes());
+            vocab.prefetch(b.as_bytes());
+            vocab.prefetch(merged.as_bytes());
+            let left = vocab
+                .get(&arena, &spans, a.as_bytes())
+                .ok_or_else(|| format!("merge #{rank} references unknown token {a:?}"))?;
+            let right = vocab
+                .get(&arena, &spans, b.as_bytes())
+                .ok_or_else(|| format!("merge #{rank} references unknown token {b:?}"))?;
+            let merged_id = vocab
+                .get(&arena, &spans, merged.as_bytes())
                 .ok_or_else(|| format!("merge #{rank} result {merged:?} is not in the vocabulary"))?;
             let key = ((left as u64) << 32) | right as u64;
-            merges.entry(key).or_insert((rank as u32, merged_id));
+            merges.insert_first(key, rank as u32, merged_id);
         }
-        drop(merges_raw);
-
+        drop(mapped);
         Ok(Tokenizer {
-            tokens,
+            arena,
+            spans,
             vocab,
             kinds,
             skip_on_decode_special,
@@ -693,11 +992,28 @@ impl Tokenizer {
     /// concatenated before a lossy UTF-8 conversion. Unused padding ids are
     /// ignored. With `skip_special_tokens`, control/added tokens flagged
     /// special are dropped.
+    #[inline]
+    fn token_bytes(&self, idx: usize) -> &[u8] {
+        let (o, l) = self.spans[idx];
+        &self.arena[o as usize..(o + l) as usize]
+    }
+
+    #[inline]
+    fn token_str(&self, idx: usize) -> &str {
+        // Every token string was UTF-8 validated at parse time.
+        unsafe { std::str::from_utf8_unchecked(self.token_bytes(idx)) }
+    }
+
+    #[inline]
+    fn lookup_token(&self, token: &str) -> Option<u32> {
+        self.vocab.get(&self.arena, &self.spans, token.as_bytes())
+    }
+
     pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> String {
         let mut bytes: Vec<u8> = Vec::with_capacity(ids.len() * 4);
         for &id in ids {
             let idx = id as usize;
-            if idx >= self.tokens.len() {
+            if idx >= self.spans.len() {
                 continue;
             }
             match self.kinds[idx] {
@@ -706,10 +1022,10 @@ impl Tokenizer {
                     if skip_special_tokens && self.skip_on_decode_special[idx] {
                         continue;
                     }
-                    bytes.extend_from_slice(self.tokens[idx].as_bytes());
+                    bytes.extend_from_slice(self.token_bytes(idx));
                 }
                 TokenKind::Normal => {
-                    for ch in self.tokens[idx].chars() {
+                    for ch in self.token_str(idx).chars() {
                         match gpt2_char_to_byte(ch) {
                             Some(b) => bytes.push(b),
                             None => {
@@ -727,7 +1043,7 @@ impl Tokenizer {
     /// Look up a token id by its exact token string (GPT-2 byte-level form for
     /// normal tokens, literal form for added tokens).
     pub fn token_to_id(&self, token: &str) -> Option<u32> {
-        self.vocab.get(token).copied()
+        self.lookup_token(token)
     }
 
     /// Token string for an id, or `None` for out-of-range and unused padding
@@ -735,7 +1051,7 @@ impl Tokenizer {
     pub fn id_to_token(&self, id: u32) -> Option<&str> {
         let idx = id as usize;
         match self.kinds.get(idx) {
-            Some(TokenKind::Normal) | Some(TokenKind::Added) => Some(self.tokens[idx].as_str()),
+            Some(TokenKind::Normal) | Some(TokenKind::Added) => Some(self.token_str(idx)),
             _ => None,
         }
     }
@@ -743,7 +1059,7 @@ impl Tokenizer {
     /// Number of token ids in the GGUF vocabulary (including added tokens and
     /// unused padding slots; 128000 for LFM3-VL-2B).
     pub fn vocab_size(&self) -> usize {
-        self.tokens.len()
+        self.spans.len()
     }
 
     // -- internals ---------------------------------------------------------
@@ -822,7 +1138,7 @@ impl Tokenizer {
         }
         // `ignore_merges`: a pre-token that is itself a vocabulary token is
         // emitted directly, without consulting merges.
-        if let Some(&id) = self.vocab.get(encoded.as_str()) {
+        if let Some(id) = self.lookup_token(encoded.as_str()) {
             if self.kinds[id as usize] == TokenKind::Normal {
                 out.push(id);
                 return;
@@ -856,7 +1172,7 @@ impl Tokenizer {
         let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(u32, usize)>> = std::collections::BinaryHeap::new();
         let pair_key = |a: u32, b: u32| -> u64 { ((a as u64) << 32) | b as u64 };
         for k in 0..n - 1 {
-            if let Some(&(rank, _)) = self.merges.get(&pair_key(ids[k], ids[k + 1])) {
+            if let Some((rank, _)) = self.merges.get(pair_key(ids[k], ids[k + 1])) {
                 heap.push(std::cmp::Reverse((rank, k)));
             }
         }
@@ -868,8 +1184,8 @@ impl Tokenizer {
             if r == NONE {
                 continue;
             }
-            let merged = match self.merges.get(&pair_key(ids[k], ids[r])) {
-                Some(&(r2, merged)) if r2 == rank => merged,
+            let merged = match self.merges.get(pair_key(ids[k], ids[r])) {
+                Some((r2, merged)) if r2 == rank => merged,
                 _ => continue,
             };
             // Merge r into k and relink.
@@ -882,12 +1198,12 @@ impl Tokenizer {
             }
             let p = prev[k];
             if p != NONE {
-                if let Some(&(rk, _)) = self.merges.get(&pair_key(ids[p], ids[k])) {
+                if let Some((rk, _)) = self.merges.get(pair_key(ids[p], ids[k])) {
                     heap.push(std::cmp::Reverse((rk, p)));
                 }
             }
             if rr != NONE {
-                if let Some(&(rk, _)) = self.merges.get(&pair_key(ids[k], ids[rr])) {
+                if let Some((rk, _)) = self.merges.get(pair_key(ids[k], ids[rr])) {
                     heap.push(std::cmp::Reverse((rk, k)));
                 }
             }
@@ -1327,6 +1643,36 @@ mod tests {
         }
         assert_eq!(gpt2_byte_to_char(b' '), 'Ġ');
         assert_eq!(gpt2_byte_to_char(b'\n'), 'Ċ');
+    }
+
+    #[test]
+    fn vocab_index_and_merge_table_match_map() {
+        // Pack a small arena and compare the open-addressed tables to std maps.
+        let strings = ["a", "b", "ab", "ba", "abc", "Ġ", "hello", "world", "a", "xyz"];
+        let mut arena = Vec::new();
+        let mut spans = Vec::new();
+        for s in strings {
+            spans.push((arena.len() as u32, s.len() as u32));
+            arena.extend_from_slice(s.as_bytes());
+        }
+        let mut idx = VocabIndex::with_capacity(strings.len());
+        for (i, s) in strings.iter().enumerate() {
+            idx.insert(&arena, &spans, s.as_bytes(), i as u32);
+        }
+        assert_eq!(idx.get(&arena, &spans, b"a"), Some(0)); // first id wins on duplicate
+        assert_eq!(idx.get(&arena, &spans, b"abc"), Some(4));
+        assert_eq!(idx.get(&arena, &spans, "Ġ".as_bytes()), Some(5));
+        assert_eq!(idx.get(&arena, &spans, b"xyz"), Some(9));
+        assert_eq!(idx.get(&arena, &spans, b"missing"), None);
+        assert_eq!(idx.get(&arena, &spans, b""), None);
+
+        let mut mt = MergeTable::with_capacity(4);
+        mt.insert_first((1 << 32) | 2, 7, 100);
+        mt.insert_first((3 << 32) | 4, 8, 101);
+        mt.insert_first((1 << 32) | 2, 99, 102); // duplicate key: first wins
+        assert_eq!(mt.get((1 << 32) | 2), Some((7, 100)));
+        assert_eq!(mt.get((3 << 32) | 4), Some((8, 101)));
+        assert_eq!(mt.get((2 << 32) | 1), None);
     }
 
     #[test]

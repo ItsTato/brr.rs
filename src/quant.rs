@@ -793,7 +793,33 @@ pub fn quantize_q4k_block_avx2(src: &[f32; 256], out: &mut [u8; 144]) {
     quantize_q4k_block_scalar(&src[..], &mut out[..])
 }
 
+/// Fused Q6_K -> Q4_K block requantization, byte-identical to
+/// `dequant_q6k_block` followed by `quantize_q4k_block`. Used by the
+/// one-time tied-LM-head pass at model load; hoisting the ISA check out of
+/// the per-block loop avoids ~1M repeated dispatches.
+#[inline]
+pub fn requant_q6k_to_q4k_block(block: &[u8], out: &mut [u8]) {
+    debug_assert_eq!(block.len(), Q6_K_BLOCK_BYTES);
+    debug_assert_eq!(out.len(), Q4_K_PACKED_BYTES);
+    let mut buf = [0f32; QK_K];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("sse4.1") {
+            unsafe { requant6_avx2(block, out, &mut buf) };
+            return;
+        }
+    }
+    dequant_q6k_block_scalar(block, &mut buf);
+    quantize_q4k_block_scalar(&buf, out);
+}
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,sse4.1")]
+unsafe fn requant6_avx2(block: &[u8], out: &mut [u8], buf: &mut [f32; QK_K]) {
+    dequant6_avx2::dequant_q6k_block_avx2(block, buf);
+    let o: &mut [u8; Q4_K_PACKED_BYTES] = (&mut out[..Q4_K_PACKED_BYTES]).try_into().unwrap();
+    quant_avx2::quantize_q4k_block_avx2_inner(buf, o);
+}
 
 #[cfg(test)]
 mod tests {
@@ -895,6 +921,34 @@ mod tests {
             for i in 0..QK_K {
                 assert!((dq[i] - x[bi * QK_K + i]).abs() < 0.2, "roundtrip {} {}", dq[i], x[bi * QK_K + i]);
             }
+        }
+    }
+
+    #[test]
+    fn requant_q6_to_q4_fused_matches_two_step() {
+        let mut st = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (st >> 33) as u32
+        };
+        for trial in 0..32 {
+            let mut blk = [0u8; Q6_K_BLOCK_BYTES];
+            for i in 0..Q6_K_BLOCK_BYTES {
+                // Mix random bit patterns with plausible f16 scales.
+                blk[i] = if i >= 208 { (next() & 0xff) as u8 } else if trial % 4 == 0 { next() as u8 } else { ((next() % 61) as i32 - 30 + 32) as u8 };
+            }
+            if trial % 4 != 0 {
+                // Valid-ish small f16 scale in the last two bytes.
+                let v = f32_to_f16(0.01 * (trial as f32 + 1.0));
+                blk[208..210].copy_from_slice(&v.to_le_bytes());
+            }
+            let mut f = [0f32; QK_K];
+            dequant_q6k_block(&blk, &mut f);
+            let mut expect = [0u8; Q4_K_PACKED_BYTES];
+            quantize_q4k_block(&f, &mut expect);
+            let mut got = [0u8; Q4_K_PACKED_BYTES];
+            requant_q6k_to_q4k_block(&blk, &mut got);
+            assert_eq!(got, expect, "requant mismatch trial {trial}");
         }
     }
 }
