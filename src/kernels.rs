@@ -2179,6 +2179,15 @@ fn q6e_enabled() -> bool {
     std::env::var_os("BRR_NO_Q6EXACT").is_none()
 }
 
+/// Call counter gating the small-t Q6E path below: the repack build
+/// (~65 ms over all Q6_K mats) must not be paid by one-shot t=4/8
+/// prompts, so small-t eligibility starts only after this many
+/// eligible matmul calls in the process (a spec-verify loop or
+/// batched decode crosses it within the first few rounds/steps;
+/// each round/step contributes one call per Q6_K mat).
+static Q6E_SMALLT_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const Q6E_SMALLT_MIN_CALLS: usize = 96;
+
 fn q6e_min_t() -> usize {
     std::env::var("BRR_Q6EXACT_MIN_T")
         .ok()
@@ -3150,13 +3159,28 @@ impl Mat {
         // the fp32-panel thresholds), so default outputs are unchanged;
         // at/above those thresholds the panel paths below still apply.
         // Remainder tokens (t % 4) recurse into the exact small-t paths.
-        if matches!(self.data, MatData::Q6K(_))
-            && has_avx2()
-            && q6e_enabled()
-            && self.q6_exact_eligible(t)
-        {
+        // Small-t exact-multiple gate (wave-4): at t=4/8 the bit-exact
+        // Q6E tile covers every token with no generic tail re-read of
+        // all weights, which measured faster than the 1-row nt kernel
+        // in streaming microbenches; at t=5..7 the tail re-read makes
+        // Q6E slower (wave-3: +4% layers at t=5), so those stay on the
+        // generic kernels. The repack build is gated behind a global
+        // call counter (see Q6E_SMALLT_CALLS) so one-shot prompts
+        // never pay it. Outputs are bit-identical either way.
+        let q6e_smallt = matches!(self.data, MatData::Q6K(_))
+            && (t == 4 || t == 8)
+            && self.rows % 8 == 0
+            && self.cols % 256 == 0
+            && self.rows * self.cols <= (64 << 20)
+            && !f32_gemm_enabled(t, true);
+        let q6e_ok = q6e_enabled()
+            && (self.q6_exact_eligible(t)
+                || (q6e_smallt
+                    && Q6E_SMALLT_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        >= Q6E_SMALLT_MIN_CALLS));
+        if matches!(self.data, MatData::Q6K(_)) && has_avx2() && q6e_ok {
             let tq = t & !3;
-            if tq >= q6e_min_t() {
+            if tq >= q6e_min_t() || q6e_smallt {
                 if let Some(w6e) = self.q6e_with_pool(pool) {
                     let cols = self.cols;
                     let rows = self.rows;
