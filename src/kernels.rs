@@ -1406,15 +1406,37 @@ pub unsafe fn matmul_q4k_gemm8x8_multi(pool: &Pool, ws: &[&W8], yaddrs: &[usize]
     let paddr = panels.as_ptr() as usize;
     let waddr = wptrs.as_ptr() as usize;
     let yaddr = yaddrs.as_ptr() as usize;
+    let mut wpanels: Vec<Vec<usize>> = vec![Vec::new(); nt];
+    let mut loads = vec![0usize; nt];
+    for (pi, &(_, ps, pe)) in panels.iter().enumerate() {
+        let len = pe - ps;
+        let mut best = 0usize;
+        for w in 1..nt {
+            if loads[w] < loads[best] {
+                best = w;
+            }
+        }
+        loads[best] += len;
+        wpanels[best].push(pi);
+    }
+    let wplen: Vec<usize> = wpanels.iter().map(|v| v.len()).collect();
+    let wpanels: Vec<usize> = wpanels.into_iter().flatten().collect();
+    let wpoff: Vec<usize> = wplen.iter().scan(0usize, |acc, &l| { let s = *acc; *acc += l; Some(s) }).collect();
+    let wpanels_addr = wpanels.as_ptr() as usize;
+    let wpoff_addr = wpoff.as_ptr() as usize;
+    let wplen_addr = wplen.as_ptr() as usize;
     pool.run(|idx| {
         if idx >= nt {
             return;
         }
-        let (a, b) = split_range(npanels, nt, idx);
         let pbase = paddr as *const (usize, usize, usize);
         let wp = waddr as *const *const W8;
         let yp = yaddr as *const usize;
-        for pi in a..b {
+        let off = *((wpoff_addr as *const usize).add(idx));
+        let len = *((wplen_addr as *const usize).add(idx));
+        let wps = wpanels_addr as *const usize;
+        for k in 0..len {
+            let pi = *wps.add(off + k);
             let (mi, ps, pe) = *pbase.add(pi);
             let w = &**wp.add(mi);
             let y = *yp.add(mi) as *mut f32;
