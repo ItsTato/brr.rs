@@ -2607,6 +2607,10 @@ fn shortconv_prefill(
         }
     }
     // Phase B: causal depthwise conv over [hist ++ gated] then multiply by c.
+    // Per-row loop (see `shortconv_phase_b_row`); wave-4 tried row/channel
+    // tiled variants with register accumulators here and they were
+    // consistently slower (profile conv_loop ~50ms vs ~35ms at t=512), so
+    // the original streaming loop stays. Details: README wave-4 shortconv.
     {
         let hist_addr = hist.as_ptr() as usize;
         let gaddr = gated.as_ptr() as usize;
@@ -2615,36 +2619,7 @@ fn shortconv_prefill(
         let w_addr = conv_w.as_ptr() as usize;
         let do_conv = |t0: usize, t1: usize| {
             for ti in t0..t1 {
-                unsafe {
-                    let ydst = std::slice::from_raw_parts_mut((yaddr as *mut f32).add(ti * d), d);
-                    for j in 0..d {
-                        ydst[j] = 0.0;
-                    }
-                    for k in 0..km1 {
-                        let s = ti + k;
-                        let xptr = if s < km1 {
-                            (hist_addr as *const f32).add(s * d)
-                        } else {
-                            (gaddr as *const f32).add((s - km1) * d)
-                        };
-                        let w = std::slice::from_raw_parts((w_addr as *const f32).add(k * d), d);
-                        let x = std::slice::from_raw_parts(xptr, d);
-                        for j in 0..d {
-                            ydst[j] += x[j] * w[j];
-                        }
-                    }
-                    {
-                        let w = std::slice::from_raw_parts((w_addr as *const f32).add(km1 * d), d);
-                        let x = std::slice::from_raw_parts((gaddr as *const f32).add(ti * d), d);
-                        for j in 0..d {
-                            ydst[j] += x[j] * w[j];
-                        }
-                    }
-                    let c = std::slice::from_raw_parts((baddr as *const f32).add(ti * 3 * d + d), d);
-                    for j in 0..d {
-                        ydst[j] = c[j] * ydst[j];
-                    }
-                }
+                shortconv_phase_b_row(ti, d, km1, hist_addr, gaddr, baddr, yaddr, w_addr);
             }
         };
         if let Some(nt) = tp {
@@ -2665,6 +2640,121 @@ fn shortconv_prefill(
     } else {
         hist.copy_within(t * d..km1 * d, 0);
         hist[(km1 - t) * d..].copy_from_slice(&gated[..t * d]);
+    }
+}
+
+/// Phase B for a single output row: the original per-row loop (zero the
+/// accumulator row, then for each tap `acc += x * w`, then `acc = c * acc`).
+/// This is the production Phase B body for every row (see `shortconv_prefill`).
+#[inline]
+fn shortconv_phase_b_row(
+    ti: usize,
+    d: usize,
+    km1: usize,
+    hist_addr: usize,
+    gated_addr: usize,
+    bcx_addr: usize,
+    y_addr: usize,
+    w_addr: usize,
+) {
+    unsafe {
+        let ydst = std::slice::from_raw_parts_mut((y_addr as *mut f32).add(ti * d), d);
+        for j in 0..d {
+            ydst[j] = 0.0;
+        }
+        for k in 0..km1 {
+            let s = ti + k;
+            let xptr = if s < km1 {
+                (hist_addr as *const f32).add(s * d)
+            } else {
+                (gated_addr as *const f32).add((s - km1) * d)
+            };
+            let w = std::slice::from_raw_parts((w_addr as *const f32).add(k * d), d);
+            let x = std::slice::from_raw_parts(xptr, d);
+            for j in 0..d {
+                ydst[j] += x[j] * w[j];
+            }
+        }
+        {
+            let w = std::slice::from_raw_parts((w_addr as *const f32).add(km1 * d), d);
+            let x = std::slice::from_raw_parts((gated_addr as *const f32).add(ti * d), d);
+            for j in 0..d {
+                ydst[j] += x[j] * w[j];
+            }
+        }
+        let c = std::slice::from_raw_parts((bcx_addr as *const f32).add(ti * 3 * d + d), d);
+        for j in 0..d {
+            ydst[j] = c[j] * ydst[j];
+        }
+    }
+}
+
+/// Wave-4 experiment (test-only): Phase B for exactly `TILE` consecutive
+/// output rows over one `CB`-channel tiling of the full width, with
+/// accumulators in a fixed-size local array and each tap's weight block
+/// loaded once per tile. Per-element arithmetic is exactly the per-row
+/// loop's, so output is bit-identical, but the ignored microbench
+/// `shortconv_phase_b_microbench` measured every tile shape slower than
+/// `shortconv_phase_b_row` (best tiled 1045us vs 691us per call at
+/// t=512/d=2048/4 threads; in-situ conv_loop ~50ms vs ~35ms), so this is
+/// kept only as a harness for future attempts. See README wave-4 shortconv.
+#[cfg(test)]
+fn shortconv_phase_b_tiled<const TILE: usize, const CB: usize>(
+    t0: usize,
+    d: usize,
+    km1: usize,
+    hist_addr: usize,
+    gated_addr: usize,
+    bcx_addr: usize,
+    y_addr: usize,
+    w_addr: usize,
+) {
+    debug_assert_eq!(d % CB, 0);
+    unsafe {
+        for cb in (0..d).step_by(CB) {
+            let mut acc = [[0f32; CB]; TILE];
+            for k in 0..km1 {
+                let mut wblk = [0f32; CB];
+                let wsrc = (w_addr as *const f32).add(k * d + cb);
+                for j in 0..CB {
+                    wblk[j] = *wsrc.add(j);
+                }
+                for tt in 0..TILE {
+                    let ti = t0 + tt;
+                    let s = ti + k;
+                    let xptr = if s < km1 {
+                        (hist_addr as *const f32).add(s * d + cb)
+                    } else {
+                        (gated_addr as *const f32).add((s - km1) * d + cb)
+                    };
+                    for j in 0..CB {
+                        acc[tt][j] += (*xptr.add(j)) * wblk[j];
+                    }
+                }
+            }
+            {
+                let mut wblk = [0f32; CB];
+                let wsrc = (w_addr as *const f32).add(km1 * d + cb);
+                for j in 0..CB {
+                    wblk[j] = *wsrc.add(j);
+                }
+                for tt in 0..TILE {
+                    let ti = t0 + tt;
+                    let xptr = (gated_addr as *const f32).add(ti * d + cb);
+                    for j in 0..CB {
+                        acc[tt][j] += (*xptr.add(j)) * wblk[j];
+                    }
+                }
+            }
+            for tt in 0..TILE {
+                let ti = t0 + tt;
+                let yptr = (y_addr as *mut f32).add(ti * d + cb);
+                let cptr = (bcx_addr as *const f32).add(ti * 3 * d + d + cb);
+                for j in 0..CB {
+                    *yptr.add(j) = (*cptr.add(j)) * acc[tt][j];
+                }
+            }
+        }
     }
 }
 
@@ -3563,6 +3653,72 @@ mod tests {
                     assert_eq!(gated[i].to_bits(), gated_ref[i].to_bits(), "conv gated mismatch i={i} t={t}");
                 }
             }
+        }
+    }
+
+    /// Wave-4 microbench: Phase B tile shapes vs the original per-row loop
+    /// at the real prefill shape (t=512, d=2048, k=7, 4 threads). Every
+    /// variant is first checked bit-exact against the per-row reference;
+    /// timing is interleaved round-robin so thermal drift hits all variants
+    /// equally. Run: cargo test --release --lib shortconv_phase_b_microbench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn shortconv_phase_b_microbench() {
+        let mut st = 0x1234_9876_55aa_55aa_u64;
+        let (t, d, ksize) = (512usize, 2048usize, 7usize);
+        let km1 = ksize - 1;
+        let bcx: Vec<f32> = (0..t * 3 * d).map(|_| test_rnd(&mut st)).collect();
+        let gated: Vec<f32> = (0..t * d).map(|_| test_rnd(&mut st)).collect();
+        let conv_w: Vec<f32> = (0..ksize * d).map(|_| test_rnd(&mut st)).collect();
+        let hist: Vec<f32> = (0..km1 * d).map(|_| test_rnd(&mut st)).collect();
+        let (ha, ga, ba, wa) = (hist.as_ptr() as usize, gated.as_ptr() as usize, bcx.as_ptr() as usize, conv_w.as_ptr() as usize);
+        // Reference: original per-row loop, sequential.
+        let mut y_ref = vec![0f32; t * d];
+        {
+            let ya = y_ref.as_mut_ptr() as usize;
+            for ti in 0..t { shortconv_phase_b_row(ti, d, km1, ha, ga, ba, ya, wa); }
+        }
+        let pool = Pool::new(4);
+        let mut run_variant = |y: &mut [f32], mode: usize| {
+            let ya = y.as_mut_ptr() as usize;
+            pool.run(|wid| {
+                let nt = 4usize;
+                if wid >= nt { return; }
+                let (a, b) = crate::pool::split_range(t, nt, wid);
+                let mut ti = a;
+                match mode {
+                    0 => { while ti < b { shortconv_phase_b_row(ti, d, km1, ha, ga, ba, ya, wa); ti += 1; } }
+                    1 => { while ti + 1 <= b { shortconv_phase_b_tiled::<1, 32>(ti, d, km1, ha, ga, ba, ya, wa); ti += 1; } }
+                    2 => { while ti + 2 <= b { shortconv_phase_b_tiled::<2, 32>(ti, d, km1, ha, ga, ba, ya, wa); ti += 2; } }
+                    3 => { while ti + 4 <= b { shortconv_phase_b_tiled::<4, 32>(ti, d, km1, ha, ga, ba, ya, wa); ti += 4; } }
+                    4 => { while ti + 4 <= b { shortconv_phase_b_tiled::<4, 16>(ti, d, km1, ha, ga, ba, ya, wa); ti += 4; } }
+                    5 => { while ti + 8 <= b { shortconv_phase_b_tiled::<8, 16>(ti, d, km1, ha, ga, ba, ya, wa); ti += 8; } }
+                    6 => { while ti + 2 <= b { shortconv_phase_b_tiled::<2, 16>(ti, d, km1, ha, ga, ba, ya, wa); ti += 2; } }
+                    _ => { while ti + 4 <= b { shortconv_phase_b_tiled::<4, 64>(ti, d, km1, ha, ga, ba, ya, wa); ti += 4; } }
+                }
+                while ti < b { shortconv_phase_b_row(ti, d, km1, ha, ga, ba, ya, wa); ti += 1; }
+            });
+        };
+        let names = ["row", "t1c32", "t2c32", "t4c32", "t4c16", "t8c16", "t2c16", "t4c64"];
+        let mut y = vec![0f32; t * d];
+        for mode in 0..names.len() {
+            run_variant(&mut y, mode);
+            for i in 0..y.len() {
+                assert_eq!(y[i].to_bits(), y_ref[i].to_bits(), "variant {} mismatch at {i}", names[mode]);
+            }
+        }
+        let rounds = 120;
+        let mut totals = [0f64; 8];
+        for _ in 0..rounds {
+            for mode in 0..names.len() {
+                let t0 = std::time::Instant::now();
+                run_variant(&mut y, mode);
+                totals[mode] += t0.elapsed().as_secs_f64();
+                std::hint::black_box(&y[..d]);
+            }
+        }
+        for mode in 0..names.len() {
+            println!("shortconv_phase_b {}: {:.1} us/call", names[mode], totals[mode] / rounds as f64 * 1e6);
         }
     }
 }
