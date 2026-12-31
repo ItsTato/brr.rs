@@ -1389,6 +1389,10 @@ struct AxisFilter {
     weights: Vec<i16>,
     stride: usize,
     precision: u32,
+    /// True when every tap accumulator provably fits in i32: for every output,
+    /// `rounding + 255 * sum_j |w_j| <= i32::MAX` (partial sums are bounded by
+    /// the same quantity), so the i32 kernels are bit-identical to the i64 ones.
+    i32_safe: bool,
 }
 
 /// Builds the antialiased bicubic filter for resampling one axis from `in_size` to `out_size`.
@@ -1459,19 +1463,39 @@ fn compute_axis_filter(in_size: usize, out_size: usize) -> AxisFilter {
         }
     }
 
-    AxisFilter { starts, counts, weights, stride, precision }
+    // Exact i32-accumulation bound from the quantized weights (see `i32_safe`).
+    let max_abs_sum: i64 = (0..out_size)
+        .map(|i| weights[i * stride..i * stride + counts[i]].iter().map(|w| i64::from(*w).abs()).sum::<i64>())
+        .max()
+        .unwrap_or(0);
+    let i32_safe = precision >= 1 && (1i64 << (precision - 1)) + 255 * max_abs_sum <= i64::from(i32::MAX);
+
+    AxisFilter { starts, counts, weights, stride, precision, i32_safe }
 }
 
-/// Worker count for a resample pass with the given tap-work estimate. Small jobs stay
+/// Worker count for a resample pass with the given work estimate. Small jobs stay
 /// serial (thread spawn would cost more than they save); rows are independent, so
-/// parallel results are bit-identical to the serial ones.
-fn axis_threads(work: usize) -> usize {
-    if work < 1_000_000 {
+/// parallel results are bit-identical to the serial ones. `min_work` is per-pass:
+/// a horizontal tap does three channel MACs on strided loads, a vertical tap one
+/// MAC on a contiguous row (vectorized), and a patchify float one gather+store,
+/// so their break-even work against ~40us/thread spawn differs (measured).
+fn axis_threads(work: usize, min_work: usize) -> usize {
+    if work < min_work {
         1
     } else {
         crate::pool::physical_cores().clamp(1, 8)
     }
 }
+
+/// Horizontal passes: ~3.7ns per tap-work unit serially (i32 segment kernel).
+const H_MIN_WORK: usize = 200_000;
+/// Vertical passes: ~0.4ns per tap-work unit serially (vectorized i32), so they
+/// need much more work before spawning pays.
+const V_MIN_WORK: usize = 1_000_000;
+/// Patchify keeps the original 1M-float threshold: lowering it (and segment-gather
+/// patchify variants) measured neutral at 640x480 in interleaved A/B (output
+/// page-faults + spawn cost eat the parallel gain) and slower serially at 256x256.
+const PATCHIFY_MIN_WORK: usize = 1_000_000;
 
 /// Horizontal resample: RGB8 (in_w x height) -> RGB8 (out_w x height).
 fn filter_horizontal(src: &[u8], height: usize, in_w: usize, out_w: usize, f: &AxisFilter) -> Vec<u8> {
@@ -1479,27 +1503,50 @@ fn filter_horizontal(src: &[u8], height: usize, in_w: usize, out_w: usize, f: &A
     let in_stride = in_w * CHANNELS;
     let out_stride = out_w * CHANNELS;
     let taps: usize = f.counts.iter().sum();
-    let nthreads = axis_threads(height.saturating_mul(taps)).min(height.max(1));
+    let nthreads = axis_threads(height.saturating_mul(taps), H_MIN_WORK).min(height.max(1));
     // One output row: all three channels accumulate in a single tap loop, in the
     // same tap order (and with the same rounding offset) as three separate loops.
+    // When `f.i32_safe` (proven at filter build), the identical integer products
+    // accumulate in i32 over the exact-length source segment; integer addition
+    // is exact, so results are bit-identical to the i64 path.
     let row_kernel = |y: usize, src: &[u8], dst: &mut [u8], f: &AxisFilter| {
         let row = &src[y * in_stride..(y + 1) * in_stride];
-        let rounding: i64 = 1i64 << (f.precision - 1);
-        for x in 0..out_w {
-            let start = f.starts[x];
-            let count = f.counts[x];
-            let ws = &f.weights[x * f.stride..x * f.stride + count];
-            let (mut a0, mut a1, mut a2) = (rounding, rounding, rounding);
-            for j in 0..count {
-                let base = (start + j) * CHANNELS;
-                let w = ws[j] as i64;
-                a0 += row[base] as i64 * w;
-                a1 += row[base + 1] as i64 * w;
-                a2 += row[base + 2] as i64 * w;
+        if f.i32_safe {
+            let rounding: i32 = 1i32 << (f.precision - 1);
+            for x in 0..out_w {
+                let start = f.starts[x];
+                let count = f.counts[x];
+                let ws = &f.weights[x * f.stride..x * f.stride + count];
+                let seg = &row[start * CHANNELS..(start + count) * CHANNELS];
+                let (mut a0, mut a1, mut a2) = (rounding, rounding, rounding);
+                for (px, &w) in seg.chunks_exact(CHANNELS).zip(ws.iter()) {
+                    let w = i32::from(w);
+                    a0 += i32::from(px[0]) * w;
+                    a1 += i32::from(px[1]) * w;
+                    a2 += i32::from(px[2]) * w;
+                }
+                dst[x * CHANNELS] = (a0 >> f.precision).clamp(0, 255) as u8;
+                dst[x * CHANNELS + 1] = (a1 >> f.precision).clamp(0, 255) as u8;
+                dst[x * CHANNELS + 2] = (a2 >> f.precision).clamp(0, 255) as u8;
             }
-            dst[x * CHANNELS] = (a0 >> f.precision).clamp(0, 255) as u8;
-            dst[x * CHANNELS + 1] = (a1 >> f.precision).clamp(0, 255) as u8;
-            dst[x * CHANNELS + 2] = (a2 >> f.precision).clamp(0, 255) as u8;
+        } else {
+            let rounding: i64 = 1i64 << (f.precision - 1);
+            for x in 0..out_w {
+                let start = f.starts[x];
+                let count = f.counts[x];
+                let ws = &f.weights[x * f.stride..x * f.stride + count];
+                let (mut a0, mut a1, mut a2) = (rounding, rounding, rounding);
+                for j in 0..count {
+                    let base = (start + j) * CHANNELS;
+                    let w = ws[j] as i64;
+                    a0 += row[base] as i64 * w;
+                    a1 += row[base + 1] as i64 * w;
+                    a2 += row[base + 2] as i64 * w;
+                }
+                dst[x * CHANNELS] = (a0 >> f.precision).clamp(0, 255) as u8;
+                dst[x * CHANNELS + 1] = (a1 >> f.precision).clamp(0, 255) as u8;
+                dst[x * CHANNELS + 2] = (a2 >> f.precision).clamp(0, 255) as u8;
+            }
         }
     };
     if nthreads <= 1 {
@@ -1524,10 +1571,15 @@ fn filter_horizontal(src: &[u8], height: usize, in_w: usize, out_w: usize, f: &A
 
 /// Vertical resample: RGB8 (width x in_h) -> RGB8 (width x out_h).
 fn filter_vertical(src: &[u8], out_h: usize, width: usize, f: &AxisFilter) -> Vec<u8> {
+    // Proven-identical i32 accumulators (see `AxisFilter::i32_safe`): the inner
+    // loop vectorizes to 8-wide i32 MACs instead of 4-wide i64, ~2x faster.
+    if f.i32_safe {
+        return filter_vertical_i32(src, out_h, width, f);
+    }
     let row_stride = width * CHANNELS;
     let mut out = vec![0u8; out_h * row_stride];
     let taps: usize = f.counts.iter().sum();
-    let nthreads = axis_threads(width.saturating_mul(taps)).min(out_h.max(1));
+    let nthreads = axis_threads(width.saturating_mul(taps), V_MIN_WORK).min(out_h.max(1));
     // One output row, accumulating all channels interleaved in a single reused
     // accumulator (previously one fresh Vec per row per channel). Tap order per
     // output byte is unchanged, so results are bit-identical.
@@ -1562,6 +1614,52 @@ fn filter_vertical(src: &[u8], out_h: usize, width: usize, f: &AxisFilter) -> Ve
                 let y0 = chunk_idx * rows_per;
                 scope.spawn(move || {
                     let mut acc = vec![0i64; row_stride];
+                    for (i, dst_row) in chunk.chunks_mut(row_stride).enumerate() {
+                        row_kernel(y0 + i, src, dst_row, f, &mut acc);
+                    }
+                });
+            }
+        });
+    }
+    out
+}
+
+/// Vertical resample with i32 accumulators. Caller guarantees `f.i32_safe`, so
+/// every partial sum fits in i32 and results are bit-identical to `filter_vertical`.
+fn filter_vertical_i32(src: &[u8], out_h: usize, width: usize, f: &AxisFilter) -> Vec<u8> {
+    let row_stride = width * CHANNELS;
+    let mut out = vec![0u8; out_h * row_stride];
+    let taps: usize = f.counts.iter().sum();
+    let nthreads = axis_threads(width.saturating_mul(taps), V_MIN_WORK).min(out_h.max(1));
+    let row_kernel = |y: usize, src: &[u8], dst: &mut [u8], f: &AxisFilter, acc: &mut [i32]| {
+        let rounding: i32 = 1i32 << (f.precision - 1);
+        acc.fill(rounding);
+        let start = f.starts[y];
+        let count = f.counts[y];
+        let ws = &f.weights[y * f.stride..y * f.stride + count];
+        for j in 0..count {
+            let w = i32::from(ws[j]);
+            let src_row = &src[(start + j) * row_stride..(start + j + 1) * row_stride];
+            for i in 0..acc.len() {
+                acc[i] += src_row[i] as i32 * w;
+            }
+        }
+        for i in 0..acc.len() {
+            dst[i] = (acc[i] >> f.precision).clamp(0, 255) as u8;
+        }
+    };
+    if nthreads <= 1 {
+        let mut acc = vec![0i32; row_stride];
+        for (y, dst_row) in out.chunks_mut(row_stride).enumerate() {
+            row_kernel(y, src, dst_row, f, &mut acc);
+        }
+    } else {
+        let rows_per = out_h.div_ceil(nthreads);
+        std::thread::scope(|scope| {
+            for (chunk_idx, chunk) in out.chunks_mut(rows_per * row_stride).enumerate() {
+                let y0 = chunk_idx * rows_per;
+                scope.spawn(move || {
+                    let mut acc = vec![0i32; row_stride];
                     for (i, dst_row) in chunk.chunks_mut(row_stride).enumerate() {
                         row_kernel(y0 + i, src, dst_row, f, &mut acc);
                     }
@@ -1866,7 +1964,7 @@ pub fn preprocess_image(img: &RgbImage) -> Result<ProcessedImage, String> {
     let mut pixel_values: Vec<f32> = Vec::with_capacity(total);
     {
         let buf = &mut pixel_values.spare_capacity_mut()[..total];
-        let nthreads = axis_threads(total).min(num_patches.max(1));
+        let nthreads = axis_threads(total, PATCHIFY_MIN_WORK).min(num_patches.max(1));
         if nthreads <= 1 {
             for (k, &(row, col)) in positions.iter().enumerate() {
                 fill_patch(&mut buf[k * PATCH_DIM..(k + 1) * PATCH_DIM], row, col);
@@ -2228,6 +2326,62 @@ mod tests {
         check_resize("col 1x8 -> 3x5", 1, 8, 3, 5, R_IN_COL_8X1_TO_5X3, R_OUT_COL_8X1_TO_5X3);
         check_resize("tiny 2x2 -> 1x1", 2, 2, 1, 1, R_IN_TINY_2X2_TO_1X1, R_OUT_TINY_2X2_TO_1X1);
         check_resize("big 3x2 -> 7x9 (w x h)", 3, 2, 7, 9, R_IN_BIG_3X2_TO_9X7, R_OUT_BIG_3X2_TO_9X7);
+    }
+
+    #[test]
+    fn resize_i32_path_matches_i64_path() {
+        // The i32 accumulators (chosen when `i32_safe` proves no overflow) must
+        // be bit-identical to the i64 kernels for every shape, including extreme
+        // downscales (large tap counts / precision) and 1-pixel axes. Replicates
+        // `resize_bicubic`'s two passes with the flag forced each way.
+        let resize_with = |img: &RgbImage, ow: usize, oh: usize, i32_safe: bool| -> Vec<u8> {
+            let fh = |a: usize, b: usize| {
+                let mut f = compute_axis_filter(a, b);
+                f.i32_safe = i32_safe;
+                f
+            };
+            let mid = if ow != img.width {
+                let f = fh(img.width, ow);
+                filter_horizontal(&img.rgb, img.height, img.width, ow, &f)
+            } else {
+                img.rgb.clone()
+            };
+            if oh != img.height {
+                let f = fh(img.height, oh);
+                filter_vertical(&mid, oh, ow, &f)
+            } else {
+                mid
+            }
+        };
+        let gradient = |w: usize, h: usize| {
+            let mut rgb = vec![0u8; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    for c in 0..3 {
+                        rgb[(y * w + x) * 3 + c] = ((x * 7 + y * 13 + c * 41) % 256) as u8;
+                    }
+                }
+            }
+            RgbImage { width: w, height: h, rgb }
+        };
+        for (w, h, ow, oh) in [
+            (37, 29, 16, 16),
+            (64, 48, 128, 96),
+            (400, 300, 32, 32),
+            (1000, 750, 992, 736),
+            (1, 1, 32, 32),
+            (5, 3, 7, 9),
+            (512, 384, 512, 736),
+            (384, 512, 736, 512),
+        ] {
+            let img = gradient(w, h);
+            assert_eq!(
+                resize_with(&img, ow, oh, true),
+                resize_with(&img, ow, oh, false),
+                "i32 vs i64 resize mismatch for {w}x{h} -> {ow}x{oh}"
+            );
+            assert_eq!(resize_with(&img, ow, oh, true), img.resize_bicubic(ow, oh).rgb);
+        }
     }
 
     // ------------------------------------------------------------------ smart_resize
