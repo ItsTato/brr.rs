@@ -182,6 +182,7 @@ Exact attention work targeting 1024-8192 context, bit-identical math (no lossy K
 - **Exact micro-wins** (`vision.rs`): `rmsnorm_inplace` no longer allocates a `Vec` per row (~30k allocs per 512x512 encode); axial RoPE tables compute each distinct `(row,k)`/`(col,k)` `sin_cos` once and expand per token (32,768 -> 1,024 libm calls at 32x32), bit-identical values.
 - **Measurement record** (`notes/vision_notes.md`): 512x512 encode profile is ~80% GEMM (230-300 GFLOP/s in the kept 5x16 kernel), ~0.30 s attention, ~0.18 s rest. All measured kernel-shape variants (4x32/5x32/4x16, row-block-outer tiling, KC/RB/NC sweeps, 8-query value phase, 8-thread GEMM) were neutral or worse and reverted; asm shows the 5x16 loop already unrolled x2 with no spills.
 - **Parity**: HF golden vision activations pass, vision greedy `generated_ids` identical on `shapes.png`/`cat_couch.png`, bench_512 invariants unchanged (`absmax 0.2820`, `l2 19.4678`).
+- **Load buffers + AVX2 QK norm/RoPE** (`69d2b80`): vision load buffers (raw bytes, f32 out, packed panels, patch raw) are allocated uninitialized instead of zeroing ~1.9 GB three times; F32 tensors are read directly into the f32 vec (LE) and F16 via F16C `cvtph`, both with fused finiteness checks (unit test covers all 65536 F16 bit patterns); AVX2 `qk_norm_rope` vectorizes scale+axial RoPE while preserving the sequential scalar sumsq order (bit-identical reference test). Interleaved A/B vs `addacae`: mmproj load **0.390 -> 0.346 s (-11%)**, 512x512 encode **2.12 -> 2.07 s (~-1.5%)**, RSS after load 845 -> 834 MiB; golden activations identical, image `generated_ids`/`prompt_ids` identical; `cargo test --release --lib`: **157 passed, 0 failed, 4 ignored**.
 
 ### Wave-3 image pipeline (2026-12-31)
 
@@ -198,7 +199,7 @@ Exact attention work targeting 1024-8192 context, bit-identical math (no lossy K
 
 ## Validation
 
-- `cargo test --release --lib` on the dev machine: **155 passed, 0 failed, 4 ignored** (vision benches including `bench_gemm`). Includes tokenizer reference vectors, chat-template byte parity, sampler parity tests, image codec/resize tests, vision golden activations, quant/kernel checks, blocked-attention and fused-kernel differential tests, and DSpark unit tests.
+- `cargo test --release --lib` on the dev machine: **157 passed, 0 failed, 4 ignored** (vision benches including `bench_gemm`). Includes tokenizer reference vectors, chat-template byte parity, sampler parity tests, image codec/resize tests, vision golden activations, quant/kernel checks, blocked-attention and fused-kernel differential tests, and DSpark unit tests.
 - Greedy text outputs match the Ollama oracle exactly on the tested prompts (e.g. `What is the capital of France?` → `The capital of France is Paris.` with the same token ids), and with `--think` the model produces a reasoning trace and a parsed answer.
 - Vision: `validation/images/shapes.png` → `4`; `chart_sales.png` and `validation/images/cat_couch.png` (PNG copy of the COCO cats JPEG) produce correct descriptions. See `validation/README.md` and `notes/vision_notes.md`.
 - Developer checks: `src/bin/selftest.rs` (K4 header vector decode vs scalar, Q4/Q6 dot vs exact f32), `src/bin/kbench.rs` (kernel throughput), `src/bin/probe.rs` (token-id prompts + profile breakdown).
