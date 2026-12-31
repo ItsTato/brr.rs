@@ -1777,6 +1777,23 @@ fn gemm8x8_min_t() -> usize {
         .unwrap_or(64)
 }
 
+/// Minimum token count for the Q4_K 8x8 GEMM on the batched decode path
+/// (`forward_batch_step`, used by `serve` and `bench-batch`). Batched
+/// decode runs at t = batch size (4..32): the W8 repack is already built by
+/// prefill for prompts >=64 tokens, and at t >= 8 the GEMM beats the
+/// per-row 8t kernel while t=4 is bandwidth-bound on the larger W8 layout
+/// (measured ~20% slower). Default 8; `BRR_NO_BATCH_GEMM8X8=1` falls back
+/// to `BRR_GEMM8X8_MIN_T`; `BRR_BATCH_GEMM8X8_MIN_T` overrides.
+fn batch_gemm8x8_min_t() -> usize {
+    if std::env::var_os("BRR_NO_BATCH_GEMM8X8").is_some() {
+        return gemm8x8_min_t();
+    }
+    std::env::var("BRR_BATCH_GEMM8X8_MIN_T")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8)
+}
+
 /// Minimum batch size for the W6 Q6_K GEMM path (`BRR_W6_MIN_T`,
 /// default 4); the repack is built lazily and amortizes over tokens.
 /// W6 path is used for t < BRR_W6_MAX_T (default 512): at larger t the
@@ -2157,6 +2174,14 @@ impl Mat {
     /// this matrix: `[panel16][k][16]` f32, 4 bytes per weight. Returns
     /// None when panels are disabled (BRR_NO_PANELS) or the global panel
     /// memory budget (8 GiB) would be exceeded.
+    /// True once the 8x8 Q4_K repack has been built (or disabled) for this
+    /// matrix. The batched-decode path only builds it lazily from 12 tokens
+    /// up, so tiny batches on short prompts do not pay the one-time repack
+    /// cost; at 8 tokens it is used only when prefill already built it.
+    fn w8_ready(&self) -> bool {
+        matches!(self.w8.get(), Some(Some(_)))
+    }
+
     /// Lazily-built 8x8-repacked int8 weights for the GEMM8X8 kernel.
     pub fn w8(&self) -> Option<&W8> {
         self.w8_inner(None).as_ref()
@@ -2622,6 +2647,18 @@ impl Mat {
     }
 
     pub fn matmul(&self, x: &[f32], t: usize, y: &mut [f32], pool: &Pool) {
+        self.matmul_dispatch(x, t, y, pool, gemm8x8_min_t(), false)
+    }
+
+    /// Batched-decode matmul entry: same numerics as `matmul` on each path,
+    /// but dispatches eligible Q4_K matrices to the 8x8 GEMM from
+    /// `batch_gemm8x8_min_t()` tokens up (with an exact-size tail via the
+    /// generic kernels for non-multiple-of-4 batch sizes >= 12).
+    pub fn matmul_batch(&self, x: &[f32], t: usize, y: &mut [f32], pool: &Pool) {
+        self.matmul_dispatch(x, t, y, pool, batch_gemm8x8_min_t(), true)
+    }
+
+    fn matmul_dispatch(&self, x: &[f32], t: usize, y: &mut [f32], pool: &Pool, min_w8: usize, split_w8_tail: bool) {
         assert_eq!(x.len(), t * self.cols);
         assert_eq!(y.len(), t * self.rows);
         if t == 1 {
@@ -2630,25 +2667,42 @@ impl Mat {
         }
         // 8x8-repacked int8 GEMM (Q4_K): epi16 accumulation across
         // sub-blocks, activation vectors reused across 8 weight rows.
-        let t8 = gemm8x8_tq(t);
-        if t8 > 0
+        let tq = t & !3;
+        let force_small_build = std::env::var_os("BRR_BATCH_GEMM8X8_MIN_T").is_some();
+        let t8 = if split_w8_tail {
+            // Batched-decode path: W8 from batch_gemm8x8_min_t(); at t=8 only
+            // when already built/forced, lazy build from 12; 4-aligned prefix
+            // for odd batches >= 12.
+            let use_w8 = (t >= min_w8
+                && t % 4 == 0
+                && (t >= 12 || force_small_build || self.w8_ready()))
+                || (tq >= min_w8 && t >= 12 && tq >= 4);
+            if use_w8 { tq } else { 0 }
+        } else {
+            gemm8x8_tq(t)
+        };
+        if matches!(self.data, MatData::Q4K(_))
+            && t8 > 0
             && self.rows % 8 == 0
             && self.cols % 256 == 0
-            && matches!(self.data, MatData::Q4K(_))
             && has_avx2()
             && std::env::var_os("BRR_NO_GEMM8X8").is_none()
-            && self.w8_with_pool(pool).is_some()
         {
-            let cols = self.cols;
-            let rows = self.rows;
-            let (x8, xtail) = x.split_at(t8 * cols);
-            let (y8, ytail) = y.split_at_mut(t8 * rows);
-            let xq = XQuant::new_gemm8x8(x8, t8, cols, pool);
-            unsafe { matmul_q4k_gemm8x8(pool, self.w8_with_pool(pool).unwrap(), &xq.actb, &xq, t8, y8) };
-            if t8 < t {
-                self.matmul(xtail, t - t8, ytail, pool);
+            if let Some(w8) = self.w8_with_pool(pool) {
+                let cols = self.cols;
+                let rows = self.rows;
+                if t8 == t {
+                    let xq = XQuant::new_gemm8x8(x, t, cols, pool);
+                    unsafe { matmul_q4k_gemm8x8(pool, w8, &xq.actb, &xq, t, y) };
+                    return;
+                }
+                let (x8, xtail) = x.split_at(t8 * cols);
+                let (y8, ytail) = y.split_at_mut(t8 * rows);
+                let xq = XQuant::new_gemm8x8(x8, t8, cols, pool);
+                unsafe { matmul_q4k_gemm8x8(pool, w8, &xq.actb, &xq, t8, y8) };
+                self.matmul_dispatch(xtail, t - t8, ytail, pool, min_w8, split_w8_tail);
+                return;
             }
-            return;
         }
         // Repacked W6 int8 GEMM (Q6_K): 8 rows x 4 tokens, integer dot
         // math identical to the per-row int8 kernel (scales folded into
@@ -2726,13 +2780,18 @@ impl Mat {
     /// 8x8 GEMM, Q6_K W6 GEMM, resident fp32 panel, or f32 panel) instead
     /// of the generic multi-token int8 rows. Used by `matmul_many` to keep
     /// fast paths per-matrix while sharing one XQuant across the rest.
-    fn uses_own_matmul_fast_path(&self, t: usize) -> bool {
+    fn uses_own_matmul_fast_path(&self, t: usize, min_w8: usize) -> bool {
         if !has_avx2() {
             return false;
         }
         match &self.data {
             MatData::Q4K(_) => {
-                if gemm8x8_tq(t) > 0
+                let t8_ok = if t % 4 == 0 {
+                    t >= min_w8
+                } else {
+                    min_w8 == gemm8x8_min_t() && gemm8x8_tq(t) > 0
+                };
+                if t8_ok
                     && self.rows % 8 == 0
                     && self.cols % 256 == 0
                     && std::env::var_os("BRR_NO_GEMM8X8").is_none()
@@ -2774,6 +2833,27 @@ impl Mat {
     /// instead of one XQuant + barrier per matrix. `ys[i]` must be
     /// `[t, mats[i].rows]`. All matrices must share `cols`.
     pub fn matmul_many(mats: &[&Mat], x: &[f32], t: usize, ys: &mut [&mut [f32]], pool: &Pool) {
+        Self::matmul_many_dispatch(mats, x, t, ys, pool, gemm8x8_min_t(), false);
+    }
+
+    /// Batched-decode multi-matmul: uses the Q4_K 8x8 GEMM from
+    /// `batch_gemm8x8_min_t()` tokens. For batch sizes not divisible by 4
+    /// each matrix falls back to `matmul_batch` (W8 on the 4-aligned prefix,
+    /// exact generic kernels on the 1-3 row tail) instead of sharing one
+    /// XQuant across matrices, only for the odd-sized steps.
+    pub fn matmul_many_batch(mats: &[&Mat], x: &[f32], t: usize, ys: &mut [&mut [f32]], pool: &Pool) {
+        let min_w8 = batch_gemm8x8_min_t();
+        if t >= min_w8 && t % 4 != 0 && t >= 12 && has_avx2() && std::env::var_os("BRR_NO_GEMM8X8").is_none() {
+            for (m, y) in mats.iter().zip(ys.iter_mut()) {
+                assert_eq!(m.cols, mats[0].cols);
+                m.matmul_batch(x, t, y, pool);
+            }
+            return;
+        }
+        Self::matmul_many_dispatch(mats, x, t, ys, pool, min_w8, true);
+    }
+
+    fn matmul_many_dispatch(mats: &[&Mat], x: &[f32], t: usize, ys: &mut [&mut [f32]], pool: &Pool, min_w8: usize, batch_path: bool) {
         assert!(!mats.is_empty() && mats.len() == ys.len());
         let cols = mats[0].cols;
         for (m, y) in mats.iter().zip(ys.iter()) {
@@ -2784,16 +2864,24 @@ impl Mat {
         // Fused multi-matrix 8x8 Q4_K GEMM: share one XQuant + ActB build and
         // one pool region across all eligible matrices (e.g. FFN gate+up,
         // QKV+attention gate). Outputs identical to per-matrix matmul.
-        let t8 = gemm8x8_tq(t);
+        let t8 = if batch_path {
+            if t >= min_w8 && t % 4 == 0 { t } else { 0 }
+        } else {
+            gemm8x8_tq(t)
+        };
         if t8 > 0
             && has_avx2()
             && std::env::var_os("BRR_NO_GEMM8X8").is_none()
         {
             let mut elig: Vec<(usize, &W8)> = Vec::new();
+            let allow_build = !batch_path
+                || t >= 12
+                || std::env::var_os("BRR_BATCH_GEMM8X8_MIN_T").is_some();
             for (mi, m) in mats.iter().enumerate() {
                 if matches!(m.data, MatData::Q4K(_))
                     && m.rows % 8 == 0
                     && m.cols % 256 == 0
+                    && (allow_build || m.w8_ready())
                 {
                     if let Some(w) = m.w8_with_pool(pool) {
                         elig.push((mi, w));
@@ -2814,10 +2902,10 @@ impl Mat {
                     if elig.iter().any(|&(ei, _)| ei == mi) {
                         if t8 < t {
                             let rows = m.rows;
-                            m.matmul(xtail, t - t8, &mut ys[mi][t8 * rows..], pool);
+                            m.matmul_dispatch(xtail, t - t8, &mut ys[mi][t8 * rows..], pool, min_w8, batch_path);
                         }
                     } else {
-                        m.matmul(x, t, ys[mi], pool);
+                        m.matmul_dispatch(x, t, ys[mi], pool, min_w8, batch_path);
                     }
                 }
                 return;
@@ -2834,8 +2922,8 @@ impl Mat {
             // at t>=128 built its own XQuant even when none used it.
             let mut slow: Vec<usize> = Vec::with_capacity(mats.len());
             for (mi, m) in mats.iter().enumerate() {
-                if m.uses_own_matmul_fast_path(t) {
-                    m.matmul(x, t, ys[mi], pool);
+                if m.uses_own_matmul_fast_path(t, min_w8) {
+                    m.matmul_dispatch(x, t, ys[mi], pool, min_w8, batch_path);
                 } else {
                     slow.push(mi);
                 }

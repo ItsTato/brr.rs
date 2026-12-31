@@ -105,6 +105,62 @@ show near-tie token flips under concurrency (the old binary also flips
 against itself between rounds there, since batch composition timing
 changes GEMM rounding).
 
+## Wave 3: batched-decode W8, short shared-prefix snapshots (2026-12-31)
+
+- **Batched-decode Q4 8x8 GEMM** (`Mat::matmul_batch` / `Mat::matmul_many_batch`):
+  `forward_batch_step` previously used the generic per-row 8t/nt int8 kernels
+  for all batch sizes <64, while the Q4 8x8 `W8` GEMM was already built during
+  serve prefill (chunk 256/64) for most matrices. Batch decode now dispatches
+  to W8 from 8 tokens up (`BRR_BATCH_GEMM8X8_MIN_T`, default 8), with the
+  repack built lazily only once `t >= 12` (at `t = 8` it is used only if
+  prefill already built it; `BRR_NO_BATCH_GEMM8X8=1` opts out). Odd batch
+  sizes >=12 run W8 on the 4-aligned prefix and the exact generic kernels on
+  the 1-3 row tail. `bench-batch` interleaved (tokens 64, max 12, 4 threads):
+  seqs 8 **42.98 -> 49.34 tok/s (+14.8%)**, seqs 16 **44.79 -> 64.54 tok/s
+  (+44.1%)**; short-prompt 16-way (tokens 16, max 8, includes the 0.33 s
+  one-time W8 repack) **44.62 -> 55.04 tok/s (+23.4%)**. At seqs 4 the W8
+  repack is bandwidth-bound (1.9 GB vs 0.86 GB weights, ~20% slower), so
+  `t < 8` stays on per-row kernels. W8 changes the f32 summation order
+  relative to the per-row kernels (same int8 weight/activation math), like the
+  existing prefill W8 path; validation parity is checked below.
+- **Short shared-prefix snapshots**: the chunked-prefill scheduler split
+  shared prefixes only on a 64-token grid, so a shared short system prompt
+  (<64 tokens) had no snapshot and every follower re-prefilled it. When the
+  head admission shares 16-63 tokens with a queued admission, it now splits
+  exactly at that boundary and snapshots it (`shared_boundary`); followers
+  restore it and prefill only their unique suffix. `PrefixSnap::restore` also
+  skips zero-filling whole KV caches (attention only reads active positions).
+- **Exact batch GQA attention**: batch pass 2 uses `attn_scores_gqa` and
+  `gqa_axpy_heads` (bit-identical to per-head `dot_f32`/`axpy_f32`, unit
+  tests cover them) to stream each K/V row once per 4-head group.
+- **Measured interleaved same-window serve mixed workload** (half shared-prefix
+  requests, quarter short, quarter medium; `serve --seqs N --ctx 2048 --threads
+  4`, greedy rp1.1, max 16/24 tokens, 2 rounds each, server restarted per run):
+
+| concurrent | base wall (med) | cand wall (med) | base agg | cand agg | delta |
+|---|---|---|---|---|---|
+| 4 | 4.417 s | 3.722 s | 11.06 tok/s | 12.94 tok/s | **+17.0%** |
+| 8 | 8.812 s | 6.405 s | 12.73 tok/s | 17.69 tok/s | **+39.0%** |
+| 16 | 19.56 s | 12.66 s | 17.63 tok/s | 26.92 tok/s | **+52.7%** |
+
+- **Parity**: `cargo test --release --lib` 145 passed, 0 failed, 2 ignored;
+  serve sequential validation prompts identical; 16-way concurrent validation
+  prompts (deterministic staggered arrival, duplicates exercise prefix cache)
+  identical for default W8 and `BRR_NO_BATCH_GEMM8X8=1` and candidate
+  self-repeat; concurrent long-summary mix identical; `brr run` 27-case
+  greedy/greedy-penalty/seed-42 parity identical (default run paths unchanged).
+  On mixed custom prompts with shared prefixes, outputs can differ from the
+  uncached baseline at near-ties because splitting the prefill changes chunk
+  boundaries/kernel paths (existing chunked prefill/prefix cache has the same
+  property) and arrival-order changes which leader runs B=1 steps.
+- **Risks / next**: W8 extra RSS ~1.9 GB when built (already paid by any
+  prompt >=64 tokens in baseline prefill; short 8-way batches avoid it via the
+  lazy build gate). Batch sizes 13-15 use W8 prefix + generic tail; only exact
+  multiples of 4 (8,12,16,...) have zero tail weight-pass cost. The seqs 4
+  `bench-batch` path (W8 disabled) measured 38.30/38.82 base vs 37.79/37.30
+  tok/s candidate in the final interleaved pair (-2.6%, code-layout noise
+  range); serve n=4 still gains +17% from shared-prefix snapshots.
+
 ## Limits / next steps
 
 - Admission prefill blocks the batch (a 512-token prefill stalls other

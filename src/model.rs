@@ -240,10 +240,11 @@ impl PrefixSnap {
     pub fn restore(&self, model: &mut Model) {
         let hd = model.config.head_dim;
         let pos = self.pos;
-        for c in model.kv.iter_mut().flatten() {
-            c.k.fill(0.0);
-            c.v.fill(0.0);
-        }
+        // No need to zero the caches: attention only reads positions
+        // `<= current_pos` that were either restored here or written by the
+        // tokens appended after the restore (for full layers) / the live
+        // sliding-window ring slots captured in the snapshot. Stale entries
+        // outside the active window are never read before being overwritten.
         for (li, k, v) in &self.full {
             let c = model.kv[*li].as_mut().unwrap();
             for hh in 0..model.config.n_head_kv {
@@ -1893,7 +1894,7 @@ impl Model {
                 OpWeights::Conv(cw) => {
                     ensure_len(&mut bcx_v, bsz * 3 * d);
                     let bcx: &mut [f32] = &mut bcx_v[..bsz * 3 * d];
-                    cw.in_proj.matmul(h, bsz, &mut *bcx, &self.pool);
+                    cw.in_proj.matmul_batch(h, bsz, &mut *bcx, &self.pool);
                     ensure_len(&mut y_v, bsz * d);
                     let y: &mut [f32] = &mut y_v[..bsz * d];
                     let ksize = self.config.l_cache;
@@ -1917,7 +1918,7 @@ impl Model {
                         state.hist.copy_within(d..km1 * d, 0);
                         state.hist[(km1 - 1) * d..].copy_from_slice(gated);
                     }
-                    cw.out_proj.matmul(&*y, bsz, &mut *op_out, &self.pool);
+                    cw.out_proj.matmul_batch(&*y, bsz, &mut *op_out, &self.pool);
                 }
                 OpWeights::Attn(aw) => {
                     let nq = self.config.n_head * self.config.head_dim;
@@ -1931,7 +1932,7 @@ impl Model {
                     let k: &mut [f32] = &mut k_v[..bsz * nkv];
                     let v: &mut [f32] = &mut v_v[..bsz * nkv];
                     let gate: &mut [f32] = &mut gate_v[..bsz * self.config.n_head];
-                    Mat::matmul_many(
+                    Mat::matmul_many_batch(
                         &[&aw.q_proj, &aw.k_proj, &aw.v_proj, &aw.gate_proj],
                         h,
                         bsz,
@@ -2020,34 +2021,73 @@ impl Model {
                                 let cap = cache.cap;
                                 let kbase = kvh * cap * hd;
                                 let sc_all = &mut scores[..nrep * npos];
-                                for (idx, j) in (j0..=p).enumerate() {
-                                    let kslot = if sliding { j % cap } else { j };
-                                    let kj = &cache.k[kbase + kslot * hd..kbase + (kslot + 1) * hd];
-                                    for gi in 0..nrep {
-                                        let hh = kvh * nrep + gi;
-                                        let qh = &q_ref[b * nq + hh * hd..b * nq + (hh + 1) * hd];
-                                        sc_all[gi * npos + idx] = dot_f32(qh, kj) * scale;
+                                // Fused 4-head GQA score kernel: one K load per
+                                // position for all 4 heads, bit-identical to the
+                                // per-head dot_f32 loop below.
+                                #[cfg(target_arch = "x86_64")]
+                                let fused_scores = nrep == 4 && hd % 32 == 0 && crate::kernels::has_avx2();
+                                #[cfg(not(target_arch = "x86_64"))]
+                                let fused_scores = false;
+                                #[cfg(target_arch = "x86_64")]
+                                if fused_scores {
+                                    unsafe {
+                                        crate::kernels::avx2::attn_scores_gqa(
+                                            q_ref.as_ptr().add(b * nq + kvh * nrep * hd),
+                                            cache.k.as_ptr().add(kbase),
+                                            cap,
+                                            sliding,
+                                            hd,
+                                            j0,
+                                            p,
+                                            scale,
+                                            sc_all.as_mut_ptr(),
+                                            npos,
+                                        );
+                                    }
+                                }
+                                if !fused_scores {
+                                    for (idx, j) in (j0..=p).enumerate() {
+                                        let kslot = if sliding { j % cap } else { j };
+                                        let kj = &cache.k[kbase + kslot * hd..kbase + (kslot + 1) * hd];
+                                        for gi in 0..nrep {
+                                            let hh = kvh * nrep + gi;
+                                            let qh = &q_ref[b * nq + hh * hd..b * nq + (hh + 1) * hd];
+                                            sc_all[gi * npos + idx] = dot_f32(qh, kj) * scale;
+                                        }
                                     }
                                 }
                                 for gi in 0..nrep {
                                     crate::kernels::softmax_inplace(&mut sc_all[gi * npos..(gi + 1) * npos]);
                                 }
+                                let out_group = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        (out_addr as *mut f32).add(b * d + kvh * nrep * hd),
+                                        nrep * hd,
+                                    )
+                                };
+                                for x in out_group.iter_mut() {
+                                    *x = 0.0;
+                                }
+                                // gqa_axpy_heads loads each V row once for the
+                                // whole GQA group (same per-head mul+add order
+                                // as axpy_f32, bit-identical).
+                                let mut vslot = if sliding {
+                                    if j0 < cap { j0 } else { j0 % cap }
+                                } else {
+                                    j0
+                                };
+                                for idx in 0..npos {
+                                    let vj = &cache.v[kbase + vslot * hd..kbase + (vslot + 1) * hd];
+                                    gqa_axpy_heads(out_group, vj, sc_all, npos, idx, nrep, hd);
+                                    vslot += 1;
+                                    if sliding && vslot == cap {
+                                        vslot = 0;
+                                    }
+                                }
                                 for gi in 0..nrep {
                                     let hh = kvh * nrep + gi;
-                                    let outh = unsafe {
-                                        std::slice::from_raw_parts_mut((out_addr as *mut f32).add(b * d + hh * hd), hd)
-                                    };
-                                    for x in outh.iter_mut() {
-                                        *x = 0.0;
-                                    }
-                                    for (idx, j) in (j0..=p).enumerate() {
-                                        let w = sc_all[gi * npos + idx];
-                                        let vslot = if sliding { j % cap } else { j };
-                                        let vj = &cache.v[kbase + vslot * hd..kbase + (vslot + 1) * hd];
-                                        axpy_f32(outh, vj, w);
-                                    }
                                     let g = sigmoid(gate_ref[b * nheads + hh]);
-                                    for x in outh.iter_mut() {
+                                    for x in out_group[gi * hd..(gi + 1) * hd].iter_mut() {
                                         *x *= g;
                                     }
                                 }
@@ -2056,7 +2096,7 @@ impl Model {
                             });
                         });
                     }
-                    aw.o_proj.matmul(&attn_out[..bsz * d], bsz, &mut *op_out, &self.pool);
+                    aw.o_proj.matmul_batch(&attn_out[..bsz * d], bsz, &mut *op_out, &self.pool);
                 }
             }
             rmsnorm_add_rows_par(op_out, bsz, d, &layer.post_attn_norm, self.config.eps, &mut *cur, &self.pool);
@@ -2068,7 +2108,7 @@ impl Model {
             ensure_len(&mut up_f_v, bsz * nf);
             let gate_f: &mut [f32] = &mut gate_f_v[..bsz * nf];
             let up_f: &mut [f32] = &mut up_f_v[..bsz * nf];
-            Mat::matmul_many(
+            Mat::matmul_many_batch(
                 &[&layer.ffn_gate, &layer.ffn_up],
                 h2,
                 bsz,
@@ -2078,7 +2118,7 @@ impl Model {
             crate::kernels::silu_mul_par(&mut *gate_f, up_f, &self.pool);
             ensure_len(&mut down_v, bsz * d);
             let down: &mut [f32] = &mut down_v[..bsz * d];
-            layer.ffn_down.matmul(gate_f, bsz, &mut *down, &self.pool);
+            layer.ffn_down.matmul_batch(gate_f, bsz, &mut *down, &self.pool);
             rmsnorm_add_rows_par(down, bsz, d, &layer.post_ffn_norm, self.config.eps, &mut *cur, &self.pool);
         }
         for seq in seqs.iter_mut() {
@@ -2093,7 +2133,7 @@ impl Model {
             logits_out.resize(need, 0.0);
         }
         let logits_all: &mut [f32] = &mut logits_out[..need];
-        self.token_embd.matmul(hall, bsz, &mut *logits_all, &self.pool);
+        self.token_embd.matmul_batch(hall, bsz, &mut *logits_all, &self.pool);
         let _ = &logits_all_v;
         self.ws = ForwardWs {
             cur: cur_v,

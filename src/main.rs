@@ -1722,6 +1722,14 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                 let start = pending[0].offset;
                 let plen = pending[0].prompt_ids.len();
                 let was_exact = exact_logits.is_some();
+                // Longest prefix shared with any other queued admission.
+                let mut shared = 0usize;
+                if !was_exact && pending.len() > 1 {
+                    for other in pending.iter().skip(1) {
+                        shared = shared.max(common_prefix_len(&pending[0].prompt_ids, &other.prompt_ids));
+                    }
+                }
+                let mut shared_boundary = false;
                 let (end, mut logits) = if let Some(l) = exact_logits {
                     // Exact repeat: state restored, first token sampled
                     // from the snapshot's stored logits below.
@@ -1734,15 +1742,22 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                             // prefix shared with a queued admission, use
                             // 64-token chunks so snapshots land on a fine
                             // grid for followers; elsewhere 256-token
-                            // chunks reach the fast GEMM paths.
-                            let mut shared = 0usize;
-                            for other in pending.iter().skip(1) {
-                                shared = shared.max(common_prefix_len(&pending[0].prompt_ids, &other.prompt_ids));
+                            // chunks reach the fast GEMM paths. Short
+                            // shared prefixes (<64, e.g. a compact system
+                            // prompt) are split exactly at the shared
+                            // boundary so one snapshot serves all
+                            // followers instead of each re-prefilling it.
+                            if shared >= 64 && start < shared {
+                                64
+                            } else if shared >= 16 && shared < 64 && start < shared {
+                                shared - start
+                            } else {
+                                256
                             }
-                            if shared >= 64 && start < shared { 64 } else { 256 }
                         }
                     };
                     let end = (start + chunk_tokens).min(plen);
+                    shared_boundary = shared >= 16 && shared < 64 && start < shared && end == shared && end < plen;
                     let mut logits = Vec::new();
                     if end == plen {
                         model.forward_embeddings_into(&pending[0].emb[start * embd..end * embd], end - start, &mut logits);
@@ -1752,7 +1767,7 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                     (end, logits)
                 };
                 pending[0].offset = end;
-                if prefix_cache_on && !was_exact && ((end >= 64 && end % 64 == 0) || end == plen) {
+                if prefix_cache_on && !was_exact && ((end >= 64 && end % 64 == 0) || end == plen || shared_boundary) {
                     let prefix: Vec<u32> = pending[0].prompt_ids[..end].to_vec();
                     let mut snap = PrefixSnap::capture(&model);
                     if end == plen {
