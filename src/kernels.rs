@@ -736,6 +736,97 @@ fn build_w6(packed: &[u8], rows: usize, cols: usize, nthreads: usize, pool: Opti
     w
 }
 
+/// 8-row repacked Q6_K weights for the bit-exact GEMM below.
+/// `a`: unsigned 6-bit values (0..63) as u8, laid out
+/// `[wt][b][h][m][r][4]` (m = 4-wide k-chunk within the 128-wide half,
+/// r = row in the 8-row tile); `dsc`: per (wt,b,g16,r) f32 combined
+/// scale `d * sc` precomputed with the same f32 multiply the generic
+/// per-row kernel performs (`dsc[g] = d * (sc[g] as i8 as f32)`).
+struct W6E {
+    rows: usize,
+    cols: usize,
+    nb: usize,
+    nwt: usize,
+    a: AlignedVec<u8>,
+    dsc: AlignedVec<f32>,
+}
+
+fn build_w6e(packed: &[u8], rows: usize, cols: usize, nthreads: usize, pool: Option<&Pool>) -> W6E {
+    let nb = cols / 256;
+    let nwt = rows / 8;
+    let stride = nb * Q6_K_BLOCK_BYTES;
+    let mut w = W6E {
+        rows,
+        cols,
+        nb,
+        nwt,
+        a: AlignedVec::new(nwt * nb * 2 * 32 * 32),
+        dsc: AlignedVec::new(nwt * nb * 16 * 8),
+    };
+    let ap = (&mut *w.a).as_mut_ptr() as usize;
+    let dp = (&mut *w.dsc).as_mut_ptr() as usize;
+    let pp = packed.as_ptr() as usize;
+    let nt = nthreads.min(nwt.max(1));
+    let work = |tid: usize| unsafe {
+        let (w0, w1) = split_range(nwt, nt, tid);
+        let a = ap as *mut u8;
+        let dc = dp as *mut f32;
+        let pk = pp as *const u8;
+        let mut tmp = [0u8; 256];
+        for wt in w0..w1 {
+            for r in 0..8 {
+                let row = wt * 8 + r;
+                for b in 0..nb {
+                    let block = pk.add(row * stride + b * Q6_K_BLOCK_BYTES);
+                    let d = crate::quant::read_f16(std::slice::from_raw_parts(block.add(208), 2));
+                    for g16 in 0..16 {
+                        let sci = (*block.add(192 + g16) as i8) as f32;
+                        dc.add(((wt * nb + b) * 16 + g16) * 8 + r).write(d * sci);
+                    }
+                    // Scalar Q6_K unpack (mirrors quant.rs scalar reference),
+                    // keeping the raw unsigned 6-bit values.
+                    for half in 0..2 {
+                        let ql = block.add(half * 64);
+                        let qh = block.add(128 + half * 32);
+                        for l in 0..32 {
+                            tmp[half * 128 + l] = (*ql.add(l) & 0x0f) | (((*qh.add(l)) & 3) << 4);
+                            tmp[half * 128 + l + 32] = (*ql.add(l + 32) & 0x0f) | (((*qh.add(l) >> 2) & 3) << 4);
+                            tmp[half * 128 + l + 64] = (*ql.add(l) >> 4) | (((*qh.add(l) >> 4) & 3) << 4);
+                            tmp[half * 128 + l + 96] = (*ql.add(l + 32) >> 4) | (((*qh.add(l) >> 6) & 3) << 4);
+                        }
+                    }
+                    let abase = (wt * nb + b) * 2048;
+                    for k in 0..256 {
+                        let h = k >> 7;
+                        let m = (k & 127) >> 2;
+                        let sub = k & 3;
+                        *a.add(abase + (h * 32 + m) * 32 + r * 4 + sub) = tmp[k];
+                    }
+                }
+            }
+        }
+    };
+    match pool {
+        Some(p) => p.run(|tid| {
+            if tid < nt {
+                work(tid);
+            }
+        }),
+        None => {
+            if nt <= 1 {
+                work(0);
+            } else {
+                std::thread::scope(|scope| {
+                    for tid in 0..nt {
+                        scope.spawn(move || work(tid));
+                    }
+                });
+            }
+        }
+    }
+    w
+}
+
 #[derive(Default)]
 struct ActB {
     t: usize,
@@ -1098,6 +1189,104 @@ pub unsafe fn matmul_q6k_gemm8x4(pool: &Pool, w: &W6, act: &ActB, xq: &XQuant, _
             for tt in 0..act.ntt {
                 for wt in pstart..pend {
                     tile_8x4_q6(w, act, xq, yp, wt, tt * 4);
+                }
+            }
+            pstart = pend;
+        }
+    });
+}
+
+/// One (8-row tile, one token) tile of the bit-exact Q6_K GEMM.
+/// For each output (row r, token tok) this replicates the generic
+/// multi-token per-row kernel (`dot_q6k_row_q8_8t`) arithmetic exactly:
+/// integer partials are the same dot-over-4k values (exact in i32),
+/// combined scales are the same f32 products `dsc * xs`, accumulators
+/// follow the same lane assignment (lane l = 4k-chunk l within each
+/// 32-wide sub-chunk, added in (block, half, sub-chunk) order), the
+/// -32 min term accumulates in the same group order, and the final
+/// reduction uses the same tree as `hsum256`. Only the vectorization
+/// axis differs (lanes = weight rows via broadcast activations, with
+/// pre-unpacked weight bytes), so outputs are bit-identical.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn tile_8x1_q6e(w: &W6E, xq: &XQuant, y: *mut f32, wt: usize, tok: usize) {
+    let rows = w.rows;
+    let nb = w.nb;
+    let cols = w.cols;
+    let ng16 = cols / 16;
+    let mut acc = [_mm256_setzero_ps(); 8];
+    let mut minacc = _mm256_setzero_ps();
+    let ones16 = _mm256_set1_epi16(1);
+    let c32 = _mm256_set1_ps(32.0);
+    let a_wt = w.a.as_ptr().add(wt * nb * 2048);
+    let dsc_wt = w.dsc.as_ptr().add(wt * nb * 128);
+    let q_tok = xq.q16.as_ptr().add(tok * cols);
+    let s_tok = xq.s16.as_ptr().add(tok * ng16);
+    let sum_tok = xq.sum16.as_ptr().add(tok * ng16);
+    for b in 0..nb {
+        for h in 0..2 {
+            for c in 0..4 {
+                let g0 = b * 16 + h * 8 + c * 2;
+                for l in 0..8 {
+                    let m = c * 8 + l;
+                    let gv = g0 + (l >> 2);
+                    let wv = _mm256_loadu_si256(a_wt.add((b * 2 + h) * 1024 + m * 32) as *const __m256i);
+                    let kpos = b * 256 + h * 128 + m * 4;
+                    let act4 = std::ptr::read_unaligned(q_tok.add(kpos) as *const u32);
+                    let av = _mm256_set1_epi32(act4 as i32);
+                    let p = _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(wv, av), ones16));
+                    let sv = _mm256_mul_ps(_mm256_loadu_ps(dsc_wt.add(gv * 8)), _mm256_set1_ps(*s_tok.add(gv)));
+                    acc[l] = _mm256_fmadd_ps(p, sv, acc[l]);
+                }
+                for gg in 0..2 {
+                    let gv = g0 + gg;
+                    let wc = _mm256_mul_ps(_mm256_loadu_ps(dsc_wt.add(gv * 8)), c32);
+                    minacc = _mm256_fnmadd_ps(wc, _mm256_set1_ps(*sum_tok.add(gv)), minacc);
+                }
+            }
+        }
+    }
+    let mut tmp = [0f32; 64];
+    for l in 0..8 {
+        _mm256_storeu_ps(tmp.as_mut_ptr().add(l * 8), acc[l]);
+    }
+    let mut mn = [0f32; 8];
+    _mm256_storeu_ps(mn.as_mut_ptr(), minacc);
+    for r in 0..8 {
+        // Same tree as avx2::hsum256: ((a0+a4)+(a1+a5)) + ((a2+a6)+(a3+a7)).
+        let t01 = tmp[r] + tmp[32 + r];
+        let t11 = tmp[8 + r] + tmp[40 + r];
+        let t21 = tmp[16 + r] + tmp[48 + r];
+        let t31 = tmp[24 + r] + tmp[56 + r];
+        let total = (t01 + t11) + (t21 + t31);
+        *y.add(tok * rows + wt * 8 + r) = total + mn[r];
+    }
+}
+
+/// Batched bit-exact repacked Q6_K GEMM (see `tile_8x1_q6e`). Processes
+/// exactly `t` tokens (t % 4 == 0) with `xq` built by
+/// `XQuant::new_no_actb_par(.., need16=true)` on the same token slice.
+/// Outputs are bit-identical to the generic multi-token int8 rows path.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn matmul_q6k_exact(pool: &Pool, w: &W6E, xq: &XQuant, t: usize, y: &mut [f32]) {
+    debug_assert_eq!(t % 4, 0);
+    let nt = pool.threads().min(w.nwt.max(1));
+    let yaddr = y.as_mut_ptr() as usize;
+    let waddr = w as *const W6E as usize;
+    let xaddr = xq as *const XQuant as usize;
+    pool.run(|idx| {
+        if idx >= nt { return; }
+        let (w0, w1) = split_range(w.nwt, nt, idx);
+        let w = &*(waddr as *const W6E);
+        let xq = &*(xaddr as *const XQuant);
+        let yp = yaddr as *mut f32;
+        let mut pstart = w0;
+        while pstart < w1 {
+            let pend = (pstart + 8).min(w1);
+            for tt in 0..(t / 4) {
+                for wt in pstart..pend {
+                    for tok in 0..4 {
+                        tile_8x1_q6e(w, xq, yp, wt, tt * 4 + tok);
+                    }
                 }
             }
             pstart = pend;
@@ -1764,6 +1953,8 @@ pub struct Mat {
     w8: std::sync::OnceLock<Option<W8>>,
     /// Lazily-built 8x4-repacked Q6_K weights for the W6 GEMM kernel.
     w6: std::sync::OnceLock<Option<W6>>,
+    /// Lazily-built 8-row repacked Q6_K weights for the bit-exact GEMM.
+    q6e: std::sync::OnceLock<Option<W6E>>,
 }
 
 
@@ -1839,6 +2030,22 @@ fn gemm8x8_tq(t: usize) -> usize {
     } else {
         0
     }
+}
+
+/// Bit-exact repacked Q6_K GEMM gate: on by default (outputs are
+/// bit-identical to the generic multi-token int8 rows kernel; see
+/// `tile_8x1_q6e`), disabled with `BRR_NO_Q6EXACT=1`. Minimum token
+/// count via `BRR_Q6EXACT_MIN_T` (default 64): below that the one-time
+/// repack does not amortize over a single prefill.
+fn q6e_enabled() -> bool {
+    std::env::var_os("BRR_NO_Q6EXACT").is_none()
+}
+
+fn q6e_min_t() -> usize {
+    std::env::var("BRR_Q6EXACT_MIN_T")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64)
 }
 
 /// Large-t fp32-panel GEMM gate: enabled for t >= BRR_F32GEMM_MIN_T
@@ -2031,7 +2238,7 @@ impl Mat {
     pub fn from_f32(rows: usize, cols: usize, data: Vec<f32>) -> Self {
         assert_eq!(rows * cols, data.len());
         hugepage_hint(data.as_ptr() as *const u8, data.len() * 4);
-        Self { rows, cols, data: MatData::F32(data) , panel: std::sync::OnceLock::new(), w8: std::sync::OnceLock::new(), w6: std::sync::OnceLock::new() }
+        Self { rows, cols, data: MatData::F32(data) , panel: std::sync::OnceLock::new(), w8: std::sync::OnceLock::new(), w6: std::sync::OnceLock::new(), q6e: std::sync::OnceLock::new() }
     }
     /// `raw` is native GGUF Q4_K bytes; repacked to the interleaved layout.
     pub fn from_q4k_raw(rows: usize, cols: usize, raw: &[u8]) -> Self {
@@ -2044,13 +2251,13 @@ impl Mat {
         assert_eq!(cols % QK_K, 0);
         assert_eq!(raw.len(), rows * cols / QK_K * Q4_K_BLOCK_BYTES);
         let packed = repack_q4k_nt(raw, nthreads);
-        Self { rows, cols, data: MatData::Q4K(packed) , panel: std::sync::OnceLock::new(), w8: std::sync::OnceLock::new(), w6: std::sync::OnceLock::new() }
+        Self { rows, cols, data: MatData::Q4K(packed) , panel: std::sync::OnceLock::new(), w8: std::sync::OnceLock::new(), w6: std::sync::OnceLock::new(), q6e: std::sync::OnceLock::new() }
     }
     pub fn from_q6k_raw(rows: usize, cols: usize, raw: &[u8]) -> Self {
         assert_eq!(cols % QK_K, 0);
         assert_eq!(raw.len(), rows * cols / QK_K * Q6_K_BLOCK_BYTES);
         let v = AlignedBytes::from_slice(raw);
-        Self { rows, cols, data: MatData::Q6K(v) , panel: std::sync::OnceLock::new(), w8: std::sync::OnceLock::new(), w6: std::sync::OnceLock::new() }
+        Self { rows, cols, data: MatData::Q6K(v) , panel: std::sync::OnceLock::new(), w8: std::sync::OnceLock::new(), w6: std::sync::OnceLock::new(), q6e: std::sync::OnceLock::new() }
     }
     /// Build a Q4_K matrix from an already-packed f32 quantization. Accepts
     /// either an `AlignedBytes` buffer (no copy, hugepage-backed) or a `Vec`
@@ -2059,7 +2266,7 @@ impl Mat {
         assert_eq!(cols % QK_K, 0);
         let packed = packed.into();
         assert_eq!(packed.len(), rows * cols / QK_K * Q4_K_PACKED_BYTES);
-        Self { rows, cols, data: MatData::Q4K(packed) , panel: std::sync::OnceLock::new(), w8: std::sync::OnceLock::new(), w6: std::sync::OnceLock::new() }
+        Self { rows, cols, data: MatData::Q4K(packed) , panel: std::sync::OnceLock::new(), w8: std::sync::OnceLock::new(), w6: std::sync::OnceLock::new(), q6e: std::sync::OnceLock::new() }
     }
 
     fn need32(&self) -> bool {
@@ -2241,6 +2448,39 @@ impl Mat {
                 None => crate::pool::physical_cores().min(8).max(1),
             };
             Some(build_w6(packed, self.rows, self.cols, nt, pool))
+        })
+    }
+
+    /// Lazily-built 8-row repacked Q6_K weights for the bit-exact GEMM.
+    pub fn q6e(&self) -> Option<&W6E> {
+        self.q6e_inner(None).as_ref()
+    }
+
+    fn q6e_with_pool(&self, pool: &Pool) -> Option<&W6E> {
+        self.q6e_inner(Some(pool)).as_ref()
+    }
+
+    fn q6e_inner(&self, pool: Option<&Pool>) -> &Option<W6E> {
+        self.q6e.get_or_init(|| {
+            if std::env::var_os("BRR_NO_PANELS").is_some() || std::env::var_os("BRR_NO_Q6EXACT").is_some() {
+                return None;
+            }
+            let MatData::Q6K(packed) = &self.data else {
+                return None;
+            };
+            if self.rows % 8 != 0 || self.cols % 256 != 0 {
+                return None;
+            }
+            // a (1 B/w) + dsc (0.25 B/w).
+            let bytes = self.rows * self.cols * 5 / 4;
+            if !extra_budget_claim(bytes) {
+                return None;
+            }
+            let nt = match pool {
+                Some(p) => p.threads().min(8).max(1),
+                None => crate::pool::physical_cores().min(8).max(1),
+            };
+            Some(build_w6e(packed, self.rows, self.cols, nt, pool))
         })
     }
 
@@ -2733,6 +2973,33 @@ impl Mat {
                 }
             }
         }
+        // Bit-exact repacked Q6_K GEMM: pre-unpacked 8-row tiles that
+        // replicate the generic multi-token int8 kernel's arithmetic
+        // bit-for-bit (see tile_8x1_q6e). Restricted to the token range
+        // where the baseline dispatch uses that generic kernel (below
+        // the fp32-panel thresholds), so default outputs are unchanged;
+        // at/above those thresholds the panel paths below still apply.
+        // Remainder tokens (t % 4) recurse into the exact small-t paths.
+        if matches!(self.data, MatData::Q6K(_))
+            && has_avx2()
+            && q6e_enabled()
+            && self.q6_exact_eligible(t)
+        {
+            let tq = t & !3;
+            if tq >= q6e_min_t() {
+                if let Some(w6e) = self.q6e_with_pool(pool) {
+                    let cols = self.cols;
+                    let rows = self.rows;
+                    let (y1, y2) = y.split_at_mut(tq * rows);
+                    let xq = XQuant::new_no_actb_par(&x[..tq * cols], tq, cols, false, true, pool);
+                    unsafe { matmul_q6k_exact(pool, w6e, &xq, tq, y1) };
+                    if t > tq {
+                        self.matmul(&x[tq * cols..], t - tq, y2, pool);
+                    }
+                    return;
+                }
+            }
+        }
         // Large-t prefill/verify batches: resident fp32 panel GEMM when
         // built (built lazily on first large-t use; ~4 bytes/weight RAM),
         // else per-call dequantized-panel GEMM.
@@ -2776,6 +3043,23 @@ impl Mat {
         }
     }
 
+    /// Whether the bit-exact repacked Q6_K GEMM applies at token count
+    /// `t`: Q6_K data, AVX2, shape guards for the repack, and `t` in the
+    /// range where the baseline dispatch uses the generic multi-token
+    /// int8 rows kernel (below both fp32-panel thresholds). The huge
+    /// LM-head-sized mats are excluded (repack would not amortize).
+    fn q6_exact_eligible(&self, t: usize) -> bool {
+        matches!(self.data, MatData::Q6K(_))
+            && has_avx2()
+            && q6e_enabled()
+            && t >= q6e_min_t()
+            && t < self.panel_min_t()
+            && !f32_gemm_enabled(t, true)
+            && self.rows % 8 == 0
+            && self.cols % 256 == 0
+            && self.rows * self.cols <= (64 << 20)
+    }
+
     /// Whether `matmul` will dispatch to one of its own fast paths (Q4_K
     /// 8x8 GEMM, Q6_K W6 GEMM, resident fp32 panel, or f32 panel) instead
     /// of the generic multi-token int8 rows. Used by `matmul_many` to keep
@@ -2801,6 +3085,11 @@ impl Mat {
                 }
             }
             MatData::Q6K(_) => {
+                // Bit-exact repack: delegate to matmul()'s own dispatch
+                // (same quantized activations, bit-identical outputs).
+                if self.q6_exact_eligible(t) && !w6_enabled() {
+                    return true;
+                }
                 let tq = t & !3;
                 if w6_enabled()
                     && std::env::var_os("BRR_NO_PANELS").is_none()
@@ -5822,6 +6111,76 @@ mod tests {
                 }
             }
             assert!(maxdiff <= 1e-3 + 1e-4 * maxref, "w6 t={t} maxdiff {maxdiff} vs maxref {maxref}");
+        }
+    }
+
+    #[test]
+    fn q6_exact_matches_generic_bits() {
+        if !has_avx2() {
+            return;
+        }
+        let mut s = 0x51ab3d9u64;
+        let rows = 32usize;
+        let cols = 512usize;
+        let nblk = cols / QK_K;
+        // Random scale bytes too (not just d), to exercise dsc products.
+        let mut raw = vec![0u8; rows * nblk * Q6_K_BLOCK_BYTES];
+        for b in raw.iter_mut() {
+            *b = (lcg(&mut s) & 0xff) as u8;
+        }
+        for blk in 0..rows * nblk {
+            raw[blk * Q6_K_BLOCK_BYTES + 208..blk * Q6_K_BLOCK_BYTES + 210].copy_from_slice(&0x3800u16.to_le_bytes());
+            // Keep scale bytes finite/moderate like real checkpoints.
+            for g in 0..16 {
+                raw[blk * Q6_K_BLOCK_BYTES + 192 + g] = ((lcg(&mut s) % 41) as i32 - 20) as u8;
+            }
+        }
+        let mat = Mat::from_q6k_raw(rows, cols, &raw);
+        let pool = Pool::new(4);
+        let w6e = mat.q6e().expect("bit-exact Q6 repack available");
+        for &t in &[4usize, 8, 12, 16, 20] {
+            let mut x = vec![0f32; t * cols];
+            for v in x.iter_mut() {
+                *v = ((lcg(&mut s) as f32) / (1u64 << 31) as f32) * 2.0 - 1.0;
+            }
+            let mut y = vec![0f32; t * rows];
+            let xq = XQuant::new_no_actb_par(&x, t, cols, false, true, &pool);
+            unsafe { matmul_q6k_exact(&pool, w6e, &xq, t, &mut y) };
+            // Reference: generic multi-token kernel tiling (8t tiles plus
+            // exact-size nt tails), same XQuant instance.
+            let stride = nblk * Q6_K_BLOCK_BYTES;
+            let mut want = vec![0f32; t * rows];
+            let mut t0 = 0usize;
+            while t0 < t {
+                let rem = (t - t0).min(8);
+                for r in 0..rows {
+                    let row = &raw[r * stride..(r + 1) * stride];
+                    let mut out = [0f32; 8];
+                    unsafe {
+                        match rem {
+                            8 => avx2::dot_q6k_row_q8_8t(row, &xq, t0, &mut out),
+                            4 => avx2::dot_q6k_row_q8_nt::<4>(row, &xq, t0, &mut out),
+                            n => {
+                                for k in 0..n {
+                                    out[k] = dot_q6k_row_q8(row, &xq, t0 + k);
+                                }
+                            }
+                        }
+                    }
+                    for k in 0..rem {
+                        want[(t0 + k) * rows + r] = out[k];
+                    }
+                }
+                t0 += rem;
+            }
+            for i in 0..t * rows {
+                assert_eq!(
+                    y[i].to_bits(),
+                    want[i].to_bits(),
+                    "q6_exact bits t={t} i={i} got {} want {}",
+                    y[i], want[i]
+                );
+            }
         }
     }
 
