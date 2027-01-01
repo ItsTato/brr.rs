@@ -2433,8 +2433,7 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
         tx.send(req).map_err(|_| "server shutting down".to_string())?;
         Ok(rrx)
     };
-    let run_gen = |prompt: String, chat_rendered: bool, prm: &GenParams, images: Vec<VisionImage>, thinking: bool| -> Result<(String, String, usize, usize, String), String> {
-        let rrx = submit(prompt, chat_rendered, prm, images, false, thinking)?;
+    let collect_gen = |rrx: std::sync::mpsc::Receiver<Result<ServeEvent, String>>, prm: &GenParams| -> Result<(String, String, usize, usize, String), String> {
         let (mut text, reasoning, ntok, prompt_ntok, mut finish) = match rrx.recv() {
             Ok(Ok(ServeEvent::Done { text, reasoning, completion_tokens, prompt_tokens, finish })) => (text, reasoning, completion_tokens, prompt_tokens, finish),
             Ok(Ok(ServeEvent::Token(..))) => return Err("unexpected token event on non-streaming request".to_string()),
@@ -2454,6 +2453,10 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
             finish = "stop".to_string();
         }
         Ok((text, reasoning, ntok, prompt_ntok, finish))
+    };
+    let run_gen = |prompt: String, chat_rendered: bool, prm: &GenParams, images: Vec<VisionImage>, thinking: bool| -> Result<(String, String, usize, usize, String), String> {
+        let rrx = submit(prompt, chat_rendered, prm, images, false, thinking)?;
+        collect_gen(rrx, prm)
     };
     let openai_err = |stream: &mut std::net::TcpStream, code: u16, msg: &str, typ: &str| {
         respond(stream, code, &format!("{{\"error\":{{\"message\":\"{}\",\"type\":\"{}\",\"param\":null,\"code\":null}}}}", jesc(msg), typ));
@@ -2633,22 +2636,50 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
             let _ = std::io::Write::flush(&mut stream);
             return;
         }
-        let mut choices: Vec<String> = Vec::new();
-        let mut usage_p = 0usize;
-        let mut usage_c = 0usize;
+        // Submit every choice up front so the scheduler can batch them
+        // (was one blocking round-trip per choice). Per-choice seeds are
+        // derived from the request seed (choice 0 keeps it unchanged) so
+        // sampled multi-choice requests don't return identical duplicates.
+        let mut pending: Vec<(std::sync::mpsc::Receiver<Result<ServeEvent, String>>, GenParams)> = Vec::new();
+        let mut choice_idx = 0usize;
         for prompt in &prompts {
             for _ in 0..n_choices {
-                match run_gen(prompt.clone(), false, &prm, Vec::new(), false) {
-                    Ok((text, _reasoning, ntok, pntok, finish)) => {
-                        usage_p += pntok;
-                        usage_c += ntok;
-                        let idx = choices.len();
-                        choices.push(format!("{{\"text\":\"{}\",\"index\":{idx},\"finish_reason\":\"{finish}\"}}", jesc(&text)));
-                    }
+                let prm_i = GenParams {
+                    max_tokens: prm.max_tokens,
+                    temperature: prm.temperature,
+                    top_k: prm.top_k,
+                    top_p: prm.top_p,
+                    min_p: prm.min_p,
+                    repeat_penalty: prm.repeat_penalty,
+                    presence_penalty: prm.presence_penalty,
+                    frequency_penalty: prm.frequency_penalty,
+                    seed: prm.seed ^ (choice_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                    stops: prm.stops.clone(),
+                };
+                choice_idx += 1;
+                match submit(prompt.clone(), false, &prm_i, Vec::new(), false, false) {
+                    Ok(rx) => pending.push((rx, prm_i)),
                     Err(e) => {
                         openai_err(&mut stream, 500, &e, "server_error");
                         return;
                     }
+                }
+            }
+        }
+        let mut choices: Vec<String> = Vec::new();
+        let mut usage_p = 0usize;
+        let mut usage_c = 0usize;
+        for (rx, prm_i) in pending {
+            match collect_gen(rx, &prm_i) {
+                Ok((text, _reasoning, ntok, pntok, finish)) => {
+                    usage_p += pntok;
+                    usage_c += ntok;
+                    let idx = choices.len();
+                    choices.push(format!("{{\"text\":\"{}\",\"index\":{idx},\"finish_reason\":\"{finish}\"}}", jesc(&text)));
+                }
+                Err(e) => {
+                    openai_err(&mut stream, 500, &e, "server_error");
+                    return;
                 }
             }
         }
