@@ -761,7 +761,7 @@ impl Model {
         // dequantized, requantized into its output slice, and the block
         // range is split across logical threads (this latency-bound phase
         // measured ~20% faster with 8 logical threads than 4).
-        let head_q4 = std::env::var("BRR_HEAD_FP").is_err();
+        let head_q4 = !crate::kernels::env_on("BRR_HEAD_FP");
         let token_embd = if head_q4 {
             let info = g.tensor_info("token_embd.weight")?;
             let direct = info.ggml_type == GGML_TYPE_Q6_K
@@ -932,7 +932,7 @@ impl Model {
         // memory/page-fault-bound; run them concurrently so the requantization
         // fills memory stalls instead of adding its wall time on top of the
         // layer loads (measured ~15% faster weight-load compute phase).
-        let overlap = std::env::var_os("BRR_NO_OVERLAP").is_none();
+        let overlap = !crate::kernels::env_on("BRR_NO_OVERLAP");
         // Layer-worker count: with the concurrent head requantization
         // (all logical threads) running, half the physical cores measured
         // fastest for the layer repack streams (2 workers on this 4-core
@@ -942,7 +942,7 @@ impl Model {
         // single-threaded Q6_K copy), all physical cores are used (capped
         // at 8, as before). `BRR_LOAD_LAYERS_N` overrides in all cases.
         let phys = crate::pool::physical_cores().min(8).max(1);
-        let head_requant = std::env::var_os("BRR_HEAD_FP").is_none();
+        let head_requant = !crate::kernels::env_on("BRR_HEAD_FP");
         let layer_workers = if overlap && head_requant { (phys / 2).max(1) } else { phys };
         let (token_embd, layers) = if overlap {
             std::thread::scope(|scope| -> Result<(Mat, Vec<Layer>), String> {
