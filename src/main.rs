@@ -1868,7 +1868,7 @@ fn decode_image_payload(s: &str) -> Result<Vec<u8>, String> {
 }
 
 fn payload_to_vision_image(bytes: &[u8]) -> Result<VisionImage, String> {
-    let img = RgbImage::load_bytes(bytes).map_err(|e| format!("image decode: {e}"))?;
+    let img = RgbImage::load_bytes_with_fallback(bytes).map_err(|e| format!("image decode: {e}"))?;
     let proc = image::preprocess_image(&img).map_err(|e| format!("image preprocess: {e}"))?;
     Ok(VisionImage { grid_h: proc.grid_h, grid_w: proc.grid_w, patches: proc.pixel_values })
 }

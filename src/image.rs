@@ -54,13 +54,16 @@
 //!   reference processor for PIL inputs. (HF's tensor path instead composites RGBA over white.)
 //! * 16-bit PNG samples are reduced to 8 bits by taking the high byte.
 //! * PNG `tRNS` transparency is ignored (alpha is dropped anyway).
-//! * External-fallback decoding (`load_with_fallback`) invokes `magick` / `convert`
+//! * External-fallback decoding (`load_with_fallback` for files,
+//!   `load_bytes_with_fallback` for in-memory payloads) invokes `magick` / `convert`
 //!   (ImageMagick) as a subprocess writing `ppm:-` to stdout when native decoding fails.
 
 use std::ffi::OsString;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Vision patch size (pixels).
 pub const PATCH_SIZE: usize = 16;
@@ -146,23 +149,51 @@ impl RgbImage {
     pub fn load_with_fallback(path: &Path) -> Result<Self, String> {
         match Self::load(path) {
             Ok(img) => Ok(img),
-            Err(native_err) => {
-                let mut failures: Vec<String> = Vec::new();
-                for program in ["magick", "convert"] {
-                    match run_convert_to_ppm(program, path) {
-                        Ok(Some(ppm)) => match decode_ppm(&ppm) {
-                            Ok(img) => return Ok(img),
-                            Err(e) => failures.push(format!("{program}: invalid PPM output: {e}")),
-                        },
-                        Ok(None) => failures.push(format!("{program}: not found in PATH")),
-                        Err(e) => failures.push(format!("{program}: {e}")),
-                    }
-                }
-                Err(format!(
+            Err(native_err) => match decode_via_converters(path) {
+                Ok(img) => Ok(img),
+                Err(failures) => Err(format!(
                     "failed to decode image `{}`: native decoder: {native_err}; external fallback: {}",
                     path.display(),
                     failures.join("; ")
-                ))
+                )),
+            },
+        }
+    }
+
+    /// Decodes an in-memory image natively (see [`RgbImage::load_bytes`]), falling back to
+    /// ImageMagick (`magick`, then `convert`) when the native decoders fail. The bytes are
+    /// written to a uniquely-named temporary file (no extension: the converter sniffs the
+    /// contents), converted to a PPM on stdout, and the temporary file is always removed.
+    /// Useful for JPEG/WebP/GIF/etc. payloads received over the API, where there is no path.
+    pub fn load_bytes_with_fallback(bytes: &[u8]) -> Result<Self, String> {
+        match Self::load_bytes(bytes) {
+            Ok(img) => Ok(img),
+            Err(native_err) => {
+                let temp = TempImageFile::new(bytes).map_err(|e| {
+                    format!("failed to decode image: native decoder: {native_err}; external fallback: failed to write temporary file: {e}")
+                })?;
+                // `temp` removes its file on drop, including on the error paths below.
+                match decode_via_converters(temp.path()) {
+                    Ok(img) => Ok(img),
+                    Err(failures) => {
+                        // The converter's stderr may quote the temp path; never leak it.
+                        let path_str = temp.path().to_string_lossy();
+                        let failures: Vec<String> = failures
+                            .into_iter()
+                            .map(|f| f.replace(path_str.as_ref(), "<temp image>"))
+                            .collect();
+                        if !failures.is_empty() && failures.iter().all(|f| f.ends_with(": not found in PATH")) {
+                            Err(format!(
+                                "failed to decode image: native decoder: {native_err}; external fallback failed: no converter (magick/convert) was found in PATH (install ImageMagick or add `magick`/`convert` to PATH to decode JPEG/WebP/GIF/etc. payloads)"
+                            ))
+                        } else {
+                            Err(format!(
+                                "failed to decode image: native decoder: {native_err}; external fallback: {}",
+                                failures.join("; ")
+                            ))
+                        }
+                    }
+                }
             }
         }
     }
@@ -216,6 +247,71 @@ impl RgbImage {
         out.extend_from_slice(header.as_bytes());
         out.extend_from_slice(&self.rgb);
         out
+    }
+}
+
+/// Tries `magick`, then `convert`, converting `path` to a PPM on stdout and decoding it.
+/// On failure returns one failure string per converter tried.
+fn decode_via_converters(path: &Path) -> Result<RgbImage, Vec<String>> {
+    let mut failures: Vec<String> = Vec::new();
+    for program in ["magick", "convert"] {
+        match run_convert_to_ppm(program, path) {
+            Ok(Some(ppm)) => match decode_ppm(&ppm) {
+                Ok(img) => return Ok(img),
+                Err(e) => failures.push(format!("{program}: invalid PPM output: {e}")),
+            },
+            Ok(None) => failures.push(format!("{program}: not found in PATH")),
+            Err(e) => failures.push(format!("{program}: {e}")),
+        }
+    }
+    Err(failures)
+}
+
+/// Counter making [`TempImageFile`] names unique within a process even when the
+/// system-time component is identical across calls.
+static TEMP_IMAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A uniquely-named temp file holding in-memory image bytes for the external converter.
+/// Removed on drop, so every exit path cleans up.
+struct TempImageFile {
+    path: PathBuf,
+}
+
+impl TempImageFile {
+    fn new(bytes: &[u8]) -> Result<Self, String> {
+        use std::io::Write;
+        let mut last_err: Option<std::io::Error> = None;
+        for _ in 0..100 {
+            let counter = TEMP_IMAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let name = format!("brr-image-{}-{nanos}-{counter}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    if let Err(e) = file.write_all(bytes) {
+                        let _ = fs::remove_file(&path);
+                        return Err(e.to_string());
+                    }
+                    return Ok(Self { path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err(last_err.map(|e| e.to_string()).unwrap_or_else(|| "could not create a unique temp file".to_string()))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempImageFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -2083,6 +2179,86 @@ mod tests {
         assert!(RgbImage::load_bytes(b"P6\n2 2\n70000\n").is_err());
         assert!(RgbImage::load_bytes(b"P5\n2 2\n255\nabcd").is_err()); // PGM unsupported
         assert!(RgbImage::load_bytes(b"P3\n1 1\n255\n256 0 0").is_err()); // sample > maxval
+    }
+
+    // ---------------------------------------------------------- external fallback (bytes)
+
+    /// Locates `validation/images/<name>` relative to CARGO_MANIFEST_DIR (as the
+    /// tokenizer tests do), falling back to the test working directory.
+    fn validation_image_fixture(name: &str) -> Option<std::path::PathBuf> {
+        let mut candidates = Vec::new();
+        if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
+            candidates.push(std::path::PathBuf::from(manifest).join("validation/images").join(name));
+        }
+        candidates.push(std::path::PathBuf::from("validation/images").join(name));
+        candidates.into_iter().find(|p| p.is_file())
+    }
+
+    /// Whether an executable `magick` or `convert` is present in PATH.
+    fn converter_in_path() -> bool {
+        let Some(path_var) = std::env::var_os("PATH") else { return false };
+        for dir in std::env::split_paths(&path_var) {
+            for name in ["magick", "convert"] {
+                let p = dir.join(name);
+                let Ok(meta) = fs::metadata(&p) else { continue };
+                if !meta.is_file() {
+                    continue;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if meta.permissions().mode() & 0o111 == 0 {
+                        continue;
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn load_bytes_with_fallback_png_native() {
+        // Native path unchanged: PNG bytes decode without any converter.
+        let img = RgbImage::load_bytes_with_fallback(&hex(PNG_PILLOW_1X1)).unwrap();
+        assert_eq!((img.width, img.height), (1, 1));
+        assert_eq!(img.rgb, vec![13, 200, 77]);
+        if let Some(path) = validation_image_fixture("shapes.png") {
+            let bytes = fs::read(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            let img = RgbImage::load_bytes_with_fallback(&bytes).unwrap();
+            assert_eq!((img.width, img.height), (512, 384));
+            assert_eq!(img.rgb.len(), 512 * 384 * 3);
+        } else {
+            eprintln!("skipping shapes.png native-path check: fixture not found relative to CARGO_MANIFEST_DIR");
+        }
+    }
+
+    #[test]
+    fn load_bytes_with_fallback_jpeg_fixture() {
+        let Some(path) = validation_image_fixture("cat_couch.jpg") else {
+            eprintln!("skipping JPEG fallback test: validation/images/cat_couch.jpg not found relative to CARGO_MANIFEST_DIR");
+            return;
+        };
+        let bytes = fs::read(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        // Precondition: the native decoders alone reject JPEG, so success must come via the fallback.
+        assert!(RgbImage::load_bytes(&bytes).is_err());
+        match RgbImage::load_bytes_with_fallback(&bytes) {
+            Ok(img) => {
+                assert!(converter_in_path(), "JPEG decoded without a converter in PATH?");
+                assert_eq!((img.width, img.height), (640, 480));
+                assert_eq!(img.rgb.len(), 640 * 480 * 3);
+            }
+            Err(e) => {
+                assert!(!converter_in_path(), "JPEG fallback failed even though a converter is in PATH: {e}");
+                assert!(e.contains("failed to decode image"), "error must say decoding failed, got: {e}");
+                assert!(
+                    e.contains("no converter (magick/convert) was found in PATH"),
+                    "error must clearly report the missing converter, got: {e}"
+                );
+                assert!(!e.contains("brr-image-"), "error must not leak the temp path, got: {e}");
+                eprintln!("skipping JPEG success check: no magick/convert in PATH ({e})");
+            }
+        }
     }
 
     // ------------------------------------------------------------------ BMP
