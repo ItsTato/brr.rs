@@ -55,6 +55,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use crate::pool::Pool;
 use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------------------
@@ -1319,16 +1320,16 @@ fn attn_forward(
         }
     } else {
         let run_head = &run_head;
-        std::thread::scope(|s| {
-            for tid in 0..nt {
-                s.spawn(move || {
-                    let mut scores = vec![0f32; 8 * n];
-                    let mut head = tid;
-                    while head < N_HEADS {
-                        run_head(head, &mut scores);
-                        head += nt;
-                    }
-                });
+        let pool = vision_pool(threads);
+        pool.run(|tid| {
+            if tid >= nt {
+                return;
+            }
+            let mut scores = vec![0f32; 8 * n];
+            let mut head = tid;
+            while head < N_HEADS {
+                run_head(head, &mut scores);
+                head += nt;
             }
         });
     }
@@ -1772,6 +1773,30 @@ fn add_inplace(a: &mut [f32], b: &[f32], threads: usize) {
 }
 
 /// Run `f(0..count)` across `threads` scoped threads (contiguous index ranges).
+/// Persistent worker pool for vision parallel regions, cached per
+/// calling thread and keyed by requested thread count. Replaces
+/// per-region `thread::scope` spawns (dozens per encode) with fork-join
+/// on already-spawned workers; partition math at every call site is
+/// unchanged, so results are bit-identical.
+fn vision_pool(threads: usize) -> Arc<Pool> {
+    thread_local! {
+        static VISION_POOL: std::cell::RefCell<Option<(usize, Arc<Pool>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let threads = threads.max(1);
+    VISION_POOL.with(|p| {
+        let mut p = p.borrow_mut();
+        match &*p {
+            Some((n, pool)) if *n == threads => Arc::clone(pool),
+            _ => {
+                let pool = Arc::new(Pool::new(threads));
+                *p = Some((threads, Arc::clone(&pool)));
+                pool
+            }
+        }
+    })
+}
+
 fn par_for<F: Fn(usize) + Sync>(count: usize, threads: usize, f: F) {
     if count == 0 {
         return;
@@ -1784,15 +1809,15 @@ fn par_for<F: Fn(usize) + Sync>(count: usize, threads: usize, f: F) {
         return;
     }
     let f = &f;
-    std::thread::scope(|s| {
-        for tid in 0..nt {
-            let start = count * tid / nt;
-            let end = count * (tid + 1) / nt;
-            s.spawn(move || {
-                for i in start..end {
-                    f(i);
-                }
-            });
+    let pool = vision_pool(threads);
+    pool.run(|tid| {
+        if tid >= nt {
+            return;
+        }
+        let start = count * tid / nt;
+        let end = count * (tid + 1) / nt;
+        for i in start..end {
+            f(i);
         }
     });
 }
@@ -2437,10 +2462,10 @@ fn gemm_gate_up_silu_avx2(
     if nt == 1 {
         run(0);
     } else {
-        let run = &run;
-        std::thread::scope(|s| {
-            for tid in 0..nt {
-                s.spawn(move || run(tid));
+        let pool = vision_pool(threads);
+        pool.run(|tid| {
+            if tid < nt {
+                run(tid);
             }
         });
     }
@@ -2657,10 +2682,10 @@ fn gemm_cpu(x: &[f32], m: usize, k: usize, wp: &[f32], n: usize, y: &mut [f32], 
     if nt == 1 {
         run(0);
     } else {
-        let run = &run;
-        std::thread::scope(|s| {
-            for tid in 0..nt {
-                s.spawn(move || run(tid));
+        let pool = vision_pool(threads);
+        pool.run(|tid| {
+            if tid < nt {
+                run(tid);
             }
         });
     }
@@ -2844,10 +2869,10 @@ fn gemm_bias_cpu(x: &[f32], m: usize, k: usize, wp: &[f32], n: usize, y: &mut [f
     if nt == 1 {
         run(0);
     } else {
-        let run = &run;
-        std::thread::scope(|s| {
-            for tid in 0..nt {
-                s.spawn(move || run(tid));
+        let pool = vision_pool(threads);
+        pool.run(|tid| {
+            if tid < nt {
+                run(tid);
             }
         });
     }
