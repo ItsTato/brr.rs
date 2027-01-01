@@ -912,6 +912,12 @@ pub struct Tokenizer {
     /// `(offset, len)` range within `arena`.
     arena: Vec<u8>,
     spans: Vec<(u32, u32)>,
+    /// Decoded bytes per token, packed like `arena` (Normal: GPT-2
+    /// byte-level chars mapped back to raw bytes; Added: literal bytes).
+    /// Built once at load so `decode` copies spans instead of converting
+    /// char-by-char on every call.
+    dec_arena: Vec<u8>,
+    dec_spans: Vec<(u32, u32)>,
     /// Token bytes -> id index (normal and added tokens; unused padding slots
     /// are not included).
     vocab: VocabIndex,
@@ -927,6 +933,14 @@ pub struct Tokenizer {
     byte_to_char: [char; 256],
     /// Single-byte token id for each byte value.
     byte_to_id: [u32; 256],
+}
+
+thread_local! {
+    /// Reusable encode scratch (chars, byte positions, pretoken spans).
+    /// `encode_normal` never re-enters itself (added-token scanning calls
+    /// it sequentially), so one buffer set per thread is safe.
+    static ENC_SCRATCH: std::cell::RefCell<(Vec<char>, Vec<usize>, Vec<(usize, usize)>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
 }
 
 impl Tokenizer {
@@ -1174,10 +1188,35 @@ impl Tokenizer {
             Some(m) => m,
             None => build_merge_table(data, merges_start, merges_count, &vocab, &arena, &spans)?.0,
         };
+        // Predecoded byte arena for fast `decode` (see field docs).
+        let mut dec_arena: Vec<u8> = Vec::with_capacity(arena.len());
+        let mut dec_spans: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
+        for (id, &(off, len)) in spans.iter().enumerate() {
+            let start = dec_arena.len() as u32;
+            let raw = &arena[off as usize..(off + len) as usize];
+            if kinds[id] == TokenKind::Normal {
+                // Token strings were UTF-8 validated at parse time.
+                let s = unsafe { std::str::from_utf8_unchecked(raw) };
+                for ch in s.chars() {
+                    match gpt2_char_to_byte(ch) {
+                        Some(b) => dec_arena.push(b),
+                        None => {
+                            let mut buf = [0u8; 4];
+                            dec_arena.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        }
+                    }
+                }
+            } else {
+                dec_arena.extend_from_slice(raw);
+            }
+            dec_spans.push((start, dec_arena.len() as u32 - start));
+        }
         drop(mapped);
         Ok(Tokenizer {
             arena,
             spans,
+            dec_arena,
+            dec_spans,
             vocab,
             kinds,
             skip_on_decode_special,
@@ -1230,22 +1269,19 @@ impl Tokenizer {
                     if skip_special_tokens && self.skip_on_decode_special[idx] {
                         continue;
                     }
-                    bytes.extend_from_slice(self.token_bytes(idx));
+                    let (o, l) = self.dec_spans[idx];
+                    bytes.extend_from_slice(&self.dec_arena[o as usize..(o + l) as usize]);
                 }
                 TokenKind::Normal => {
-                    for ch in self.token_str(idx).chars() {
-                        match gpt2_char_to_byte(ch) {
-                            Some(b) => bytes.push(b),
-                            None => {
-                                let mut buf = [0u8; 4];
-                                bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                            }
-                        }
-                    }
+                    let (o, l) = self.dec_spans[idx];
+                    bytes.extend_from_slice(&self.dec_arena[o as usize..(o + l) as usize]);
                 }
             }
         }
-        String::from_utf8_lossy(&bytes).into_owned()
+        match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        }
     }
 
     /// Look up a token id by its exact token string (GPT-2 byte-level form for
@@ -1322,19 +1358,27 @@ impl Tokenizer {
         if text.is_empty() {
             return;
         }
-        let mut chars: Vec<char> = Vec::with_capacity(text.len());
-        let mut byte_pos: Vec<usize> = Vec::with_capacity(text.len() + 1);
-        for (b, ch) in text.char_indices() {
-            chars.push(ch);
-            byte_pos.push(b);
-        }
-        byte_pos.push(text.len());
-        let mut spans: Vec<(usize, usize)> = Vec::new();
-        pretokenize(&chars, &mut spans);
-        for (a, b) in spans {
-            let piece = &text[byte_pos[a]..byte_pos[b]];
-            self.bpe(piece, out);
-        }
+        // Reusable per-thread scratch (cleared per call): the char/byte-pos
+        // vectors were fresh allocations on every encode before.
+        ENC_SCRATCH.with(|s| {
+            let mut s = s.borrow_mut();
+            let (chars, byte_pos, spans) = &mut *s;
+            chars.clear();
+            byte_pos.clear();
+            spans.clear();
+            chars.reserve(text.len());
+            byte_pos.reserve(text.len() + 1);
+            for (b, ch) in text.char_indices() {
+                chars.push(ch);
+                byte_pos.push(b);
+            }
+            byte_pos.push(text.len());
+            pretokenize(chars, spans);
+            for &(a, b) in spans.iter() {
+                let piece = &text[byte_pos[a]..byte_pos[b]];
+                self.bpe(piece, out);
+            }
+        });
     }
 
     fn bpe(&self, piece: &str, out: &mut Vec<u32>) {
@@ -1359,6 +1403,35 @@ impl Tokenizer {
             .collect();
         if syms.len() <= 1 {
             out.extend_from_slice(&syms);
+            return;
+        }
+        if syms.len() <= 16 {
+            // Small-n reference merge on a stack buffer: same
+            // lowest-rank/leftmost semantics as the heap path below,
+            // without its four allocations for the common tiny pieces.
+            let mut ids = [0u32; 16];
+            ids[..syms.len()].copy_from_slice(&syms);
+            let mut len = syms.len();
+            loop {
+                let mut best: Option<(u32, usize, u32)> = None;
+                for k in 0..len - 1 {
+                    let key = ((ids[k] as u64) << 32) | ids[k + 1] as u64;
+                    if let Some((rank, merged)) = self.merges.get(key) {
+                        let better = match best {
+                            None => true,
+                            Some((br, _, _)) => rank < br,
+                        };
+                        if better {
+                            best = Some((rank, k, merged));
+                        }
+                    }
+                }
+                let Some((_, k, merged)) = best else { break };
+                ids[k] = merged;
+                ids.copy_within(k + 2..len, k + 1);
+                len -= 1;
+            }
+            out.extend_from_slice(&ids[..len]);
             return;
         }
         // Exact leftmost-lowest-rank one-at-a-time merging (the reference
