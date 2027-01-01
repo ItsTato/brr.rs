@@ -45,6 +45,7 @@ struct Common {
     warmup: usize,
     bench_tokens: Option<usize>,
     seqs: usize,
+    host: String,
     port: usize,
     ignore_eos: bool,
 }
@@ -91,6 +92,7 @@ impl Default for Common {
             warmup: 0,
             bench_tokens: None,
             seqs: 8,
+            host: "127.0.0.1".to_string(),
             port: 8080,
             ignore_eos: false,
         }
@@ -105,7 +107,7 @@ USAGE:
     brr run   --model <gguf> [options]      Chat / raw completion
     brr bench --model <gguf> [options]      Prefill + decode throughput benchmark
     brr bench-batch --model <gguf> [options]  Concurrent-sequence batched decode throughput (--seqs N)
-    brr serve --model <gguf> [options]        HTTP server: POST /completion, GET /health (--port, --seqs)
+    brr serve --model <gguf> [options]        HTTP server: POST /completion, GET /health, OpenAI (/v1/models, /v1/chat/completions, /v1/completions) + Ollama (/api/tags, /api/chat, /api/generate) APIs (--host, --port, --seqs)
     brr info  --model <gguf> [--mmproj <mmproj.gguf>]
 
 COMMON OPTIONS:
@@ -136,6 +138,8 @@ COMMON OPTIONS:
     --json                    Print final result as JSON
     --quiet                   Suppress banner/stats
     --dump-tokens             Print prompt token ids to stderr
+    --host <addr>             Serve bind address (default: 127.0.0.1)
+    --port <n>                Serve port (default: 8080)
 
 BENCH OPTIONS (brr bench):
     --max-tokens <n>          New tokens per run (default 128)
@@ -216,6 +220,7 @@ fn parse_common(args: &[String]) -> Result<Common, String> {
             "--warmup" => c.warmup = val(&mut i)?.parse().map_err(|_| "bad --warmup")?,
             "--tokens" => c.bench_tokens = Some(val(&mut i)?.parse().map_err(|_| "bad --tokens")?),
             "--seqs" => c.seqs = val(&mut i)?.parse().map_err(|_| "bad --seqs")?,
+            "--host" => c.host = val(&mut i)?,
             "--port" => c.port = val(&mut i)?.parse().map_err(|_| "bad --port")?,
             "--ignore-eos" => c.ignore_eos = true,
             "--help" | "-h" => {
@@ -1338,9 +1343,18 @@ struct ServeReq {
     max_tokens: usize,
     temperature: f32,
     top_k: usize,
+    top_p: f32,
+    min_p: f32,
     repeat_penalty: f32,
+    presence_penalty: f32,
+    frequency_penalty: f32,
     seed: u64,
-    reply: std::sync::mpsc::Sender<Result<(String, usize, String), String>>,
+    /// Prompt already carries the chat-template rendering (incl. BOS);
+    /// ingest must not prepend another `<|startoftext|>`.
+    chat_rendered: bool,
+    /// Preprocessed vision inputs (grid + patches) in placeholder order.
+    images: Vec<VisionImage>,
+    reply: std::sync::mpsc::Sender<Result<(String, usize, usize, String), String>>,
 }
 
 struct ActiveMeta {
@@ -1349,7 +1363,8 @@ struct ActiveMeta {
     history: Vec<u32>,
     sampler: Sampler,
     max_tokens: usize,
-    reply: std::sync::mpsc::Sender<Result<(String, usize, String), String>>,
+    prompt_ntok: usize,
+    reply: std::sync::mpsc::Sender<Result<(String, usize, usize, String), String>>,
 }
 
 /// Admission whose prompt is being (or is about to be) prefilled in
@@ -1372,9 +1387,13 @@ struct PendingPrefill {
     max_tokens: usize,
     temperature: f32,
     top_k: usize,
+    top_p: f32,
+    min_p: f32,
     repeat_penalty: f32,
+    presence_penalty: f32,
+    frequency_penalty: f32,
     seed: u64,
-    reply: std::sync::mpsc::Sender<Result<(String, usize, String), String>>,
+    reply: std::sync::mpsc::Sender<Result<(String, usize, usize, String), String>>,
 }
 
 /// Length of the common token prefix of two prompts.
@@ -1445,7 +1464,456 @@ fn json_extract_f64(body: &str, key: &str) -> Option<f64> {
     rest[..end].parse::<f64>().ok()
 }
 
-fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sender<ServeReq>) {
+#[derive(Clone, Debug, PartialEq)]
+enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(kvs) => kvs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            Json::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+    fn as_arr(&self) -> Option<&Vec<Json>> {
+        match self {
+            Json::Arr(a) => Some(a),
+            _ => None,
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(s: &'a str) -> Self {
+        JsonParser { b: s.as_bytes(), i: 0 }
+    }
+    fn ws(&mut self) {
+        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\n' | b'\r') {
+            self.i += 1;
+        }
+    }
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.i).copied()
+    }
+    fn parse(&mut self) -> Option<Json> {
+        let v = self.value()?;
+        self.ws();
+        if self.i == self.b.len() {
+            Some(v)
+        } else {
+            None
+        }
+    }
+    fn lit(&mut self, s: &str) -> Option<()> {
+        if self.b[self.i..].starts_with(s.as_bytes()) {
+            self.i += s.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+    fn value(&mut self) -> Option<Json> {
+        self.ws();
+        match self.peek()? {
+            b'n' => self.lit("null").map(|_| Json::Null),
+            b't' => self.lit("true").map(|_| Json::Bool(true)),
+            b'f' => self.lit("false").map(|_| Json::Bool(false)),
+            b'"' => self.string().map(Json::Str),
+            b'[' => {
+                self.i += 1;
+                let mut arr = Vec::new();
+                self.ws();
+                if self.peek() == Some(b']') {
+                    self.i += 1;
+                    return Some(Json::Arr(arr));
+                }
+                loop {
+                    arr.push(self.value()?);
+                    self.ws();
+                    match self.peek()? {
+                        b',' => self.i += 1,
+                        b']' => {
+                            self.i += 1;
+                            break;
+                        }
+                        _ => return None,
+                    }
+                }
+                Some(Json::Arr(arr))
+            }
+            b'{' => {
+                self.i += 1;
+                let mut obj = Vec::new();
+                self.ws();
+                if self.peek() == Some(b'}') {
+                    self.i += 1;
+                    return Some(Json::Obj(obj));
+                }
+                loop {
+                    self.ws();
+                    let k = self.string()?;
+                    self.ws();
+                    if self.peek() != Some(b':') {
+                        return None;
+                    }
+                    self.i += 1;
+                    let v = self.value()?;
+                    obj.push((k, v));
+                    self.ws();
+                    match self.peek()? {
+                        b',' => self.i += 1,
+                        b'}' => {
+                            self.i += 1;
+                            break;
+                        }
+                        _ => return None,
+                    }
+                }
+                Some(Json::Obj(obj))
+            }
+            b'-' | b'0'..=b'9' => {
+                let st = self.i;
+                while self.i < self.b.len() && matches!(self.b[self.i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+                    self.i += 1;
+                }
+                std::str::from_utf8(&self.b[st..self.i]).ok()?.parse::<f64>().ok().map(Json::Num)
+            }
+            _ => None,
+        }
+    }
+    fn hex4(&mut self) -> Option<u32> {
+        let h = std::str::from_utf8(self.b.get(self.i..self.i + 4)?).ok()?;
+        self.i += 4;
+        u32::from_str_radix(h, 16).ok()
+    }
+    fn string(&mut self) -> Option<String> {
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        self.i += 1;
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let c = *self.b.get(self.i)?;
+            self.i += 1;
+            match c {
+                b'"' => break,
+                b'\\' => {
+                    let e = *self.b.get(self.i)?;
+                    self.i += 1;
+                    match e {
+                        b'"' => out.push(b'"'),
+                        b'\\' => out.push(b'\\'),
+                        b'/' => out.push(b'/'),
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
+                        b'b' => out.push(8),
+                        b'f' => out.push(12),
+                        b'u' => {
+                            let mut cp = self.hex4()?;
+                            if (0xD800..0xDC00).contains(&cp)
+                                && self.b.get(self.i) == Some(&b'\\')
+                                && self.b.get(self.i + 1) == Some(&b'u')
+                            {
+                                self.i += 2;
+                                let lo = self.hex4()?;
+                                if (0xDC00..0xE000).contains(&lo) {
+                                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                }
+                            }
+                            let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => out.push(c),
+            }
+        }
+        Some(String::from_utf8_lossy(&out).into_owned())
+    }
+}
+
+fn json_parse(s: &str) -> Option<Json> {
+    JsonParser::new(s).parse()
+}
+
+/// Static model metadata for the OpenAI/Ollama compatibility endpoints.
+struct ServeApiInfo {
+    model_id: String,
+    model_path: String,
+    size_bytes: u64,
+    modified_unix: i64,
+    quant: String,
+    has_vision: bool,
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn rfc3339(unix_secs: i64) -> String {
+    let days = unix_secs.div_euclid(86400);
+    let secs = unix_secs.rem_euclid(86400);
+    let (hh, mm, ss) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""), 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Sampling parameters shared by all serve endpoints.
+struct GenParams {
+    max_tokens: usize,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    min_p: f32,
+    repeat_penalty: f32,
+    presence_penalty: f32,
+    frequency_penalty: f32,
+    seed: u64,
+    stops: Vec<String>,
+}
+
+/// Extract generation params from a request object (top-level fields, or
+/// Ollama-style nested `options`). Absent fields default to the model-card
+/// sampler (temp 0.1, top-k 50) except repeat penalty (1.1 Ollama-style,
+/// 1.0 OpenAI-style) and max tokens (128, capped at 8192).
+fn gen_params_from(v: &Json, ollama: bool) -> GenParams {
+    let opt = v.get("options");
+    let num = |keys: &[&str]| -> Option<f64> {
+        for k in keys {
+            if let Some(x) = v.get(k).and_then(|x| x.as_f64()) {
+                return Some(x);
+            }
+        }
+        if let Some(o) = opt {
+            for k in keys {
+                if let Some(x) = o.get(k).and_then(|x| x.as_f64()) {
+                    return Some(x);
+                }
+            }
+        }
+        None
+    };
+    let stops_of = |src: Option<&Json>| -> Vec<String> {
+        match src.and_then(|x| x.get("stop")) {
+            Some(Json::Str(s)) => vec![s.clone()],
+            Some(Json::Arr(a)) => a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect(),
+            _ => Vec::new(),
+        }
+    };
+    let mut stops = stops_of(Some(v));
+    if stops.is_empty() {
+        stops = stops_of(opt);
+    }
+    GenParams {
+        max_tokens: num(&["max_completion_tokens", "max_tokens", "num_predict"])
+            .map(|x| (x.max(1.0) as usize).min(8192))
+            .unwrap_or(128),
+        temperature: num(&["temperature"]).map(|x| x.max(0.0) as f32).unwrap_or(0.1),
+        top_k: num(&["top_k"]).map(|x| x.max(0.0) as usize).unwrap_or(50),
+        top_p: num(&["top_p"]).map(|x| (x.clamp(0.0, 1.0)) as f32).unwrap_or(1.0),
+        min_p: num(&["min_p"]).map(|x| x.max(0.0) as f32).unwrap_or(0.0),
+        repeat_penalty: num(&["repeat_penalty"]).map(|x| x.max(0.01) as f32).unwrap_or(if ollama { 1.1 } else { 1.0 }),
+        presence_penalty: num(&["presence_penalty"]).unwrap_or(0.0) as f32,
+        frequency_penalty: num(&["frequency_penalty"]).unwrap_or(0.0) as f32,
+        seed: num(&["seed"]).map(|x| x.max(0.0) as u64).unwrap_or(0),
+        stops,
+    }
+}
+
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut vals: Vec<u8> = Vec::with_capacity(s.len());
+    for &c in s.as_bytes() {
+        if c == b'=' {
+            break;
+        }
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        vals.push(val(c)?);
+    }
+    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
+    for ch in vals.chunks(4) {
+        match ch.len() {
+            4 => {
+                let n = ((ch[0] as u32) << 18) | ((ch[1] as u32) << 12) | ((ch[2] as u32) << 6) | ch[3] as u32;
+                out.extend_from_slice(&[(n >> 16) as u8, (n >> 8) as u8, n as u8]);
+            }
+            3 => {
+                let n = ((ch[0] as u32) << 18) | ((ch[1] as u32) << 12) | ((ch[2] as u32) << 6);
+                out.extend_from_slice(&[(n >> 16) as u8, (n >> 8) as u8]);
+            }
+            2 => {
+                let n = ((ch[0] as u32) << 18) | ((ch[1] as u32) << 12);
+                out.push((n >> 16) as u8);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Decode an image payload supplied as a base64 data URL (OpenAI style)
+/// or a raw base64 string (Ollama style).
+fn decode_image_payload(s: &str) -> Result<Vec<u8>, String> {
+    let b64 = if let Some(rest) = s.strip_prefix("data:") {
+        let comma = rest.find(',').ok_or("malformed data URL")?;
+        if !rest[..comma].to_ascii_lowercase().contains("base64") {
+            return Err("only base64 data URLs are supported for images".to_string());
+        }
+        &rest[comma + 1..]
+    } else if s.starts_with("http://") || s.starts_with("https://") {
+        return Err("remote image URLs are not fetched; send base64 data URLs".to_string());
+    } else {
+        s
+    };
+    b64_decode(b64).ok_or_else(|| "invalid base64 image payload".to_string())
+}
+
+fn payload_to_vision_image(bytes: &[u8]) -> Result<VisionImage, String> {
+    let img = RgbImage::load_bytes(bytes).map_err(|e| format!("image decode: {e}"))?;
+    let proc = image::preprocess_image(&img).map_err(|e| format!("image preprocess: {e}"))?;
+    Ok(VisionImage { grid_h: proc.grid_h, grid_w: proc.grid_w, patches: proc.pixel_values })
+}
+
+const IMAGE_SPAN: &str = "<|vision_start|><|image|><|vision_end|>";
+
+/// Extract chat messages from an OpenAI/Ollama `messages` array. Text
+/// content parts are concatenated; image parts (OpenAI `image_url` data
+/// URLs, Ollama `images` base64 arrays) are decoded/preprocessed here and
+/// their `<|image|>` spans inserted in content order (mirroring `run
+/// --image`); the scheduler expands each span to its grid token count and
+/// substitutes vision features at ingest.
+fn extract_chat_messages(v: &Json) -> Result<(Vec<ChatMessage>, Vec<VisionImage>), String> {
+    let arr = v.get("messages").and_then(|x| x.as_arr()).ok_or("missing array field \"messages\"")?;
+    if arr.is_empty() {
+        return Err("messages array is empty".to_string());
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    let mut images: Vec<VisionImage> = Vec::new();
+    for (i, m) in arr.iter().enumerate() {
+        let role_raw = m.get("role").and_then(|x| x.as_str()).unwrap_or("");
+        let role = if role_raw == "developer" { "system" } else { role_raw };
+        let mut content = match m.get("content") {
+            Some(Json::Str(s)) => s.clone(),
+            Some(Json::Arr(parts)) => {
+                let mut text = String::new();
+                for part in parts {
+                    let ptype = part.get("type").and_then(|x| x.as_str()).unwrap_or("text");
+                    match ptype {
+                        "text" | "input_text" => {
+                            if let Some(t) = part.get("text").and_then(|x| x.as_str()) {
+                                text.push_str(t);
+                            }
+                        }
+                        "image_url" | "input_image" | "image" => {
+                            let url = part
+                                .get("image_url")
+                                .and_then(|u| u.get("url"))
+                                .and_then(|x| x.as_str())
+                                .or_else(|| part.get("image_url").and_then(|x| x.as_str()))
+                                .or_else(|| part.get("url").and_then(|x| x.as_str()))
+                                .ok_or_else(|| format!("chat message {i}: image part missing url"))?;
+                            let bytes = decode_image_payload(url).map_err(|e| format!("chat message {i}: {e}"))?;
+                            images.push(payload_to_vision_image(&bytes).map_err(|e| format!("chat message {i}: {e}"))?);
+                            text.push_str(IMAGE_SPAN);
+                        }
+                        _ => {}
+                    }
+                }
+                text
+            }
+            _ => return Err(format!("chat message {i}: missing string/array content")),
+        };
+        if let Some(imgs) = m.get("images").and_then(|x| x.as_arr()) {
+            if !imgs.is_empty() {
+                let mut spans = String::new();
+                for img in imgs {
+                    let s = img.as_str().ok_or_else(|| format!("chat message {i}: images entries must be strings"))?;
+                    let bytes = decode_image_payload(s).map_err(|e| format!("chat message {i}: {e}"))?;
+                    images.push(payload_to_vision_image(&bytes).map_err(|e| format!("chat message {i}: {e}"))?);
+                    spans.push_str(IMAGE_SPAN);
+                }
+                content = format!("{spans}{content}");
+            }
+        }
+        out.push(ChatMessage::new(role, content));
+    }
+    Ok((out, images))
+}
+
+fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sender<ServeReq>, api: std::sync::Arc<ServeApiInfo>) {
     use std::io::{Read, Write};
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(120)));
     let mut buf: Vec<u8> = Vec::new();
@@ -1500,59 +1968,332 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
             _ => "OK",
         };
         let resp = format!(
-            "HTTP/1.1 {code} {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 {code} {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n{}",
+            text.len(),
+            text
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    };
+    let respond_ct = |stream: &mut std::net::TcpStream, code: u16, ctype: &str, text: &str| {
+        let status = match code {
+            200 => "OK",
+            204 => "No Content",
+            400 => "Bad Request",
+            404 => "Not Found",
+            413 => "Payload Too Large",
+            500 => "Internal Server Error",
+            _ => "OK",
+        };
+        let resp = format!(
+            "HTTP/1.1 {code} {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n{}",
             text.len(),
             text
         );
         let _ = stream.write_all(resp.as_bytes());
     };
 
-    if method == "GET" && path.starts_with("/health") {
+    let p = path.split('?').next().unwrap_or("").to_string();
+    if method == "OPTIONS" {
+        let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    // Shared generation plumbing for every endpoint: submit one request
+    // to the batched scheduler, then apply stop-string truncation
+    // (earliest match wins) client-side. Returns (text, completion
+    // tokens, prompt tokens, finish_reason).
+    let run_gen = |prompt: String, chat_rendered: bool, prm: &GenParams, images: Vec<VisionImage>| -> Result<(String, usize, usize, String), String> {
+        let (rtx, rrx) = std::sync::mpsc::channel();
+        let req = ServeReq {
+            prompt,
+            max_tokens: prm.max_tokens,
+            temperature: prm.temperature,
+            top_k: prm.top_k,
+            top_p: prm.top_p,
+            min_p: prm.min_p,
+            repeat_penalty: prm.repeat_penalty,
+            presence_penalty: prm.presence_penalty,
+            frequency_penalty: prm.frequency_penalty,
+            seed: prm.seed,
+            chat_rendered,
+            images,
+            reply: rtx,
+        };
+        tx.send(req).map_err(|_| "server shutting down".to_string())?;
+        let (mut text, ntok, prompt_ntok, mut finish) = rrx.recv().map_err(|_| "server shut down mid-request".to_string())??;
+        let mut cut: Option<usize> = None;
+        for stop in &prm.stops {
+            if !stop.is_empty() {
+                if let Some(idx) = text.find(stop.as_str()) {
+                    cut = Some(cut.map_or(idx, |c: usize| c.min(idx)));
+                }
+            }
+        }
+        if let Some(idx) = cut {
+            text.truncate(idx);
+            finish = "stop".to_string();
+        }
+        Ok((text, ntok, prompt_ntok, finish))
+    };
+    let openai_err = |stream: &mut std::net::TcpStream, code: u16, msg: &str, typ: &str| {
+        respond(stream, code, &format!("{{\"error\":{{\"message\":\"{}\",\"type\":\"{}\",\"param\":null,\"code\":null}}}}", jesc(msg), typ));
+    };
+    let plain_err = |stream: &mut std::net::TcpStream, code: u16, msg: &str| {
+        respond(stream, code, &format!("{{\"error\":\"{}\"}}", jesc(msg)));
+    };
+    let details_json = format!("{{\"parent_model\":\"\",\"format\":\"gguf\",\"family\":\"lfm3\",\"families\":[\"lfm3\"],\"parameter_size\":\"2B\",\"quantization_level\":\"{}\"}}", jesc(&api.quant));
+
+    if method == "GET" && (p == "/health" || p == "/healthz") {
         respond(&mut stream, 200, "{\"status\":\"ok\"}");
         return;
     }
-    if method != "POST" || !path.starts_with("/completion") {
-        respond(&mut stream, 404, "{\"error\":\"not found (use POST /completion or GET /health)\"}");
+    if method == "GET" && p == "/" {
+        respond_ct(&mut stream, 200, "text/plain; charset=utf-8", "brr is running\n");
         return;
     }
-    let prompt = match json_extract_string(&body, "prompt") {
-        Some(p) => p,
-        None => {
-            respond(&mut stream, 400, "{\"error\":\"missing string field \\\"prompt\\\"\"}");
+    // ---- OpenAI-compatible endpoints ----
+    if method == "GET" && p == "/v1/models" {
+        respond(&mut stream, 200, &format!("{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"created\":{},\"owned_by\":\"brr\"}}]}}", jesc(&api.model_id), api.modified_unix));
+        return;
+    }
+    if method == "GET" && p.starts_with("/v1/models/") {
+        let id = pct_decode(p.trim_start_matches("/v1/models/").trim_end_matches('/'));
+        if id == api.model_id {
+            respond(&mut stream, 200, &format!("{{\"id\":\"{}\",\"object\":\"model\",\"created\":{},\"owned_by\":\"brr\"}}", jesc(&api.model_id), api.modified_unix));
+        } else {
+            openai_err(&mut stream, 404, &format!("model '{id}' not found"), "invalid_request_error");
+        }
+        return;
+    }
+    if method == "POST" && p == "/v1/chat/completions" {
+        let v = match json_parse(&body) {
+            Some(v) => v,
+            None => {
+                openai_err(&mut stream, 400, "invalid JSON body", "invalid_request_error");
+                return;
+            }
+        };
+        let (msgs, msg_images) = match extract_chat_messages(&v) {
+            Ok(m) => m,
+            Err(e) => {
+                openai_err(&mut stream, 400, &e, "invalid_request_error");
+                return;
+            }
+        };
+        if !msg_images.is_empty() && !api.has_vision {
+            openai_err(&mut stream, 400, "multimodal input requires the server to be started with --mmproj", "invalid_request_error");
             return;
         }
-    };
-    let max_tokens = json_extract_f64(&body, "max_tokens")
-        .or_else(|| json_extract_f64(&body, "n_predict"))
-        .map(|v| (v.max(1.0) as usize).min(8192))
-        .unwrap_or(128);
-    let temperature = json_extract_f64(&body, "temperature").unwrap_or(0.0) as f32;
-    let top_k = json_extract_f64(&body, "top_k").map(|v| v.max(0.0) as usize).unwrap_or(0);
-    let repeat_penalty = json_extract_f64(&body, "repeat_penalty").unwrap_or(1.0) as f32;
-    let seed = json_extract_f64(&body, "seed").map(|v| v.max(0.0) as u64).unwrap_or(0);
-    let (rtx, rrx) = std::sync::mpsc::channel();
-    let req = ServeReq { prompt, max_tokens, temperature, top_k, repeat_penalty, seed, reply: rtx };
-    if tx.send(req).is_err() {
-        respond(&mut stream, 500, "{\"error\":\"server shutting down\"}");
+        let opts = ChatOptions { add_generation_prompt: true, enable_thinking: false, preserve_thinking: false };
+        let rendered = match chat::render_chat(&msgs, &opts) {
+            Ok(r) => r,
+            Err(e) => {
+                openai_err(&mut stream, 400, &e, "invalid_request_error");
+                return;
+            }
+        };
+        let prm = gen_params_from(&v, false);
+        let stream_flag = v.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
+        match run_gen(rendered, true, &prm, msg_images) {
+            Ok((text, ntok, pntok, finish)) => {
+                let now = unix_now();
+                let cid = format!("chatcmpl-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+                if stream_flag {
+                    // Single-chunk SSE shim (see README): one delta with the
+                    // full text, one finish chunk, then [DONE].
+                    let c1 = format!("{{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":null}}]}}", jesc(&api.model_id), jesc(&text));
+                    let c2 = format!("{{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish}\"}}]}}", jesc(&api.model_id));
+                    respond_ct(&mut stream, 200, "text/event-stream", &format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n"));
+                } else {
+                    respond(&mut stream, 200, &format!("{{\"id\":\"{cid}\",\"object\":\"chat.completion\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"{finish}\"}}],\"usage\":{{\"prompt_tokens\":{pntok},\"completion_tokens\":{ntok},\"total_tokens\":{}}}}}", jesc(&api.model_id), jesc(&text), pntok + ntok));
+                }
+            }
+            Err(e) => openai_err(&mut stream, 500, &e, "server_error"),
+        }
         return;
     }
-    match rrx.recv() {
-        Ok(Ok((text, ntok, finish))) => {
-            let resp = format!(
-                "{{\"content\":\"{}\",\"tokens_predicted\":{},\"finish_reason\":\"{}\"}}",
-                jesc(&text),
-                ntok,
-                finish
-            );
-            respond(&mut stream, 200, &resp);
+    if method == "POST" && p == "/v1/completions" {
+        let v = match json_parse(&body) {
+            Some(v) => v,
+            None => {
+                openai_err(&mut stream, 400, "invalid JSON body", "invalid_request_error");
+                return;
+            }
+        };
+        let prompts: Vec<String> = match v.get("prompt") {
+            Some(Json::Str(s)) => vec![s.clone()],
+            Some(Json::Arr(a)) => a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect(),
+            _ => {
+                openai_err(&mut stream, 400, "missing string field \"prompt\"", "invalid_request_error");
+                return;
+            }
+        };
+        if prompts.is_empty() || prompts.len() > 16 {
+            openai_err(&mut stream, 400, "prompt array must contain 1..16 prompts", "invalid_request_error");
+            return;
         }
-        Ok(Err(e)) => {
-            let resp = format!("{{\"error\":\"{}\"}}", jesc(&e));
-            respond(&mut stream, 500, &resp);
+        let n_choices = v.get("n").and_then(|x| x.as_f64()).map(|x| (x as usize).clamp(1, 4)).unwrap_or(1);
+        let prm = gen_params_from(&v, false);
+        let stream_flag = v.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
+        let now = unix_now();
+        let cid = format!("cmpl-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        let mut choices: Vec<String> = Vec::new();
+        let mut usage_p = 0usize;
+        let mut usage_c = 0usize;
+        let mut chunks = String::new();
+        for prompt in &prompts {
+            for _ in 0..n_choices {
+                match run_gen(prompt.clone(), false, &prm, Vec::new()) {
+                    Ok((text, ntok, pntok, finish)) => {
+                        usage_p += pntok;
+                        usage_c += ntok;
+                        let idx = choices.len();
+                        choices.push(format!("{{\"text\":\"{}\",\"index\":{idx},\"finish_reason\":\"{finish}\"}}", jesc(&text)));
+                        if stream_flag {
+                            chunks.push_str(&format!("data: {{\"id\":\"{cid}\",\"object\":\"text_completion\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"text\":\"{}\",\"index\":{idx},\"finish_reason\":\"{finish}\"}}]}}\n\n", jesc(&api.model_id), jesc(&text)));
+                        }
+                    }
+                    Err(e) => {
+                        openai_err(&mut stream, 500, &e, "server_error");
+                        return;
+                    }
+                }
+            }
         }
-        Err(_) => {
-            let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        if stream_flag {
+            chunks.push_str("data: [DONE]\n\n");
+            respond_ct(&mut stream, 200, "text/event-stream", &chunks);
+        } else {
+            respond(&mut stream, 200, &format!("{{\"id\":\"{cid}\",\"object\":\"text_completion\",\"created\":{now},\"model\":\"{}\",\"choices\":[{}],\"usage\":{{\"prompt_tokens\":{usage_p},\"completion_tokens\":{usage_c},\"total_tokens\":{}}}}}", jesc(&api.model_id), choices.join(","), usage_p + usage_c));
         }
+        return;
+    }
+    // ---- Ollama-compatible endpoints ----
+    if method == "GET" && p == "/api/tags" {
+        respond(&mut stream, 200, &format!("{{\"models\":[{{\"name\":\"{}\",\"model\":\"{}\",\"modified_at\":\"{}\",\"size\":{},\"digest\":\"\",\"details\":{}}}]}}", jesc(&api.model_id), jesc(&api.model_path), rfc3339(api.modified_unix), api.size_bytes, details_json));
+        return;
+    }
+    if method == "GET" && p == "/api/version" {
+        respond(&mut stream, 200, &format!("{{\"version\":\"{VERSION}\"}}"));
+        return;
+    }
+    if method == "GET" && p == "/api/ps" {
+        respond(&mut stream, 200, &format!("{{\"models\":[{{\"name\":\"{}\",\"model\":\"{}\",\"size\":{},\"digest\":\"\",\"details\":{},\"expires_at\":\"{}\"}}]}}", jesc(&api.model_id), jesc(&api.model_path), api.size_bytes, details_json, rfc3339(unix_now() + 3600)));
+        return;
+    }
+    if method == "POST" && p == "/api/show" {
+        respond(&mut stream, 200, &format!("{{\"license\":\"\",\"modelfile\":\"# brr (LFM3-VL-2B)\\n\",\"parameters\":\"\",\"template\":\"\",\"details\":{},\"model_info\":{{\"general.architecture\":\"lfm3-vl\",\"general.name\":\"{}\"}}}}", details_json, jesc(&api.model_id)));
+        return;
+    }
+    if method == "POST" && p == "/api/chat" {
+        let v = match json_parse(&body) {
+            Some(v) => v,
+            None => {
+                plain_err(&mut stream, 400, "invalid JSON body");
+                return;
+            }
+        };
+        let (msgs, msg_images) = match extract_chat_messages(&v) {
+            Ok(m) => m,
+            Err(e) => {
+                plain_err(&mut stream, 400, &e);
+                return;
+            }
+        };
+        if !msg_images.is_empty() && !api.has_vision {
+            plain_err(&mut stream, 400, "multimodal input requires the server to be started with --mmproj");
+            return;
+        }
+        let think = v.get("think").and_then(|x| x.as_bool()).unwrap_or(false);
+        let opts = ChatOptions { add_generation_prompt: true, enable_thinking: think, preserve_thinking: false };
+        let rendered = match chat::render_chat(&msgs, &opts) {
+            Ok(r) => r,
+            Err(e) => {
+                plain_err(&mut stream, 400, &e);
+                return;
+            }
+        };
+        let prm = gen_params_from(&v, true);
+        let stream_flag = v.get("stream").and_then(|x| x.as_bool()).unwrap_or(true);
+        let t0 = std::time::Instant::now();
+        match run_gen(rendered, true, &prm, msg_images) {
+            Ok((text, ntok, pntok, finish)) => {
+                let total_ns = t0.elapsed().as_nanos() as u64;
+                let resp = format!("{{\"model\":\"{}\",\"created_at\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"done\":true,\"done_reason\":\"{}\",\"total_duration\":{},\"load_duration\":0,\"prompt_eval_count\":{},\"prompt_eval_duration\":0,\"eval_count\":{},\"eval_duration\":{}}}", jesc(&api.model_id), rfc3339(unix_now()), jesc(&text), finish, total_ns, pntok, ntok, total_ns);
+                if stream_flag {
+                    respond_ct(&mut stream, 200, "application/x-ndjson", &format!("{resp}\n"));
+                } else {
+                    respond(&mut stream, 200, &resp);
+                }
+            }
+            Err(e) => plain_err(&mut stream, 500, &e),
+        }
+        return;
+    }
+    if method == "POST" && p == "/api/generate" {
+        let v = match json_parse(&body) {
+            Some(v) => v,
+            None => {
+                plain_err(&mut stream, 400, "invalid JSON body");
+                return;
+            }
+        };
+        let prompt = match v.get("prompt").and_then(|x| x.as_str()) {
+            Some(s) => s.to_string(),
+            None => {
+                plain_err(&mut stream, 400, "missing string field \"prompt\"");
+                return;
+            }
+        };
+        let prm = gen_params_from(&v, true);
+        let stream_flag = v.get("stream").and_then(|x| x.as_bool()).unwrap_or(true);
+        let t0 = std::time::Instant::now();
+        match run_gen(prompt, false, &prm, Vec::new()) {
+            Ok((text, ntok, pntok, finish)) => {
+                let total_ns = t0.elapsed().as_nanos() as u64;
+                let resp = format!("{{\"model\":\"{}\",\"created_at\":\"{}\",\"response\":\"{}\",\"done\":true,\"done_reason\":\"{}\",\"total_duration\":{},\"load_duration\":0,\"prompt_eval_count\":{},\"prompt_eval_duration\":0,\"eval_count\":{},\"eval_duration\":{}}}", jesc(&api.model_id), rfc3339(unix_now()), jesc(&text), finish, total_ns, pntok, ntok, total_ns);
+                if stream_flag {
+                    respond_ct(&mut stream, 200, "application/x-ndjson", &format!("{resp}\n"));
+                } else {
+                    respond(&mut stream, 200, &resp);
+                }
+            }
+            Err(e) => plain_err(&mut stream, 500, &e),
+        }
+        return;
+    }
+    // ---- Legacy brr endpoint (unchanged wire format) ----
+    if method == "POST" && p == "/completion" {
+        let prompt = match json_extract_string(&body, "prompt") {
+            Some(p) => p,
+            None => {
+                respond(&mut stream, 400, "{\"error\":\"missing string field \\\"prompt\\\"\"}");
+                return;
+            }
+        };
+        let prm = GenParams {
+            max_tokens: json_extract_f64(&body, "max_tokens").or_else(|| json_extract_f64(&body, "n_predict")).map(|v| (v.max(1.0) as usize).min(8192)).unwrap_or(128),
+            temperature: json_extract_f64(&body, "temperature").unwrap_or(0.0) as f32,
+            top_k: json_extract_f64(&body, "top_k").map(|v| v.max(0.0) as usize).unwrap_or(0),
+            top_p: 1.0,
+            min_p: 0.0,
+            repeat_penalty: json_extract_f64(&body, "repeat_penalty").unwrap_or(1.0) as f32,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            seed: json_extract_f64(&body, "seed").map(|v| v.max(0.0) as u64).unwrap_or(0),
+            stops: Vec::new(),
+        };
+        match run_gen(prompt, false, &prm, Vec::new()) {
+            Ok((text, ntok, _, finish)) => {
+                respond(&mut stream, 200, &format!("{{\"content\":\"{}\",\"tokens_predicted\":{},\"finish_reason\":\"{}\"}}", jesc(&text), ntok, finish));
+            }
+            Err(e) => plain_err(&mut stream, 500, &e),
+        }
+        return;
+    }
+    if p.starts_with("/v1/") {
+        openai_err(&mut stream, 404, "not found", "invalid_request_error");
+    } else {
+        respond(&mut stream, 404, "{\"error\":\"not found (use POST /completion, POST /v1/chat/completions, POST /api/chat, or GET /health)\"}");
     }
 }
 
@@ -1575,6 +2316,13 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
             None => Model::load_weights(&lm_path, c.threads)?,
         };
         model.init_cache(max_seq);
+        // Optional vision encoder for multimodal API requests (images are
+        // preprocessed in the connection handler; encoding happens at
+        // ingest in this scheduler thread).
+        let encoder: Option<VisionEncoder> = match &c.mmproj {
+            Some(p) => Some(VisionEncoder::load(p).map_err(|e| format!("vision load {}: {e}", p.display()))?),
+            None => None,
+        };
         // No eager fp32-panel build: serve matmuls run at t=B<=seqs
         // (decode) and t=prefill_chunk (default 256), far below the
         // resident-panel thresholds (Q6 t>=512, Q4 t>=2048), so eager
@@ -1592,18 +2340,44 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
         }
         stops.extend_from_slice(&c.stop_ids);
         let max_seqs = c.seqs.max(1);
-        let listener = std::net::TcpListener::bind(("127.0.0.1", c.port as u16))
-            .map_err(|e| format!("bind 127.0.0.1:{}: {e}", c.port))?;
-        eprintln!("[brr] serve: listening on 127.0.0.1:{} (max_seqs={}, ctx={})", c.port, max_seqs, max_seq);
+        let model_id = c.model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "lfm3-vl-2b".to_string());
+        let (size_bytes, modified_unix) = std::fs::metadata(&c.model)
+            .map(|m| {
+                (
+                    m.len(),
+                    m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0),
+                )
+            })
+            .unwrap_or((0, 0));
+        let quant = if model_id.contains("Q4_K_M") {
+            "Q4_K_M".to_string()
+        } else if model_id.contains("Q4_K") {
+            "Q4_K".to_string()
+        } else {
+            "unknown".to_string()
+        };
+        let api = std::sync::Arc::new(ServeApiInfo {
+            model_id,
+            model_path: c.model.to_string_lossy().into_owned(),
+            size_bytes,
+            modified_unix,
+            quant,
+            has_vision: encoder.is_some(),
+        });
+        let listener = std::net::TcpListener::bind((c.host.as_str(), c.port as u16))
+            .map_err(|e| format!("bind {}:{}: {e}", c.host, c.port))?;
+        eprintln!("[brr] serve: listening on {}:{} (max_seqs={}, ctx={})", c.host, c.port, max_seqs, max_seq);
         let (req_tx, req_rx) = std::sync::mpsc::channel::<ServeReq>();
         {
             let tx = req_tx.clone();
+            let api = std::sync::Arc::clone(&api);
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     match stream {
                         Ok(s) => {
                             let tx2 = tx.clone();
-                            std::thread::spawn(move || serve_handle_conn(s, tx2));
+                            let api2 = std::sync::Arc::clone(&api);
+                            std::thread::spawn(move || serve_handle_conn(s, tx2, api2));
                         }
                         Err(_) => break,
                     }
@@ -1654,32 +2428,85 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
         macro_rules! ingest {
             ($req:expr) => {{
                 let req = $req;
-                let mut text = format!("<|startoftext|>{}", req.prompt);
-                if c.no_bos {
-                    text = req.prompt.clone();
-                }
-                let prompt_ids = tok.encode(&text);
-                if prompt_ids.is_empty() || prompt_ids.len() >= max_seq {
-                    let _ = req.reply.send(Err(format!("prompt too long or empty ({} tokens, ctx {})", prompt_ids.len(), max_seq)));
+                let text = if req.chat_rendered || c.no_bos {
+                    req.prompt.clone()
                 } else {
-                    // No prefix lookup here: it runs when this admission
-                    // reaches the head of the pending queue, where it can
-                    // also use snapshots taken during earlier admissions'
-                    // prefills (concurrent clients sharing a system
-                    // prompt all pass through ingest before any prefill).
-                    let emb = model.embed_ids(&prompt_ids);
-                    pending.push_back(PendingPrefill {
-                        prompt_ids,
-                        emb,
-                        offset: 0,
-                        restored: false,
-                        max_tokens: req.max_tokens,
-                        temperature: req.temperature,
-                        top_k: req.top_k,
-                        repeat_penalty: req.repeat_penalty,
-                        seed: req.seed,
-                        reply: req.reply,
-                    });
+                    format!("<|startoftext|>{}", req.prompt)
+                };
+                let raw_ids = tok.encode(&text);
+                // Build (prompt_ids, embeddings). Multimodal: expand each
+                // single <|image|> placeholder into its grid token count
+                // and substitute vision features (mirrors prepare_prompt +
+                // build_prompt + build_embeddings for `run`). No prefix
+                // lookup here: it runs when this admission reaches the
+                // head of the pending queue, where it can also use
+                // snapshots taken during earlier admissions' prefills
+                // (concurrent clients sharing a system prompt all pass
+                // through ingest before any prefill).
+                let built: Result<(Vec<u32>, Vec<f32>), String> = (|| {
+                    if req.images.is_empty() {
+                        if raw_ids.is_empty() || raw_ids.len() >= max_seq {
+                            return Err(format!("prompt too long or empty ({} tokens, ctx {})", raw_ids.len(), max_seq));
+                        }
+                        let emb = model.embed_ids(&raw_ids);
+                        return Ok((raw_ids, emb));
+                    }
+                    let enc = encoder.as_ref().ok_or_else(|| "multimodal input requires serve started with --mmproj".to_string())?;
+                    let mut feats = Vec::new();
+                    let mut per_image: Vec<usize> = Vec::with_capacity(req.images.len());
+                    for vi in &req.images {
+                        per_image.push(vi.grid_h * vi.grid_w / 4);
+                        feats.extend_from_slice(&enc.encode(vi).map_err(|e| format!("vision encode: {e}"))?);
+                    }
+                    let img_tok = tok.token_to_id("<|image|>").ok_or("tokenizer has no <|image|> token")?;
+                    let total_img: usize = per_image.iter().sum();
+                    let mut ids = Vec::with_capacity(raw_ids.len() + total_img);
+                    let mut img_idx = 0usize;
+                    for id in raw_ids {
+                        if id == img_tok {
+                            if img_idx >= per_image.len() {
+                                return Err("more image placeholders than images".to_string());
+                            }
+                            for _ in 0..per_image[img_idx] {
+                                ids.push(img_tok);
+                            }
+                            img_idx += 1;
+                        } else {
+                            ids.push(id);
+                        }
+                    }
+                    if img_idx != per_image.len() {
+                        return Err(format!("found {img_idx} image placeholders for {} images", per_image.len()));
+                    }
+                    if ids.is_empty() || ids.len() >= max_seq {
+                        return Err(format!("prompt too long or empty ({} tokens, ctx {})", ids.len(), max_seq));
+                    }
+                    let pinfo = PromptInfo { prompt_ids: ids.clone(), image_features: feats, num_image_tokens: total_img, image_sizes: Vec::new() };
+                    let emb = build_embeddings(&model, &pinfo, &tok);
+                    Ok((ids, emb))
+                })();
+                match built {
+                    Ok((prompt_ids, emb)) => {
+                        pending.push_back(PendingPrefill {
+                            prompt_ids,
+                            emb,
+                            offset: 0,
+                            restored: false,
+                            max_tokens: req.max_tokens,
+                            temperature: req.temperature,
+                            top_k: req.top_k,
+                            top_p: req.top_p,
+                            min_p: req.min_p,
+                            repeat_penalty: req.repeat_penalty,
+                            presence_penalty: req.presence_penalty,
+                            frequency_penalty: req.frequency_penalty,
+                            seed: req.seed,
+                            reply: req.reply,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = req.reply.send(Err(e));
+                    }
                 }
             }};
         }
@@ -1838,11 +2665,11 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                     let cfg = SamplerConfig {
                         temperature: p.temperature,
                         top_k: p.top_k,
-                        top_p: 1.0,
-                        min_p: 0.0,
+                        top_p: p.top_p,
+                        min_p: p.min_p,
                         repetition_penalty: p.repeat_penalty,
-                        presence_penalty: 0.0,
-                        frequency_penalty: 0.0,
+                        presence_penalty: p.presence_penalty,
+                        frequency_penalty: p.frequency_penalty,
                         seed: p.seed,
                         greedy: c.greedy || !(p.temperature > 0.0),
                     };
@@ -1851,10 +2678,10 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                     let first = sampler.sample(&mut logits, &history);
                     history.push(first);
                     if stops.contains(&first) {
-                        let _ = p.reply.send(Ok((String::new(), 0, "stop".to_string())));
+                        let _ = p.reply.send(Ok((String::new(), 0, p.prompt_ids.len(), "stop".to_string())));
                     } else if p.max_tokens <= 1 {
                         let txt = tok.decode(&[first], true);
-                        let _ = p.reply.send(Ok((txt, 1, "length".to_string())));
+                        let _ = p.reply.send(Ok((txt, 1, p.prompt_ids.len(), "length".to_string())));
                     } else if states.len() < max_seqs {
                         states.push(SeqState::clone_from_model(&model));
                         metas.push(ActiveMeta {
@@ -1863,6 +2690,7 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                             history,
                             sampler,
                             max_tokens: p.max_tokens,
+                            prompt_ntok: p.prompt_ids.len(),
                             reply: p.reply,
                         });
                         if prefill_log {
@@ -1872,7 +2700,7 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                         // Should not happen (admission gated by reserved
                         // slots), but finish with the first token.
                         let txt = tok.decode(&[first], true);
-                        let _ = p.reply.send(Ok((txt, 1, "length".to_string())));
+                        let _ = p.reply.send(Ok((txt, 1, p.prompt_ids.len(), "length".to_string())));
                     }
                 }
             }
@@ -1906,7 +2734,7 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                 let _ = states.swap_remove(b);
                 let text = tok.decode(&meta.out_ids, true);
                 let finish = if meta.out_ids.len() >= meta.max_tokens { "length" } else { "stop" };
-                let _ = meta.reply.send(Ok((text, meta.out_ids.len(), finish.to_string())));
+                let _ = meta.reply.send(Ok((text, meta.out_ids.len(), meta.prompt_ntok, finish.to_string())));
             }
         }
         Ok(())

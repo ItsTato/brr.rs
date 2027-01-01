@@ -53,7 +53,8 @@ still trails (see README performance table).
   `GET /health` -> `{"status":"ok"}`;
   `POST /completion` JSON `{prompt, max_tokens|n_predict, temperature,
   top_k, repeat_penalty, seed}` -> `{content, tokens_predicted,
-  finish_reason}`. No streaming yet; no OpenAI chat endpoint yet.
+  finish_reason}`. (OpenAI- and Ollama-compatible endpoints were added
+  later — see the wave-5 section at the end of this file.)
 
 ## Wave 2: admission-start prefix cache, adaptive chunks (2026-12-30)
 
@@ -273,6 +274,72 @@ Conclusion: the wave-3 split (per-row generic below 8, W8 at >=8)
 is already the right small-batch dispatch on this machine; further
 wins need kernels that cut *both* instruction count and streamed
 bytes at t=2..4, not either alone.
+
+## Wave 5 (2027-01-01): OpenAI + Ollama compatible APIs, multimodal serve, 128k systemd hosting
+
+The same batched scheduler now fronts three API surfaces (connection
+handlers only translate/validate; generation, prefix cache, chunked
+prefill, and stop handling are shared):
+
+- **Legacy brr**: `GET /health`, `POST /completion` (raw prompt,
+  greedy-by-default sampler fields, unchanged wire format/output).
+- **OpenAI-compatible**: `GET /v1/models`, `GET /v1/models/{id}`,
+  `POST /v1/chat/completions`, `POST /v1/completions`. Model id is the
+  GGUF file stem; the request `model` field is accepted and ignored
+  (the loaded model always serves). Chat rendering goes through the
+  byte-exact Jinja port (`chat::render_chat`, thinking off unless an
+  Ollama `think: true` arrives). Sampling fields map onto the serve
+  `SamplerConfig` (temperature/top-k/top-p/min-p/repeat/presence/
+  frequency penalties + seed; absent fields default to the model card
+  temp 0.1/top-k 50, repeat penalty 1.1 Ollama-style / 1.0 OpenAI-style).
+  Prompt-token counts come from the scheduler (`prompt_ntok` carried
+  through admission), so `usage` blocks are exact.
+- **Ollama-compatible**: `GET /api/tags|version|ps`, `POST
+  /api/show|chat|generate`, with Ollama `options` (top-level or nested)
+  and `done_reason`/`prompt_eval_count`/`eval_count` populated from the
+  same counters. `GET /` answers `brr is running` for the usual
+  reachability probe.
+- **Stop strings** (`stop` in either API) are applied client-side in
+  the connection handler (truncate at the earliest match, finish
+  becomes `stop`) — generation itself still stops on model stop tokens.
+- **Streaming is a compatibility shim, not token streaming**:
+  `stream: true` returns one final SSE (`data:` chunks + `[DONE]`) or
+  NDJSON line carrying the complete text. The scheduler computes whole
+  completions before replying, so true incremental streaming would
+  need a per-token callback path through the batch loop; most clients
+  only accumulate deltas, so the single-chunk form interops while
+  latency-to-complete-text matches non-streaming.
+- **Multimodal**: with `--mmproj`, chat endpoints accept images —
+  OpenAI `image_url` parts carrying base64 `data:` URLs (remote URLs
+  are rejected, never fetched) and Ollama per-message `images` base64
+  arrays. The handler decodes (native PNG/BMP/PPM only — no JPEG in
+  the API path), preprocesses (`image::preprocess_image`), and the
+  scheduler expands each `<|image|>` span to its grid token count and
+  substitutes vision features at ingest (`build_embeddings`, the same
+  path as `run --image`), so prefix snapshots work unchanged. Without
+  `--mmproj`, image requests fail fast with a 400 in the caller's API
+  error shape. Encoding happens on the scheduler thread at ingest
+  (a ~2 s encode for 512² stalls admissions, same trade as prefill).
+- **JSON** is a small hand-rolled recursive-descent parser in
+  `main.rs` (the crate stays dependency-free); output escaping reuses
+  the existing `jesc`.
+- **Hosting**: `--host`/`--port` flags (default `127.0.0.1:8080`); the
+  deployed user unit runs `--host 0.0.0.0 --port 11444 --ctx 128000
+  --seqs 4` with the mmproj loaded. 128k context is demand-paged:
+  full-layer KV slabs are allocated uninitialized/zero-page backed and
+  only touched rows become resident (~24 KB/token/sequence for full
+  layers), so idle RSS stays ~1.8 GB and grows with context actually
+  used (4.7 GB after the verification suite incl. a 2200-token prompt
+  and image requests). `--seqs 4` bounds worst-case simultaneous
+  128k-context memory on the 14 GB dev machine; raise it only with
+  RAM headroom. Linger is enabled so the user service survives logout.
+
+Verified 2027-01-01 against the systemd-hosted instance: 20/20 checks
+pass (health/root, OpenAI list/get/404/chat/chat-stream/completions,
+Ollama tags/version/ps/show/chat/chat-stream/generate, legacy
+`/completion`, OpenAI + Ollama image chat answering `4` on
+`shapes.png`, a 2200-token prompt accepted under `--ctx 128000`, CORS
+preflight). `cargo test --release --lib`: 180 passed.
 
 ## Limits / next steps
 

@@ -46,8 +46,11 @@ brr run --model model.gguf --ids 124894,597,5205,302,3980,355 --max-tokens 16
 brr run --model model.gguf --mmproj mmproj.gguf --image validation/images/shapes.png \
   --prompt "How many shapes are in the image? Answer with a number." --max-tokens 8 --greedy --repeat-penalty 1.0
 
-# Multi-user serving (batched decode; POST /completion, GET /health)
-brr serve --model LFM3-VL-2B-Q4_K_M.gguf --port 8080 --seqs 8 --ctx 2048 --threads 4
+# Multi-user serving (batched decode; legacy POST /completion + GET /health,
+# plus OpenAI-compatible GET /v1/models, POST /v1/chat/completions,
+# POST /v1/completions and Ollama-compatible GET /api/tags|version|ps,
+# POST /api/show|chat|generate; multimodal chat when started with --mmproj)
+brr serve --model LFM3-VL-2B-Q4_K_M.gguf --mmproj mmproj-LFM3-VL-2B-BF16.gguf --host 0.0.0.0 --port 11444 --seqs 4 --ctx 128000 --threads 4
 
 # Throughput benchmark
 brr bench --model model.gguf --tokens 512 --max-tokens 64 --runs 2 --warmup 1 \
@@ -409,10 +412,47 @@ validation/      prompts, images, oracle capture script
 scripts/         fair_bench.py (interleaved Ollama vs brr benchmark)
 ```
 
+## Serving APIs (OpenAI + Ollama compatible)
+
+`brr serve` (same batched scheduler for every endpoint) exposes:
+
+- Legacy brr: `GET /health`, `POST /completion` (`{prompt, max_tokens|n_predict, temperature, top_k, repeat_penalty, seed}` → `{content, tokens_predicted, finish_reason}`; raw completion, greedy by default).
+- OpenAI-compatible: `GET /v1/models`, `GET /v1/models/{id}`, `POST /v1/chat/completions`, `POST /v1/completions` (string or array prompts, `n` up to 4). The model id is the GGUF file stem (e.g. `LFM3-VL-2B-Q4_K_M`); the requested `model` field is accepted and ignored — the loaded model always serves. `temperature: 0` is greedy; absent sampling fields default to the model card (temp 0.1, top-k 50, top-p 1.0); `presence_penalty`/`frequency_penalty`/`min_p`/`seed`/`stop` are honored (`stop` truncates the returned text at the earliest match).
+- Ollama-compatible: `GET /api/tags`, `GET /api/version`, `GET /api/ps`, `POST /api/show`, `POST /api/chat`, `POST /api/generate`. Options are read from the top level or the nested `options` object (`temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty` default 1.1, `seed`, `num_predict`, `stop`); `think: true` enables the reasoning prefill in chat. Point Ollama clients at `http://<host>:11444` (`OLLAMA_HOST=<host>:11444`).
+- Multimodal: when started with `--mmproj`, chat requests may carry images — OpenAI `image_url` parts with base64 `data:` URLs, or Ollama per-message `images` base64 arrays. Images are decoded/preprocessed in the connection handler (native PNG/BMP/PPM decoders; JPEG needs conversion to PNG client-side) and encoded once at ingest in the scheduler (same `<|vision_start|><|image|><|vision_end|>` expansion as `run --image`). Remote `http(s)://` image URLs are not fetched.
+- Streaming: `stream: true` returns one final SSE/NDJSON chunk with the complete text (plus the terminator) — a compatibility shim, not token-by-token streaming; clients that accumulate deltas work unchanged, latency-to-complete-text is the same as non-streaming.
+- Errors use each API's shape (OpenAI `{error:{message,type,...}}`, Ollama/legacy `{error}`); `OPTIONS` preflight and permissive CORS headers are answered for browser clients. There is no authentication — bind `--host 127.0.0.1` (default) or put it behind a trusted network/proxy before exposing it.
+
+Host it under systemd (user service; enable linger to survive logout):
+
+```ini
+# ~/.config/systemd/user/brr.service
+[Unit]
+Description=brr LFM3-VL-2B inference server (OpenAI + Ollama compatible APIs, multimodal)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/path/to/brr serve --model /path/to/LFM3-VL-2B-Q4_K_M.gguf --mmproj /path/to/mmproj-LFM3-VL-2B-BF16.gguf --host 0.0.0.0 --port 11444 --ctx 128000 --seqs 4
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user daemon-reload && systemctl --user enable --now brr.service
+loginctl enable-linger "$USER"   # keep serving after logout
+curl http://127.0.0.1:11444/v1/models
+```
+
+`--ctx 128000` (the model's full context) is cheap at idle — KV pages are demand-touched, so RSS tracks context actually used (~24 KB/token/sequence for full layers); `--seqs 4` bounds worst-case simultaneous 128k-context memory on this 14 GB machine.
+
 ## Limitations
 
 - Fast path needs AVX2+FMA+F16C (Haswell or newer); scalar fallback is correct but slow. Aligned huge-page allocation is Linux-only; other platforms fall back to `Vec`.
-- `brr serve` exposes the raw `POST /completion` endpoint (non-streaming; no OpenAI-compatible chat endpoint) and batches up to `--seqs` concurrent sequences.
+- `brr serve` batches up to `--seqs` concurrent sequences across the legacy raw `POST /completion`, OpenAI-compatible, and Ollama-compatible endpoints above; `stream: true` is a single-final-chunk shim (not token-by-token), and API image inputs accept native PNG/BMP/PPM payloads only (no JPEG decode or remote-URL fetching in the API path).
 - JPEG/GIF/WebP decoding requires an external ImageMagick `magick`/`convert` (PNG/PPM/BMP are built in).
 - Exact dense single-stream decode is DRAM-bandwidth-bound (~16–17 tok/s on this machine); `BRR_W6=1` enables an optional faster Q6_K multi-token GEMM whose summation regrouping can flip near-tie greedy/sampled trajectories, so it is off by default to preserve exact output parity.
 - The LM head is requantized to Q4_K by default; pass `BRR_HEAD_FP=1` for the original Q6_K head (slightly slower, bit-closer to the GGUF weights).
