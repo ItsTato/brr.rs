@@ -302,13 +302,17 @@ prefill, and stop handling are shared):
 - **Stop strings** (`stop` in either API) are applied client-side in
   the connection handler (truncate at the earliest match, finish
   becomes `stop`) — generation itself still stops on model stop tokens.
-- **Streaming is a compatibility shim, not token streaming**:
-  `stream: true` returns one final SSE (`data:` chunks + `[DONE]`) or
-  NDJSON line carrying the complete text. The scheduler computes whole
-  completions before replying, so true incremental streaming would
-  need a per-token callback path through the batch loop; most clients
-  only accumulate deltas, so the single-chunk form interops while
-  latency-to-complete-text matches non-streaming.
+- **Streaming is token-by-token**: requests with `stream: true` get a
+  `ServeEvent::Token` event per sampled token (scheduler decodes the
+  running output and emits the stable newly-decoded suffix, holding
+  back a trailing U+FFFD from multi-byte characters split across
+  tokens); the connection handler flushes each SSE/NDJSON chunk
+  immediately. Headers are sent lazily on the first chunk so
+  pre-generation errors (bad prompt, vision encode failure) still
+  return a real HTTP error status. Stop strings are applied in the
+  handler with suffix holdback (bytes that could still become a stop
+  match are withheld until the next piece decides), so streamed text
+  never emits a stop sequence.
 - **Multimodal**: with `--mmproj`, chat endpoints accept images —
   OpenAI `image_url` parts carrying base64 `data:` URLs (remote URLs
   are rejected, never fetched) and Ollama per-message `images` base64

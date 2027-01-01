@@ -1338,6 +1338,14 @@ fn cmd_bench(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
 // 64 prefilled tokens plus at each prompt's end (with final logits, so
 // exact repeats skip prefill entirely). Requests beyond --seqs
 // (actives + pendings) queue in the channel.
+/// Scheduler -> connection-handler events for one request. `Done`
+/// always carries the full text (non-streaming handlers use it
+/// directly); `Token` pieces are emitted only for streaming requests.
+enum ServeEvent {
+    Token(String),
+    Done { text: String, completion_tokens: usize, prompt_tokens: usize, finish: String },
+}
+
 struct ServeReq {
     prompt: String,
     max_tokens: usize,
@@ -1354,7 +1362,8 @@ struct ServeReq {
     chat_rendered: bool,
     /// Preprocessed vision inputs (grid + patches) in placeholder order.
     images: Vec<VisionImage>,
-    reply: std::sync::mpsc::Sender<Result<(String, usize, usize, String), String>>,
+    streaming: bool,
+    reply: std::sync::mpsc::Sender<Result<ServeEvent, String>>,
 }
 
 struct ActiveMeta {
@@ -1364,7 +1373,11 @@ struct ActiveMeta {
     sampler: Sampler,
     max_tokens: usize,
     prompt_ntok: usize,
-    reply: std::sync::mpsc::Sender<Result<(String, usize, usize, String), String>>,
+    streaming: bool,
+    /// Text already emitted as `Token` events (stable prefix of the
+    /// decoded output, trailing U+FFFD held back for split chars).
+    sent_text: String,
+    reply: std::sync::mpsc::Sender<Result<ServeEvent, String>>,
 }
 
 /// Admission whose prompt is being (or is about to be) prefilled in
@@ -1393,7 +1406,8 @@ struct PendingPrefill {
     presence_penalty: f32,
     frequency_penalty: f32,
     seed: u64,
-    reply: std::sync::mpsc::Sender<Result<(String, usize, usize, String), String>>,
+    streaming: bool,
+    reply: std::sync::mpsc::Sender<Result<ServeEvent, String>>,
 }
 
 /// Length of the common token prefix of two prompts.
@@ -1913,6 +1927,125 @@ fn extract_chat_messages(v: &Json) -> Result<(Vec<ChatMessage>, Vec<VisionImage>
     Ok((out, images))
 }
 
+/// Length of the longest suffix of `buf` that is a proper prefix of any
+/// stop string (those bytes must be held back until more text arrives,
+/// so a stop sequence split across streamed pieces is never emitted).
+fn stream_holdback_len(buf: &str, stops: &[String]) -> usize {
+    let mut hold = 0usize;
+    for stop in stops {
+        if stop.is_empty() {
+            continue;
+        }
+        let sb = stop.as_bytes();
+        let bb = buf.as_bytes();
+        let maxk = sb.len().saturating_sub(1).min(bb.len());
+        for k in (1..=maxk).rev() {
+            if stop.is_char_boundary(k) && bb.ends_with(&sb[..k]) && buf.is_char_boundary(bb.len() - k) {
+                hold = hold.max(k);
+                break;
+            }
+        }
+    }
+    hold
+}
+
+/// Drive one streaming response: forwards scheduler `Token` events as
+/// formatted chunks (flushed per token, stop-string holdback applied),
+/// then exactly one final chunk from the `Done` event. HTTP headers are
+/// sent lazily on the first chunk so pre-generation errors (bad prompt,
+/// vision encode failure) can still return a proper HTTP error status.
+/// `headers_sent` is shared across calls for multi-choice streams.
+/// Returns Err only when the error arrived before headers were sent.
+fn drive_stream(
+    stream: &mut std::net::TcpStream,
+    rx: std::sync::mpsc::Receiver<Result<ServeEvent, String>>,
+    prm: &GenParams,
+    ctype: &str,
+    headers_sent: &mut bool,
+    on_piece: &mut dyn FnMut(&str, bool) -> String,
+    on_final: &mut dyn FnMut(&str, usize, usize) -> String,
+) -> Result<(), String> {
+    use std::io::Write;
+    fn send_headers(stream: &mut std::net::TcpStream, ctype: &str, sent: &mut bool) {
+        if *sent {
+            return;
+        }
+        *sent = true;
+        let _ = stream.write_all(
+            format!("HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n").as_bytes(),
+        );
+    }
+    let mut buffer = String::new();
+    let mut stopped = false;
+    let mut first_piece = true;
+    loop {
+        match rx.recv() {
+            Ok(Ok(ServeEvent::Token(piece))) => {
+                if stopped {
+                    continue;
+                }
+                buffer.push_str(&piece);
+                let mut emit_end = buffer.len();
+                let mut hit = false;
+                for stop in &prm.stops {
+                    if !stop.is_empty() {
+                        if let Some(idx) = buffer.find(stop.as_str()) {
+                            if idx < emit_end {
+                                emit_end = idx;
+                            }
+                            hit = true;
+                        }
+                    }
+                }
+                if hit {
+                    stopped = true;
+                } else {
+                    emit_end -= stream_holdback_len(&buffer, &prm.stops);
+                }
+                if emit_end > 0 {
+                    let out: String = buffer.drain(..emit_end).collect();
+                    send_headers(stream, ctype, headers_sent);
+                    let chunk = on_piece(&out, first_piece);
+                    first_piece = false;
+                    let _ = stream.write_all(chunk.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+            Ok(Ok(ServeEvent::Done { finish, completion_tokens, prompt_tokens, .. })) => {
+                send_headers(stream, ctype, headers_sent);
+                if !stopped && !buffer.is_empty() {
+                    let out = std::mem::take(&mut buffer);
+                    let chunk = on_piece(&out, first_piece);
+                    let _ = stream.write_all(chunk.as_bytes());
+                    let _ = stream.flush();
+                }
+                let chunk = on_final(&finish, completion_tokens, prompt_tokens);
+                let _ = stream.write_all(chunk.as_bytes());
+                let _ = stream.flush();
+                return Ok(());
+            }
+            Ok(Err(e)) => {
+                if !*headers_sent {
+                    return Err(e);
+                }
+                eprintln!("[brr] serve stream error: {e}");
+                let chunk = on_final("stop", 0, 0);
+                let _ = stream.write_all(chunk.as_bytes());
+                let _ = stream.flush();
+                return Ok(());
+            }
+            Err(_) => {
+                if *headers_sent {
+                    let chunk = on_final("stop", 0, 0);
+                    let _ = stream.write_all(chunk.as_bytes());
+                    let _ = stream.flush();
+                }
+                return Ok(());
+            }
+        }
+    }
+}
+
 fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sender<ServeReq>, api: std::sync::Arc<ServeApiInfo>) {
     use std::io::{Read, Write};
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(120)));
@@ -2001,7 +2134,7 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
     // to the batched scheduler, then apply stop-string truncation
     // (earliest match wins) client-side. Returns (text, completion
     // tokens, prompt tokens, finish_reason).
-    let run_gen = |prompt: String, chat_rendered: bool, prm: &GenParams, images: Vec<VisionImage>| -> Result<(String, usize, usize, String), String> {
+    let submit = |prompt: String, chat_rendered: bool, prm: &GenParams, images: Vec<VisionImage>, streaming: bool| -> Result<std::sync::mpsc::Receiver<Result<ServeEvent, String>>, String> {
         let (rtx, rrx) = std::sync::mpsc::channel();
         let req = ServeReq {
             prompt,
@@ -2016,10 +2149,20 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
             seed: prm.seed,
             chat_rendered,
             images,
+            streaming,
             reply: rtx,
         };
         tx.send(req).map_err(|_| "server shutting down".to_string())?;
-        let (mut text, ntok, prompt_ntok, mut finish) = rrx.recv().map_err(|_| "server shut down mid-request".to_string())??;
+        Ok(rrx)
+    };
+    let run_gen = |prompt: String, chat_rendered: bool, prm: &GenParams, images: Vec<VisionImage>| -> Result<(String, usize, usize, String), String> {
+        let rrx = submit(prompt, chat_rendered, prm, images, false)?;
+        let (mut text, ntok, prompt_ntok, mut finish) = match rrx.recv() {
+            Ok(Ok(ServeEvent::Done { text, completion_tokens, prompt_tokens, finish })) => (text, completion_tokens, prompt_tokens, finish),
+            Ok(Ok(ServeEvent::Token(_))) => return Err("unexpected token event on non-streaming request".to_string()),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err("server shut down mid-request".to_string()),
+        };
         let mut cut: Option<usize> = None;
         for stop in &prm.stops {
             if !stop.is_empty() {
@@ -2093,19 +2236,32 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
         };
         let prm = gen_params_from(&v, false);
         let stream_flag = v.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
+        if stream_flag {
+            match submit(rendered, true, &prm, msg_images, true) {
+                Ok(rx) => {
+                    let cid = format!("chatcmpl-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+                    let model = api.model_id.clone();
+                    let mut headers_sent = false;
+                    let mut fmt_piece = |out: &str, first: bool| -> String {
+                        let delta = if first { format!("{{\"role\":\"assistant\",\"content\":\"{}\"}}", jesc(out)) } else { format!("{{\"content\":\"{}\"}}", jesc(out)) };
+                        format!("data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{delta},\"finish_reason\":null}}]}}\n\n", unix_now(), jesc(&model))
+                    };
+                    let mut fmt_final = |finish: &str, _ntok: usize, _pntok: usize| -> String {
+                        format!("data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish}\"}}]}}\n\ndata: [DONE]\n\n", unix_now(), jesc(&model))
+                    };
+                    if let Err(e) = drive_stream(&mut stream, rx, &prm, "text/event-stream", &mut headers_sent, &mut fmt_piece, &mut fmt_final) {
+                        openai_err(&mut stream, 500, &e, "server_error");
+                    }
+                }
+                Err(e) => openai_err(&mut stream, 500, &e, "server_error"),
+            }
+            return;
+        }
         match run_gen(rendered, true, &prm, msg_images) {
             Ok((text, ntok, pntok, finish)) => {
                 let now = unix_now();
                 let cid = format!("chatcmpl-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-                if stream_flag {
-                    // Single-chunk SSE shim (see README): one delta with the
-                    // full text, one finish chunk, then [DONE].
-                    let c1 = format!("{{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":null}}]}}", jesc(&api.model_id), jesc(&text));
-                    let c2 = format!("{{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish}\"}}]}}", jesc(&api.model_id));
-                    respond_ct(&mut stream, 200, "text/event-stream", &format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n"));
-                } else {
-                    respond(&mut stream, 200, &format!("{{\"id\":\"{cid}\",\"object\":\"chat.completion\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"{finish}\"}}],\"usage\":{{\"prompt_tokens\":{pntok},\"completion_tokens\":{ntok},\"total_tokens\":{}}}}}", jesc(&api.model_id), jesc(&text), pntok + ntok));
-                }
+                respond(&mut stream, 200, &format!("{{\"id\":\"{cid}\",\"object\":\"chat.completion\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"{finish}\"}}],\"usage\":{{\"prompt_tokens\":{pntok},\"completion_tokens\":{ntok},\"total_tokens\":{}}}}}", jesc(&api.model_id), jesc(&text), pntok + ntok));
             }
             Err(e) => openai_err(&mut stream, 500, &e, "server_error"),
         }
@@ -2136,10 +2292,44 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
         let stream_flag = v.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
         let now = unix_now();
         let cid = format!("cmpl-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        if stream_flag {
+            let mut headers_sent = false;
+            let mut idx = 0usize;
+            for prompt in &prompts {
+                for _ in 0..n_choices {
+                    match submit(prompt.clone(), false, &prm, Vec::new(), true) {
+                        Ok(rx) => {
+                            let model = api.model_id.clone();
+                            let mut fmt_piece = |out: &str, _first: bool| -> String {
+                                format!("data: {{\"id\":\"{cid}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"text\":\"{}\",\"index\":{idx},\"finish_reason\":null}}]}}\n\n", unix_now(), jesc(&model), jesc(out))
+                            };
+                            let mut fmt_final = |finish: &str, _ntok: usize, _pntok: usize| -> String {
+                                format!("data: {{\"id\":\"{cid}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"text\":\"\",\"index\":{idx},\"finish_reason\":\"{finish}\"}}]}}\n\n", unix_now(), jesc(&model))
+                            };
+                            if let Err(e) = drive_stream(&mut stream, rx, &prm, "text/event-stream", &mut headers_sent, &mut fmt_piece, &mut fmt_final) {
+                                if !headers_sent {
+                                    openai_err(&mut stream, 500, &e, "server_error");
+                                }
+                                return;
+                            }
+                            idx += 1;
+                        }
+                        Err(e) => {
+                            if !headers_sent {
+                                openai_err(&mut stream, 500, &e, "server_error");
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            let _ = stream.write_all(b"data: [DONE]\n\n");
+            let _ = std::io::Write::flush(&mut stream);
+            return;
+        }
         let mut choices: Vec<String> = Vec::new();
         let mut usage_p = 0usize;
         let mut usage_c = 0usize;
-        let mut chunks = String::new();
         for prompt in &prompts {
             for _ in 0..n_choices {
                 match run_gen(prompt.clone(), false, &prm, Vec::new()) {
@@ -2148,9 +2338,6 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
                         usage_c += ntok;
                         let idx = choices.len();
                         choices.push(format!("{{\"text\":\"{}\",\"index\":{idx},\"finish_reason\":\"{finish}\"}}", jesc(&text)));
-                        if stream_flag {
-                            chunks.push_str(&format!("data: {{\"id\":\"{cid}\",\"object\":\"text_completion\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"text\":\"{}\",\"index\":{idx},\"finish_reason\":\"{finish}\"}}]}}\n\n", jesc(&api.model_id), jesc(&text)));
-                        }
                     }
                     Err(e) => {
                         openai_err(&mut stream, 500, &e, "server_error");
@@ -2159,12 +2346,7 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
                 }
             }
         }
-        if stream_flag {
-            chunks.push_str("data: [DONE]\n\n");
-            respond_ct(&mut stream, 200, "text/event-stream", &chunks);
-        } else {
-            respond(&mut stream, 200, &format!("{{\"id\":\"{cid}\",\"object\":\"text_completion\",\"created\":{now},\"model\":\"{}\",\"choices\":[{}],\"usage\":{{\"prompt_tokens\":{usage_p},\"completion_tokens\":{usage_c},\"total_tokens\":{}}}}}", jesc(&api.model_id), choices.join(","), usage_p + usage_c));
-        }
+        respond(&mut stream, 200, &format!("{{\"id\":\"{cid}\",\"object\":\"text_completion\",\"created\":{now},\"model\":\"{}\",\"choices\":[{}],\"usage\":{{\"prompt_tokens\":{usage_p},\"completion_tokens\":{usage_c},\"total_tokens\":{}}}}}", jesc(&api.model_id), choices.join(","), usage_p + usage_c));
         return;
     }
     // ---- Ollama-compatible endpoints ----
@@ -2215,15 +2397,31 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
         let prm = gen_params_from(&v, true);
         let stream_flag = v.get("stream").and_then(|x| x.as_bool()).unwrap_or(true);
         let t0 = std::time::Instant::now();
+        if stream_flag {
+            match submit(rendered, true, &prm, msg_images, true) {
+                Ok(rx) => {
+                    let model = api.model_id.clone();
+                    let mut headers_sent = false;
+                    let mut fmt_piece = |out: &str, _first: bool| -> String {
+                        format!("{{\"model\":\"{}\",\"created_at\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"done\":false}}\n", jesc(&model), rfc3339(unix_now()), jesc(out))
+                    };
+                    let mut fmt_final = |finish: &str, ntok: usize, pntok: usize| -> String {
+                        let total_ns = t0.elapsed().as_nanos() as u64;
+                        format!("{{\"model\":\"{}\",\"created_at\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"\"}},\"done\":true,\"done_reason\":\"{}\",\"total_duration\":{},\"load_duration\":0,\"prompt_eval_count\":{},\"prompt_eval_duration\":0,\"eval_count\":{},\"eval_duration\":{}}}\n", jesc(&model), rfc3339(unix_now()), finish, total_ns, pntok, ntok, total_ns)
+                    };
+                    if let Err(e) = drive_stream(&mut stream, rx, &prm, "application/x-ndjson", &mut headers_sent, &mut fmt_piece, &mut fmt_final) {
+                        plain_err(&mut stream, 500, &e);
+                    }
+                }
+                Err(e) => plain_err(&mut stream, 500, &e),
+            }
+            return;
+        }
         match run_gen(rendered, true, &prm, msg_images) {
             Ok((text, ntok, pntok, finish)) => {
                 let total_ns = t0.elapsed().as_nanos() as u64;
                 let resp = format!("{{\"model\":\"{}\",\"created_at\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"done\":true,\"done_reason\":\"{}\",\"total_duration\":{},\"load_duration\":0,\"prompt_eval_count\":{},\"prompt_eval_duration\":0,\"eval_count\":{},\"eval_duration\":{}}}", jesc(&api.model_id), rfc3339(unix_now()), jesc(&text), finish, total_ns, pntok, ntok, total_ns);
-                if stream_flag {
-                    respond_ct(&mut stream, 200, "application/x-ndjson", &format!("{resp}\n"));
-                } else {
-                    respond(&mut stream, 200, &resp);
-                }
+                respond(&mut stream, 200, &resp);
             }
             Err(e) => plain_err(&mut stream, 500, &e),
         }
@@ -2247,15 +2445,31 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
         let prm = gen_params_from(&v, true);
         let stream_flag = v.get("stream").and_then(|x| x.as_bool()).unwrap_or(true);
         let t0 = std::time::Instant::now();
+        if stream_flag {
+            match submit(prompt, false, &prm, Vec::new(), true) {
+                Ok(rx) => {
+                    let model = api.model_id.clone();
+                    let mut headers_sent = false;
+                    let mut fmt_piece = |out: &str, _first: bool| -> String {
+                        format!("{{\"model\":\"{}\",\"created_at\":\"{}\",\"response\":\"{}\",\"done\":false}}\n", jesc(&model), rfc3339(unix_now()), jesc(out))
+                    };
+                    let mut fmt_final = |finish: &str, ntok: usize, pntok: usize| -> String {
+                        let total_ns = t0.elapsed().as_nanos() as u64;
+                        format!("{{\"model\":\"{}\",\"created_at\":\"{}\",\"response\":\"\",\"done\":true,\"done_reason\":\"{}\",\"total_duration\":{},\"load_duration\":0,\"prompt_eval_count\":{},\"prompt_eval_duration\":0,\"eval_count\":{},\"eval_duration\":{}}}\n", jesc(&model), rfc3339(unix_now()), finish, total_ns, pntok, ntok, total_ns)
+                    };
+                    if let Err(e) = drive_stream(&mut stream, rx, &prm, "application/x-ndjson", &mut headers_sent, &mut fmt_piece, &mut fmt_final) {
+                        plain_err(&mut stream, 500, &e);
+                    }
+                }
+                Err(e) => plain_err(&mut stream, 500, &e),
+            }
+            return;
+        }
         match run_gen(prompt, false, &prm, Vec::new()) {
             Ok((text, ntok, pntok, finish)) => {
                 let total_ns = t0.elapsed().as_nanos() as u64;
                 let resp = format!("{{\"model\":\"{}\",\"created_at\":\"{}\",\"response\":\"{}\",\"done\":true,\"done_reason\":\"{}\",\"total_duration\":{},\"load_duration\":0,\"prompt_eval_count\":{},\"prompt_eval_duration\":0,\"eval_count\":{},\"eval_duration\":{}}}", jesc(&api.model_id), rfc3339(unix_now()), jesc(&text), finish, total_ns, pntok, ntok, total_ns);
-                if stream_flag {
-                    respond_ct(&mut stream, 200, "application/x-ndjson", &format!("{resp}\n"));
-                } else {
-                    respond(&mut stream, 200, &resp);
-                }
+                respond(&mut stream, 200, &resp);
             }
             Err(e) => plain_err(&mut stream, 500, &e),
         }
@@ -2501,6 +2715,7 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                             presence_penalty: req.presence_penalty,
                             frequency_penalty: req.frequency_penalty,
                             seed: req.seed,
+                            streaming: req.streaming,
                             reply: req.reply,
                         });
                     }
@@ -2678,12 +2893,19 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                     let first = sampler.sample(&mut logits, &history);
                     history.push(first);
                     if stops.contains(&first) {
-                        let _ = p.reply.send(Ok((String::new(), 0, p.prompt_ids.len(), "stop".to_string())));
+                        let _ = p.reply.send(Ok(ServeEvent::Done { text: String::new(), completion_tokens: 0, prompt_tokens: p.prompt_ids.len(), finish: "stop".to_string() }));
                     } else if p.max_tokens <= 1 {
                         let txt = tok.decode(&[first], true);
-                        let _ = p.reply.send(Ok((txt, 1, p.prompt_ids.len(), "length".to_string())));
+                        if p.streaming && !txt.is_empty() {
+                            let _ = p.reply.send(Ok(ServeEvent::Token(txt.clone())));
+                        }
+                        let _ = p.reply.send(Ok(ServeEvent::Done { text: txt, completion_tokens: 1, prompt_tokens: p.prompt_ids.len(), finish: "length".to_string() }));
                     } else if states.len() < max_seqs {
                         states.push(SeqState::clone_from_model(&model));
+                        let first_full = tok.decode(&[first], true);
+                        let sent_text = first_full.trim_end_matches('\u{FFFD}').to_string();
+                        let reply_tx = p.reply.clone();
+                        let streaming = p.streaming;
                         metas.push(ActiveMeta {
                             pending: first,
                             out_ids: vec![first],
@@ -2691,8 +2913,13 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                             sampler,
                             max_tokens: p.max_tokens,
                             prompt_ntok: p.prompt_ids.len(),
+                            streaming,
+                            sent_text: sent_text.clone(),
                             reply: p.reply,
                         });
+                        if streaming && !sent_text.is_empty() {
+                            let _ = reply_tx.send(Ok(ServeEvent::Token(sent_text)));
+                        }
                         if prefill_log {
                             eprintln!("[chunked] t={:.2}s admission complete ({} tok prefilled, actives={})", serve_t0.elapsed().as_secs_f64(), p.prompt_ids.len(), metas.len());
                         }
@@ -2700,7 +2927,10 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                         // Should not happen (admission gated by reserved
                         // slots), but finish with the first token.
                         let txt = tok.decode(&[first], true);
-                        let _ = p.reply.send(Ok((txt, 1, p.prompt_ids.len(), "length".to_string())));
+                        if p.streaming && !txt.is_empty() {
+                            let _ = p.reply.send(Ok(ServeEvent::Token(txt.clone())));
+                        }
+                        let _ = p.reply.send(Ok(ServeEvent::Done { text: txt, completion_tokens: 1, prompt_tokens: p.prompt_ids.len(), finish: "length".to_string() }));
                     }
                 }
             }
@@ -2722,6 +2952,17 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                 } else {
                     metas[b].out_ids.push(next);
                     metas[b].pending = next;
+                    if metas[b].streaming {
+                        let full = tok.decode(&metas[b].out_ids, true);
+                        let stable = full.trim_end_matches('\u{FFFD}');
+                        if let Some(piece) = stable.strip_prefix(&metas[b].sent_text) {
+                            if !piece.is_empty() {
+                                let piece = piece.to_string();
+                                metas[b].sent_text = stable.to_string();
+                                let _ = metas[b].reply.send(Ok(ServeEvent::Token(piece)));
+                            }
+                        }
+                    }
                     if metas[b].out_ids.len() >= metas[b].max_tokens {
                         finished.push(b);
                     }
@@ -2733,8 +2974,15 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                 let meta = metas.swap_remove(b);
                 let _ = states.swap_remove(b);
                 let text = tok.decode(&meta.out_ids, true);
+                if meta.streaming {
+                    if let Some(piece) = text.strip_prefix(&meta.sent_text) {
+                        if !piece.is_empty() {
+                            let _ = meta.reply.send(Ok(ServeEvent::Token(piece.to_string())));
+                        }
+                    }
+                }
                 let finish = if meta.out_ids.len() >= meta.max_tokens { "length" } else { "stop" };
-                let _ = meta.reply.send(Ok((text, meta.out_ids.len(), meta.prompt_ntok, finish.to_string())));
+                let _ = meta.reply.send(Ok(ServeEvent::Done { text, completion_tokens: meta.out_ids.len(), prompt_tokens: meta.prompt_ntok, finish: finish.to_string() }));
             }
         }
         Ok(())
