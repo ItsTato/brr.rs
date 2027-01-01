@@ -284,11 +284,12 @@ prefill, and stop handling are shared):
 - **Legacy brr**: `GET /health`, `POST /completion` (raw prompt,
   greedy-by-default sampler fields, unchanged wire format/output).
 - **OpenAI-compatible**: `GET /v1/models`, `GET /v1/models/{id}`,
-  `POST /v1/chat/completions`, `POST /v1/completions`. Model id is the
-  GGUF file stem; the request `model` field is accepted and ignored
+  `POST /v1/chat/completions`, `POST /v1/completions`. Model id is `LFM3-VL:2B` for the
+  LFM3-VL-2B checkpoint (GGUF file stem otherwise); the request `model` field
+  is accepted and ignored
   (the loaded model always serves). Chat rendering goes through the
-  byte-exact Jinja port (`chat::render_chat`, thinking off unless an
-  Ollama `think: true` arrives). Sampling fields map onto the serve
+  byte-exact Jinja port (`chat::render_chat`, thinking on by default; an
+  Ollama `"think": false` disables it). Sampling fields map onto the serve
   `SamplerConfig` (temperature/top-k/top-p/min-p/repeat/presence/
   frequency penalties + seed; absent fields default to the model card
   temp 0.1/top-k 50, repeat penalty 1.1 Ollama-style / 1.0 OpenAI-style).

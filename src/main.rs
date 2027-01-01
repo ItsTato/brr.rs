@@ -2226,7 +2226,7 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
             openai_err(&mut stream, 400, "multimodal input requires the server to be started with --mmproj", "invalid_request_error");
             return;
         }
-        let opts = ChatOptions { add_generation_prompt: true, enable_thinking: false, preserve_thinking: false };
+        let opts = ChatOptions { add_generation_prompt: true, enable_thinking: true, preserve_thinking: false };
         let rendered = match chat::render_chat(&msgs, &opts) {
             Ok(r) => r,
             Err(e) => {
@@ -2385,7 +2385,7 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
             plain_err(&mut stream, 400, "multimodal input requires the server to be started with --mmproj");
             return;
         }
-        let think = v.get("think").and_then(|x| x.as_bool()).unwrap_or(false);
+        let think = v.get("think").and_then(|x| x.as_bool()).unwrap_or(true);
         let opts = ChatOptions { add_generation_prompt: true, enable_thinking: think, preserve_thinking: false };
         let rendered = match chat::render_chat(&msgs, &opts) {
             Ok(r) => r,
@@ -2554,7 +2554,8 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
         }
         stops.extend_from_slice(&c.stop_ids);
         let max_seqs = c.seqs.max(1);
-        let model_id = c.model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "lfm3-vl-2b".to_string());
+        let stem = c.model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "lfm3-vl-2b".to_string());
+        let model_id = if stem.to_lowercase().starts_with("lfm3-vl-2b") { "LFM3-VL:2B".to_string() } else { stem.clone() };
         let (size_bytes, modified_unix) = std::fs::metadata(&c.model)
             .map(|m| {
                 (
@@ -2563,9 +2564,9 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                 )
             })
             .unwrap_or((0, 0));
-        let quant = if model_id.contains("Q4_K_M") {
+        let quant = if stem.contains("Q4_K_M") {
             "Q4_K_M".to_string()
-        } else if model_id.contains("Q4_K") {
+        } else if stem.contains("Q4_K") {
             "Q4_K".to_string()
         } else {
             "unknown".to_string()
