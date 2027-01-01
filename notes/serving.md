@@ -313,7 +313,15 @@ prefill, and stop handling are shared):
   return a real HTTP error status. Stop strings are applied in the
   handler with suffix holdback (bytes that could still become a stop
   match are withheld until the next piece decides), so streamed text
-  never emits a stop sequence.
+  never emits a stop sequence. Token events are tagged reasoning vs
+  answer by think state in the scheduler (the `</think>` close token's
+  own piece is suppressed — it is not detokenizer-skipped), so OpenAI
+  streams carry `reasoning_content` deltas separate from `content`,
+  and Ollama streams carry `message.thinking` separate from
+  `message.content`; non-streaming `Done` splits by the same boundary.
+  Absent `max_tokens`/`num_predict` means unbounded (until EOS,
+  clamped to remaining context at ingest) — the previous 128-token
+  default truncated replies mid-thought once thinking was enabled.
 - **Multimodal**: with `--mmproj`, chat endpoints accept images —
   OpenAI `image_url` parts carrying base64 `data:` URLs (remote URLs
   are rejected, never fetched) and Ollama per-message `images` base64
