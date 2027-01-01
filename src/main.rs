@@ -1365,8 +1365,11 @@ struct ServeReq {
     /// Prompt already carries the chat-template rendering (incl. BOS);
     /// ingest must not prepend another `<|startoftext|>`.
     chat_rendered: bool,
-    /// Preprocessed vision inputs (grid + patches) in placeholder order.
-    images: Vec<VisionImage>,
+    /// Vision features encoded on the connection thread, in placeholder
+    /// order, flattened `[total_image_tokens, embd]`; empty for text-only.
+    image_feats: Vec<f32>,
+    /// Per-image expanded token counts (grid_h*grid_w/4 each).
+    image_token_counts: Vec<usize>,
     streaming: bool,
     /// Chat request rendered with thinking enabled (generation prompt
     /// ends with THINK_OPEN); scheduler tags reasoning pieces and
@@ -1709,6 +1712,9 @@ struct ServeApiInfo {
     quant: String,
     has_vision: bool,
     context_length: i64,
+    /// Shared vision encoder for API images; connections encode on
+    /// their own threads so the scheduler never stalls on tower compute.
+    encoder: Option<std::sync::Arc<VisionEncoder>>,
 }
 
 fn unix_now() -> i64 {
@@ -2412,6 +2418,18 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
     // (earliest match wins) client-side. Returns (text, completion
     // tokens, prompt tokens, finish_reason).
     let submit = |prompt: String, chat_rendered: bool, prm: &GenParams, images: Vec<VisionImage>, streaming: bool, thinking: bool| -> Result<std::sync::mpsc::Receiver<Result<ServeEvent, String>>, String> {
+        // Encode vision inputs on this connection thread: the tower
+        // compute (~seconds for large images) must not stall the
+        // scheduler thread that batched decode depends on.
+        let mut image_feats: Vec<f32> = Vec::new();
+        let mut image_token_counts: Vec<usize> = Vec::with_capacity(images.len());
+        if !images.is_empty() {
+            let enc = api.encoder.as_ref().ok_or("multimodal input requires serve started with --mmproj")?;
+            for vi in &images {
+                image_token_counts.push(vi.grid_h * vi.grid_w / 4);
+                image_feats.extend_from_slice(&enc.encode(vi).map_err(|e| format!("vision encode: {e}"))?);
+            }
+        }
         let (rtx, rrx) = std::sync::mpsc::channel();
         let req = ServeReq {
             prompt,
@@ -2425,7 +2443,8 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
             frequency_penalty: prm.frequency_penalty,
             seed: prm.seed,
             chat_rendered,
-            images,
+            image_feats,
+            image_token_counts,
             streaming,
             thinking,
             reply: rtx,
@@ -2893,11 +2912,15 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
             None => Model::load_weights(&lm_path, c.threads)?,
         };
         model.init_cache(max_seq);
-        // Optional vision encoder for multimodal API requests (images are
-        // preprocessed in the connection handler; encoding happens at
-        // ingest in this scheduler thread).
-        let encoder: Option<VisionEncoder> = match &c.mmproj {
-            Some(p) => Some(VisionEncoder::load(p).map_err(|e| format!("vision load {}: {e}", p.display()))?),
+        // Optional vision encoder for multimodal API requests. Images are
+        // encoded on connection-handler threads (shared via Arc; encode
+        // takes &self) so tower compute never stalls the scheduler.
+        let encoder: Option<std::sync::Arc<VisionEncoder>> = match &c.mmproj {
+            Some(p) => {
+                let mut enc = VisionEncoder::load(p).map_err(|e| format!("vision load {}: {e}", p.display()))?;
+                enc.set_threads(c.threads.max(1));
+                Some(std::sync::Arc::new(enc))
+            }
             None => None,
         };
         // No eager fp32-panel build: serve matmuls run at t=B<=seqs
@@ -2947,6 +2970,7 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
             quant,
             has_vision: encoder.is_some(),
             context_length: max_seq as i64,
+            encoder: encoder.clone(),
         });
         let listener = std::net::TcpListener::bind((c.host.as_str(), c.port as u16))
             .map_err(|e| format!("bind {}:{}: {e}", c.host, c.port))?;
@@ -3011,7 +3035,7 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
         // state, so it is safe while another admission is mid-prefill.
         macro_rules! ingest {
             ($req:expr) => {{
-                let req = $req;
+                let mut req = $req;
                 let text = if req.chat_rendered || c.no_bos {
                     req.prompt.clone()
                 } else {
@@ -3027,21 +3051,20 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                 // snapshots taken during earlier admissions' prefills
                 // (concurrent clients sharing a system prompt all pass
                 // through ingest before any prefill).
+                let image_feats = std::mem::take(&mut req.image_feats);
+                let image_token_counts = std::mem::take(&mut req.image_token_counts);
+                let has_image_feats = !image_feats.is_empty();
                 let built: Result<(Vec<u32>, Vec<f32>), String> = (|| {
-                    if req.images.is_empty() {
+                    if !has_image_feats {
                         if raw_ids.is_empty() || raw_ids.len() >= max_seq {
                             return Err(format!("prompt too long or empty ({} tokens, ctx {})", raw_ids.len(), max_seq));
                         }
                         let emb = model.embed_ids(&raw_ids);
                         return Ok((raw_ids, emb));
                     }
-                    let enc = encoder.as_ref().ok_or_else(|| "multimodal input requires serve started with --mmproj".to_string())?;
-                    let mut feats = Vec::new();
-                    let mut per_image: Vec<usize> = Vec::with_capacity(req.images.len());
-                    for vi in &req.images {
-                        per_image.push(vi.grid_h * vi.grid_w / 4);
-                        feats.extend_from_slice(&enc.encode(vi).map_err(|e| format!("vision encode: {e}"))?);
-                    }
+                    // Features were encoded on the connection thread.
+                    let feats = image_feats;
+                    let per_image = image_token_counts;
                     let img_tok = tok.token_to_id("<|image|>").ok_or("tokenizer has no <|image|> token")?;
                     let total_img: usize = per_image.iter().sum();
                     let mut ids = Vec::with_capacity(raw_ids.len() + total_img);
@@ -3084,7 +3107,7 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                             emb,
                             offset: 0,
                             restored: false,
-                            has_images: !req.images.is_empty(),
+                            has_images: has_image_feats,
                             max_tokens: eff_max,
                             temperature: req.temperature,
                             top_k: req.top_k,
