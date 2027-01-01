@@ -517,7 +517,13 @@ pub fn quantize_q4k_block_scalar(src: &[f32], out: &mut [u8]) {
         }
         let mn = (-mi).max(0.0);
         let sc = (mx + mn).max(0.0) / 15.0;
-        if sc <= 1e-12 || !sc.is_finite() {
+        if sc <= 1e-12 {
+            // Zero-range group: the scale collapses, but a constant-
+            // negative group still carries its offset (dequantizes to
+            // -mn, not 0). Only the non-finite case zeroes both.
+            sc_f[g] = 0.0;
+            mn_f[g] = mn;
+        } else if !sc.is_finite() {
             sc_f[g] = 0.0;
             mn_f[g] = 0.0;
         } else {
@@ -714,7 +720,10 @@ mod quant_avx2 {
             let mi = hmin_ps(miv);
             let mn = (-mi).max(0.0);
             let sc = (mx + mn).max(0.0) / 15.0;
-            if sc <= 1e-12 || !sc.is_finite() {
+            if sc <= 1e-12 {
+                sc_f[g] = 0.0;
+                mn_f[g] = mn;
+            } else if !sc.is_finite() {
                 sc_f[g] = 0.0;
                 mn_f[g] = 0.0;
             } else {
@@ -921,6 +930,33 @@ mod tests {
             for i in 0..QK_K {
                 assert!((dq[i] - x[bi * QK_K + i]).abs() < 0.2, "roundtrip {} {}", dq[i], x[bi * QK_K + i]);
             }
+        }
+    }
+
+    #[test]
+    fn quantize_block_constant_negative_roundtrip() {
+        // Regression: a constant-negative group collapses sc to 0; the
+        // offset mn must survive so dequant returns the constant, not 0.
+        let mut blk = [0u8; Q4_K_BLOCK_BYTES];
+        quantize_q4k_block_scalar(&[-1.0f32; QK_K], &mut blk);
+        let mut dq = [0f32; QK_K];
+        dequant_q4k_block_opt(&blk, &mut dq);
+        for (i, &v) in dq.iter().enumerate() {
+            assert!((v + 1.0).abs() < 0.01, "const -1 group idx {i}: got {v}");
+        }
+        // Mixed block: one constant-negative group among varied groups.
+        let mut x = [0f32; QK_K];
+        for i in 0..QK_K {
+            x[i] = ((i * 37 % 101) as f32 - 50.0) * 0.02;
+        }
+        for i in 0..32 {
+            x[i] = -2.5;
+        }
+        let mut blk2 = [0u8; Q4_K_BLOCK_BYTES];
+        quantize_q4k_block_scalar(&x, &mut blk2);
+        dequant_q4k_block_opt(&blk2, &mut dq);
+        for i in 0..32 {
+            assert!((dq[i] + 2.5).abs() < 0.08, "mixed const group idx {i}: got {}", dq[i]);
         }
     }
 

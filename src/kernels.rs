@@ -1185,7 +1185,7 @@ pub unsafe fn matmul_q6k_gemm8x4(pool: &Pool, w: &W6, act: &ActB, xq: &XQuant, _
         let yp = yaddr as *mut f32;
         let mut pstart = w0;
         while pstart < w1 {
-            let pend = (pstart + 8).min(w1);
+            let pend = (pstart + gemm_panel_tiles(w.nb)).min(w1);
             for tt in 0..act.ntt {
                 for wt in pstart..pend {
                     tile_8x4_q6(w, act, xq, yp, wt, tt * 4);
@@ -1387,7 +1387,7 @@ pub unsafe fn matmul_q6k_exact(pool: &Pool, w: &W6E, xq: &XQuant, t: usize, y: &
         let yp = yaddr as *mut f32;
         let mut pstart = w0;
         while pstart < w1 {
-            let pend = (pstart + 8).min(w1);
+            let pend = (pstart + gemm_panel_tiles(w.nb)).min(w1);
             for tt in 0..(t / 4) {
                 for wt in pstart..pend {
                     if one_tok {
@@ -1774,6 +1774,46 @@ impl XQuant {
         });
         quantize_groups_par(x, t, cols, 16, &mut out.q16, &mut out.s16, &mut out.sum16, pool);
         fill_actb6_par(&out.q16, t, cols, ng16, ntt, pool, &mut out.actb6.b);
+        out
+    }
+
+    /// XQuant for the bit-exact Q6E GEMM only: flat per-16-group
+    /// `q16`/`s16`/`sum16`, skipping the group-major buffers
+    /// (`q16_gm`, `s16_g`, `sum16_g`) and ActB6 that `tile_8x1_q6e`
+    /// never reads. The flat fields are byte-identical to
+    /// `XQuant::new_no_actb_par(x, t, cols, false, true, pool)` (same
+    /// `quantize_groups_par` math); only the dead transposes are omitted.
+    pub fn new_q6e(x: &[f32], t: usize, cols: usize, pool: &Pool) -> Self {
+        let ng16 = cols / 16;
+        let tpad = (t + 7) / 8 * 8 + 8;
+        let mut out = XQuant {
+            t,
+            cols,
+            q32: Vec::new(),
+            q32_gm: Vec::new(),
+            actb: ActB::default(),
+            actb6: ActB::default(),
+            s32: Vec::new(),
+            sum32: Vec::new(),
+            q16: Vec::new(),
+            q16_gm: Vec::new(),
+            s16: Vec::new(),
+            sum16: Vec::new(),
+            s32_g: Vec::new(),
+            sum32_g: Vec::new(),
+            s16_g: Vec::new(),
+            sum16_g: Vec::new(),
+            ng32: cols / 32,
+            ng16,
+            tpad,
+        };
+        XQ_POOL.with(|p| {
+            let mut p = p.borrow_mut();
+            out.q16 = take_vec(&mut p.q16, t * cols);
+            out.s16 = take_vec(&mut p.s16, t * ng16);
+            out.sum16 = take_vec(&mut p.sum16, t * ng16);
+        });
+        quantize_groups_par(x, t, cols, 16, &mut out.q16, &mut out.s16, &mut out.sum16, pool);
         out
     }
     /// Fused `silu_mul(gate, up)` + [`XQuant::new_gemm8x8`] activation build:
@@ -3424,7 +3464,7 @@ impl Mat {
                     let cols = self.cols;
                     let rows = self.rows;
                     let (y1, y2) = y.split_at_mut(tq * rows);
-                    let xq = XQuant::new_no_actb_par(&x[..tq * cols], tq, cols, false, true, pool);
+                    let xq = XQuant::new_q6e(&x[..tq * cols], tq, cols, pool);
                     unsafe { matmul_q6k_exact(pool, w6e, &xq, tq, y1) };
                     if t > tq {
                         self.matmul(&x[tq * cols..], t - tq, y2, pool);

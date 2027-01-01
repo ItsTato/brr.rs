@@ -1012,14 +1012,14 @@ impl Model {
         if out.len() != vocab {
             out.resize(vocab, 0.0);
         }
-        let res = self.forward_core(input, t, &[], false, false, false, true, Some(&mut out[..vocab]));
+        let res = self.forward_core(input, t, &[], false, false, false, true, true, Some(&mut out[..vocab]));
         debug_assert!(res.logits.is_empty());
     }
 
     /// Run the backbone without the final norm / LM head (intermediate
     /// chunked-prefill chunks in `serve`, whose logits are discarded).
     pub fn forward_embeddings_hidden(&mut self, input: &[f32], t: usize) {
-        let res = self.forward_core(input, t, &[], false, false, false, false, None);
+        let res = self.forward_core(input, t, &[], false, false, false, false, true, None);
         debug_assert!(res.logits.is_empty());
     }
 
@@ -1036,15 +1036,15 @@ impl Model {
     /// snapshot for rollback (see `rollback_to`).
     pub fn forward_verify(&mut self, ids: &[u32], tap_layers: &[usize]) -> ForwardExOut {
         let emb = self.embed_ids(ids);
-        self.forward_core(&emb, ids.len(), tap_layers, true, true, true, true, None)
+        self.forward_core(&emb, ids.len(), tap_layers, true, true, true, true, true, None)
     }
 
     /// Like [`Model::forward_verify`] but skips copying the last row of
     /// logits into `ForwardExOut::logits`; the all-rows logits remain in
     /// `last_logits_all` for penalty-aware verification.
-    pub fn forward_verify_argmax(&mut self, ids: &[u32], tap_layers: &[usize]) -> ForwardExOut {
+    pub fn forward_verify_argmax(&mut self, ids: &[u32], tap_layers: &[usize], want_argmax: bool) -> ForwardExOut {
         let emb = self.embed_ids(ids);
-        self.forward_core(&emb, ids.len(), tap_layers, true, true, false, true, None)
+        self.forward_core(&emb, ids.len(), tap_layers, true, true, false, true, want_argmax, None)
     }
 
     /// Raw logits for every row `[t, vocab]` of the most recent all-rows
@@ -1093,7 +1093,7 @@ impl Model {
     /// row and returns per-row argmax. With `capture_conv`, records
     /// short-conv histories/gated rows for `rollback_to`.
     pub fn forward_embeddings_ex(&mut self, input: &[f32], t: usize, tap_layers: &[usize], all_logits: bool, capture_conv: bool) -> ForwardExOut {
-        self.forward_core(input, t, tap_layers, all_logits, capture_conv, true, true, None)
+        self.forward_core(input, t, tap_layers, all_logits, capture_conv, true, true, true, None)
     }
 
     /// Forward over `t` embeddings, optionally split into sequential
@@ -1105,14 +1105,14 @@ impl Model {
     /// chunked. Each chunk appends to the same KV/conv caches at
     /// `self.pos`, so chunk composition is the sequential prefill.
     #[allow(clippy::too_many_arguments)]
-    fn forward_core(&mut self, input: &[f32], t: usize, tap_layers: &[usize], all_logits: bool, capture_conv: bool, want_last_logits: bool, compute_head: bool, mut out_logits: Option<&mut [f32]>) -> ForwardExOut {
+    fn forward_core(&mut self, input: &[f32], t: usize, tap_layers: &[usize], all_logits: bool, capture_conv: bool, want_last_logits: bool, compute_head: bool, want_argmax: bool, mut out_logits: Option<&mut [f32]>) -> ForwardExOut {
         let d = self.config.n_embd;
         assert_eq!(input.len(), t * d);
         if all_logits || capture_conv {
-            return self.forward_core_once(input, t, tap_layers, all_logits, capture_conv, want_last_logits, compute_head, out_logits);
+            return self.forward_core_once(input, t, tap_layers, all_logits, capture_conv, want_last_logits, compute_head, want_argmax, out_logits);
         }
         let Some(chunk) = chunk_mode_for(t) else {
-            return self.forward_core_once(input, t, tap_layers, all_logits, capture_conv, want_last_logits, compute_head, out_logits);
+            return self.forward_core_once(input, t, tap_layers, all_logits, capture_conv, want_last_logits, compute_head, want_argmax, out_logits);
         };
         let plan = chunk_plan(t, chunk);
         let mut off = 0usize;
@@ -1128,6 +1128,7 @@ impl Model {
                 false,
                 want_last_logits && last,
                 compute_head && last,
+                want_argmax,
                 if last { out_logits.take() } else { None },
             );
             taps_all.extend(out.taps);
@@ -1140,7 +1141,7 @@ impl Model {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn forward_core_once(&mut self, input: &[f32], t: usize, tap_layers: &[usize], all_logits: bool, capture_conv: bool, want_last_logits: bool, compute_head: bool, mut out_logits: Option<&mut [f32]>) -> ForwardExOut {
+    fn forward_core_once(&mut self, input: &[f32], t: usize, tap_layers: &[usize], all_logits: bool, capture_conv: bool, want_last_logits: bool, compute_head: bool, want_argmax: bool, mut out_logits: Option<&mut [f32]>) -> ForwardExOut {
         let d = self.config.n_embd;
         assert_eq!(input.len(), t * d);
         if t == 0 {
@@ -1988,7 +1989,9 @@ impl Model {
             let logits_all: &mut [f32] = &mut logits_all_v[..t * vocab];
             self.token_embd.matmul(&hall, t, &mut *logits_all, &self.pool);
             prof_add(7, tp);
-            let argmax_all: Vec<u32> = {
+            let argmax_all: Vec<u32> = if !want_argmax {
+                Vec::new()
+            } else {
                 let nt = self.pool.threads().min(vocab.max(1));
                 if nt <= 1 || t == 0 {
                     (0..t).map(|r| crate::sampler::argmax(&logits_all[r * vocab..(r + 1) * vocab])).collect()
@@ -4587,13 +4590,13 @@ mod tests {
             let mut st2 = 0xabcdef0123456789u64;
             let mut r2 = move || { st2 = st2.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((st2 >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0 };
             let mut m = build(kinds, threads, &mut r2);
-            let whole = m.forward_core_once(&input, t, &[], false, false, true, true, None).logits;
+            let whole = m.forward_core_once(&input, t, &[], false, false, true, true, true, None).logits;
             m.reset();
             let mut chunked = Vec::new();
             let mut off = 0usize;
             for &c in chunks {
                 let last = off + c == t;
-                let out = m.forward_core_once(&input[off * d..(off + c) * d], c, &[], false, false, last, last, None);
+                let out = m.forward_core_once(&input[off * d..(off + c) * d], c, &[], false, false, last, last, true, None);
                 if last { chunked = out.logits; }
                 off += c;
             }

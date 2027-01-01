@@ -605,8 +605,9 @@ impl<'a> SpecGen<'a> {
             }
             // DSpark still active: one-row verify keeps model/draft
             // positions in sync (captures taps for injection).
-            let vo = self.model.forward_verify_argmax(&[anchor], &self.tap_layers);
-            let tok = if sampler.greedy_penalties_active() {
+            let pen = sampler.greedy_penalties_active();
+            let vo = self.model.forward_verify_argmax(&[anchor], &self.tap_layers, !pen);
+            let tok = if pen {
                 let (_, ids) = sampler.greedy_verify_rows(self.model.last_logits_all(1), &[], history);
                 ids[0]
             } else {
@@ -636,8 +637,9 @@ impl<'a> SpecGen<'a> {
         verify_in.extend_from_slice(&draft_tokens);
         let want_taps = self.draft.is_some() && !self.dspark_off;
         let tap_arg: &[usize] = if want_taps { &self.tap_layers } else { &[] };
-        let vo = self.model.forward_verify_argmax(&verify_in, tap_arg);
-        let (accepted, ids) = if sampler.greedy_penalties_active() {
+        let pen = sampler.greedy_penalties_active();
+        let vo = self.model.forward_verify_argmax(&verify_in, tap_arg, !pen);
+        let (accepted, ids) = if pen {
             let t = verify_in.len();
             sampler.greedy_verify_rows(self.model.last_logits_all(t), &draft_tokens, history)
         } else {

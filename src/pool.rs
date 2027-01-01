@@ -118,7 +118,11 @@ impl Pool {
     /// `Pool::run` (no nested parallelism).
     pub fn run<F: Fn(usize) + Sync>(&self, f: F) {
         if self.n <= 1 || !self.enabled.load(Ordering::Relaxed) {
-            f(0);
+            // Serial fallback must still invoke every worker index:
+            // partitioned closures assume 0..n coverage.
+            for idx in 0..self.n {
+                f(idx);
+            }
             return;
         }
         let notify_start = {
@@ -312,11 +316,14 @@ mod tests {
     fn run_disabled_is_sequential() {
         let pool = Pool::new(4);
         pool.set_enabled(false);
-        let count = AtomicUsize::new(0);
-        pool.run(|_| {
-            count.fetch_add(1, Ordering::SeqCst);
+        let seen = std::sync::Mutex::new([false; 4]);
+        pool.run(|idx| {
+            seen.lock().unwrap()[idx] = true;
         });
-        assert_eq!(count.load(Ordering::SeqCst), 1);
+        let seen = seen.lock().unwrap();
+        for i in 0..4 {
+            assert!(seen[i], "disabled run must invoke worker {i}");
+        }
     }
 
     #[test]
