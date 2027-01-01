@@ -25,7 +25,7 @@ use std::arch::x86_64::*;
 /// not explicitly off (`0`/`false`/`off`/`no`, case-insensitive, trimmed).
 /// Unset = false. This makes `BRR_W6=0` disable the path instead of
 /// silently enabling it (the presence-only trap).
-pub(crate) fn env_on(name: &str) -> bool {
+pub fn env_on(name: &str) -> bool {
     match std::env::var(name) {
         Ok(v) => {
             let v = v.trim();

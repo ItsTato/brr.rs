@@ -373,6 +373,36 @@ impl PrefixSnap {
         Self { pos, full, ring, conv: model.conv_states.clone(), logits: None }
     }
 
+    /// Capture from a finished batched sequence's caches (multi-turn
+    /// retention): same layout/invariants as [`PrefixSnap::capture`],
+    /// sourced from `SeqState` KV instead of the single-seq model.
+    /// `state.pos` tokens are in KV; the caller keys the snapshot by
+    /// exactly those tokens.
+    pub fn capture_from_seq(state: &SeqState, model: &Model) -> Self {
+        let pos = state.pos;
+        let hd = model.config.head_dim;
+        let nkv = model.config.n_head_kv;
+        let mut full = Vec::new();
+        let mut ring = Vec::new();
+        for (li, kind) in model.config.layer_kinds.iter().enumerate() {
+            match kind {
+                LayerKind::Full => {
+                    let c = state.kv[li].as_ref().unwrap();
+                    let (k, v) = compact_kv_rows_par(&c.k, &c.v, c.cap, hd, nkv, pos, &model.pool);
+                    full.push((li, k, v));
+                }
+                LayerKind::Sliding => {
+                    let c = state.kv[li].as_ref().unwrap();
+                    let valid = pos.min(c.cap);
+                    let (k, v) = compact_kv_rows_par(&c.k, &c.v, c.cap, hd, nkv, valid, &model.pool);
+                    ring.push((li, k, v));
+                }
+                LayerKind::Conv => {}
+            }
+        }
+        Self { pos, full, ring, conv: state.conv.clone(), logits: None }
+    }
+
     /// Resident bytes a capture at `pos` would produce, computed from
     /// config/cache shapes without copying (budget pre-checks; must
     /// track [`PrefixSnap::approx_bytes`] of the captured snapshot).

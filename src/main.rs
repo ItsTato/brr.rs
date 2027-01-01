@@ -1390,6 +1390,9 @@ struct ActiveMeta {
     in_think: bool,
     answer_started: bool,
     reasoning_ids: Vec<u32>,
+    /// Image admission: excluded from finished-KV retention (its
+    /// embeddings are not determined by token ids alone).
+    has_images: bool,
     /// Text already emitted as `Token` events (stable prefix of the
     /// decoded output, trailing U+FFFD held back for split chars).
     sent_text: String,
@@ -3017,6 +3020,9 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
         let serve_t0 = std::time::Instant::now();
         let embd = model.config.n_embd;
         let prefix_cache_on = std::env::var("BRR_PREFIX_CACHE").map(|v| v != "0").unwrap_or(true);
+        // Retain finished sequences' KV as prefix snapshots for
+        // multi-turn reuse (next turn prefills only its new suffix).
+        let retain_kv = !brr::kernels::env_on("BRR_NO_RETAIN_KV");
         let prefix_log = std::env::var_os("BRR_PREFIX_LOG").is_some();
         // LRU-ordered (oldest first) prefix snapshots: (token prefix,
         // cache state at its end). Lookup is non-destructive — entries
@@ -3344,6 +3350,7 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                             in_think,
                             answer_started: false,
                             reasoning_ids,
+                            has_images: p.has_images,
                             sent_text: sent_text.clone(),
                             reply: p.reply,
                         });
@@ -3452,7 +3459,32 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
             finished.sort_unstable_by(|a, b| b.cmp(a));
             for b in finished {
                 let meta = metas.swap_remove(b);
-                let _ = states.swap_remove(b);
+                let st = states.swap_remove(b);
+                // Multi-turn retention: keep the finished sequence's KV
+                // as a prefix snapshot keyed by the tokens actually in
+                // KV (history[..st.pos]; the last sampled token was
+                // never forwarded), so the next turn — same history plus
+                // a new user message — prefills only its new suffix.
+                // Text-only and budget-gated like chunk captures.
+                if retain_kv && prefix_cache_on && !meta.has_images {
+                    let est = PrefixSnap::estimate_bytes(&model, st.pos, false);
+                    if prefix_budget_bytes == 0 || est <= prefix_budget_bytes {
+                        let snap = PrefixSnap::capture_from_seq(&st, &model);
+                        let key: Vec<u32> = meta.history[..st.pos].to_vec();
+                        if let Some(idx) = prefix_snaps.iter().position(|(pre, s)| s.pos == snap.pos && *pre == key) {
+                            prefix_snaps.remove(idx);
+                        }
+                        prefix_snaps.push((key, snap));
+                        while prefix_snaps.len() > prefix_max_entries.max(1)
+                            || (prefix_budget_bytes > 0 && prefix_snaps.iter().map(|(_, s)| s.approx_bytes()).sum::<usize>() > prefix_budget_bytes)
+                        {
+                            prefix_snaps.remove(0);
+                        }
+                        if prefix_log {
+                            eprintln!("[prefix] retained finished seq ({} tok, {} cached)", st.pos, prefix_snaps.len());
+                        }
+                    }
+                }
                 let text = tok.decode(&meta.out_ids, true);
                 if meta.streaming {
                     if let Some(piece) = text.strip_prefix(&meta.sent_text) {
