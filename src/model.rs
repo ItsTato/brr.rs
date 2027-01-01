@@ -1379,6 +1379,68 @@ impl Model {
         // this layer's pre-norm into `h` (see the end of the loop body), so
         // the back-to-back norm pool region at the top can be skipped.
         let mut h_ready = false;
+        // Env toggles resolved once per forward (were re-read per layer,
+        // allocating an OsString each time); value-aware semantics.
+        let no_blocked_attn = crate::kernels::env_on("BRR_NO_BLOCKED_ATTN");
+        let no_attn_gqa = crate::kernels::env_on("BRR_NO_ATTN_GQA");
+        let silu_fused_ok = !crate::kernels::env_on("BRR_NO_SILU_FUSED_XQ");
+        let use_blocked_base = !no_blocked_attn && crate::kernels::has_avx2() && self.config.head_dim % 8 == 0;
+        // Pass-2 LPT plans depend only on (t, start, sliding, win, nt,
+        // use_blocked) — identical for every layer of a kind within this
+        // forward — so build each kind once here instead of sorting and
+        // greedily assigning tasks 24x per forward.
+        let lpt_nt = self.pool.threads();
+        let win_cfg = self.config.sliding_window;
+        let build_lpt = |sliding: bool| -> Vec<Vec<(usize, usize)>> {
+            let mut tasks: Vec<(usize, usize, u64)> = Vec::new();
+            for wid in 0..lpt_nt {
+                let (a, b) = crate::pool::split_range(t, lpt_nt, wid);
+                if use_blocked_base {
+                    let mut tb = a;
+                    while tb + 8 <= b {
+                        let p0 = start + tb;
+                        let p7 = p0 + 7;
+                        let j_lo = if sliding { (p0 + 1).saturating_sub(win_cfg) } else { 0 };
+                        let cnt = (p7 - j_lo + 1) as u64;
+                        tasks.push((tb, 8, cnt * 8));
+                        tb += 8;
+                    }
+                    for ti in tb..b {
+                        let p = start + ti;
+                        let j0 = if sliding { (p + 1).saturating_sub(win_cfg) } else { 0 };
+                        let npos = (p + 1 - j0) as u64;
+                        tasks.push((ti, 1, npos * 2));
+                    }
+                } else {
+                    for ti in a..b {
+                        let p = start + ti;
+                        let j0 = if sliding { (p + 1).saturating_sub(win_cfg) } else { 0 };
+                        let npos = (p + 1 - j0) as u64;
+                        tasks.push((ti, 1, npos * 2));
+                    }
+                }
+            }
+            let mut order: Vec<usize> = (0..tasks.len()).collect();
+            order.sort_by(|&i, &j| tasks[j].2.cmp(&tasks[i].2));
+            let mut loads = vec![0u64; lpt_nt];
+            let mut assigns: Vec<Vec<(usize, usize)>> = vec![Vec::new(); lpt_nt];
+            for &i in &order {
+                let mut best = 0usize;
+                for w in 1..lpt_nt {
+                    if loads[w] < loads[best] {
+                        best = w;
+                    }
+                }
+                loads[best] += tasks[i].2;
+                assigns[best].push((tasks[i].0, tasks[i].1));
+            }
+            assigns
+        };
+        let (lpt_full, lpt_sliding): (Option<Vec<Vec<(usize, usize)>>>, Option<Vec<Vec<(usize, usize)>>>) = if t >= 32 && lpt_nt > 1 {
+            (Some(build_lpt(false)), Some(build_lpt(true)))
+        } else {
+            (None, None)
+        };
         for li in 0..self.config.n_layer {
             if let Some(k) = tap_map[li] {
                 for r in 0..t {
@@ -1610,8 +1672,8 @@ impl Model {
                         let max_pos = start + t;
                         let max_npos = if sliding { win.min(max_pos) } else { max_pos };
                         let out_addr = attn_out.as_mut_ptr() as usize;
-                        let use_blocked = std::env::var_os("BRR_NO_BLOCKED_ATTN").is_none() && crate::kernels::has_avx2() && hd % 8 == 0;
-                        let attn_gqa = use_blocked && std::env::var_os("BRR_NO_ATTN_GQA").is_none();
+                        let use_blocked = use_blocked_base;
+                        let attn_gqa = use_blocked && !no_attn_gqa;
                         // Scalar-tail queries (the `t % 8` remainder) go through
                         // the GQA-grouped kernels when eligible: each KV row is
                         // streamed once per 4-head group instead of once per
@@ -1623,7 +1685,7 @@ impl Model {
                         // kernel keeps the per-position mul+add order of
                         // `axpy_f32`), so tail outputs stay bit-identical to
                         // the previous scalar tail (see `decode_gqa_matches_per_head`).
-                        let tail_gqa = nrep == 4 && hd % 32 == 0 && crate::kernels::has_avx2() && std::env::var_os("BRR_NO_ATTN_GQA").is_none();
+                        let tail_gqa = nrep == 4 && hd % 32 == 0 && crate::kernels::has_avx2() && !no_attn_gqa;
                         let scalar_one = |ti: usize, scores: &mut [f32]| {
                             attn_tail_range(q, gate, cache, nq, d, nheads, nrep, hd, start, ti, ti + 1, 0, nheads, sliding, win, scale, out_addr, scores, tail_gqa);
                         };
@@ -1647,7 +1709,12 @@ impl Model {
                             }
                             let j_lo = j_lo_b[0];
                             let j_hi = poses[7];
-                            let sstride = max_npos + 8;
+                            // Per-block stride: score kernels only write
+                            // b*sstride + (j-j_lo) for j in j_lo..=j_hi
+                            // (verified in kernels.rs), so early blocks of
+                            // long prefills keep scores cache-local instead
+                            // of striding over the whole prompt.
+                            let sstride = ((j_hi - j_lo + 1) + 8).min(max_npos + 8);
                             for hh in 0..nheads {
                                 let kvh = hh / nrep;
                                 let kbase = kvh * cap * hd;
@@ -1727,7 +1794,7 @@ impl Model {
                             }
                             let j_lo = j_lo_b[0];
                             let j_hi = poses[7];
-                            let sstride = max_npos + 8;
+                            let sstride = ((j_hi - j_lo + 1) + 8).min(max_npos + 8);
                             let shead = 8 * sstride;
                             const JT: usize = 48;
                             for kvh in 0..nkv_heads {
@@ -1874,8 +1941,7 @@ impl Model {
                                     return;
                                 }
                                 let (h0, h1) = crate::pool::split_range(nheads, nt, wid);
-                                let sstride = max_npos + 8;
-                                with_score_scratch(&ATTN_SCORES8, 8 * sstride, |scores8| {
+                                with_score_scratch(&ATTN_SCORES8, 8 * (max_npos + 8), |scores8| {
                                 let mut tb = 0usize;
                                 while tb + 8 <= t {
                                     let mut poses = [0usize; 8];
@@ -1886,6 +1952,7 @@ impl Model {
                                     }
                                     let j_lo = j_lo_b[0];
                                     let j_hi = poses[7];
+                                    let sstride = ((j_hi - j_lo + 1) + 8).min(max_npos + 8);
                                     for hh in h0..h1 {
                                         let kvh = hh / nrep;
                                         let kbase = kvh * cap * hd;
@@ -1963,49 +2030,8 @@ impl Model {
                             // attention causal cost grows with query position, so
                             // contiguous splits left the last worker ~1.75x over
                             // the ideal share.
-                            let nt = self.pool.threads();
-                            let mut tasks: Vec<(usize, usize, u64)> = Vec::new();
-                            for wid in 0..nt {
-                                let (a, b) = crate::pool::split_range(t, nt, wid);
-                                if use_blocked {
-                                    let mut tb = a;
-                                    while tb + 8 <= b {
-                                        let p0 = start + tb;
-                                        let p7 = p0 + 7;
-                                        let j_lo = if sliding { (p0 + 1).saturating_sub(win) } else { 0 };
-                                        let cnt = (p7 - j_lo + 1) as u64;
-                                        tasks.push((tb, 8, cnt * 8));
-                                        tb += 8;
-                                    }
-                                    for ti in tb..b {
-                                        let p = start + ti;
-                                        let j0 = if sliding { (p + 1).saturating_sub(win) } else { 0 };
-                                        let npos = (p + 1 - j0) as u64;
-                                        tasks.push((ti, 1, npos * 2));
-                                    }
-                                } else {
-                                    for ti in a..b {
-                                        let p = start + ti;
-                                        let j0 = if sliding { (p + 1).saturating_sub(win) } else { 0 };
-                                        let npos = (p + 1 - j0) as u64;
-                                        tasks.push((ti, 1, npos * 2));
-                                    }
-                                }
-                            }
-                            let mut order: Vec<usize> = (0..tasks.len()).collect();
-                            order.sort_by(|&i, &j| tasks[j].2.cmp(&tasks[i].2));
-                            let mut loads = vec![0u64; nt];
-                            let mut assigns: Vec<Vec<(usize, usize)>> = vec![Vec::new(); nt];
-                            for &i in &order {
-                                let mut best = 0usize;
-                                for w in 1..nt {
-                                    if loads[w] < loads[best] {
-                                        best = w;
-                                    }
-                                }
-                                loads[best] += tasks[i].2;
-                                assigns[best].push((tasks[i].0, tasks[i].1));
-                            }
+                            let nt = lpt_nt;
+                            let assigns = if sliding { lpt_sliding.as_ref() } else { lpt_full.as_ref() }.expect("lpt plan precomputed for t >= 32");
                             let pool = &self.pool;
                             pool.run(|wid| {
                                 if wid >= nt {
@@ -2099,7 +2125,7 @@ impl Model {
             // back for Q6_K down / small t. BRR_NO_SILU_FUSED_XQ forces
             // the unfused pair.
             let tp_s = std::time::Instant::now();
-            let fused_silu = std::env::var_os("BRR_NO_SILU_FUSED_XQ").is_none()
+            let fused_silu = silu_fused_ok
                 && layer.ffn_down.matmul_silu_mul(&gate_f, &up_f, t, &mut *down, &self.pool);
             if fused_silu {
                 prof_add(15, tp_s);
