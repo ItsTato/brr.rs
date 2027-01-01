@@ -146,6 +146,47 @@ fn quantize_groups(x: &[f32], t: usize, cols: usize, group: usize, q: &mut Vec<i
     }
 }
 
+/// Slice-based clone of [`quantize_groups`]' scalar loop (reached only
+/// when AVX2 is unavailable, matching that path's math exactly) for use
+/// on sub-ranges inside fused quantize+fill regions.
+fn quantize_groups_slice(x: &[f32], t: usize, cols: usize, group: usize, q: &mut [i8], s: &mut [f32], sum: &mut [f32]) {
+    let ng = cols / group;
+    debug_assert_eq!(q.len(), t * cols);
+    debug_assert_eq!(s.len(), t * ng);
+    debug_assert_eq!(sum.len(), t * ng);
+    for ti in 0..t {
+        let row = &x[ti * cols..(ti + 1) * cols];
+        for g in 0..ng {
+            let xg = &row[g * group..(g + 1) * group];
+            let mut maxabs = 0f32;
+            let mut sx = 0f32;
+            for &v in xg {
+                let a = v.abs();
+                if a > maxabs {
+                    maxabs = a;
+                }
+                sx += v;
+            }
+            let idx = ti * ng + g;
+            sum[idx] = sx;
+            if maxabs == 0.0 {
+                s[idx] = 0.0;
+                for j in 0..group {
+                    q[ti * cols + g * group + j] = 0;
+                }
+            } else {
+                let scale = maxabs / 127.0;
+                let inv = 127.0 / maxabs;
+                s[idx] = scale;
+                for j in 0..group {
+                    let v = (xg[j] * inv).round().clamp(-127.0, 127.0) as i8;
+                    q[ti * cols + g * group + j] = v;
+                }
+            }
+        }
+    }
+}
+
 fn fill_group_major(v: &[f32], ng: usize, t: usize, tpad: usize, out: &mut [f32]) {
     debug_assert_eq!(out.len(), ng * tpad);
     for g in 0..ng {
@@ -952,6 +993,136 @@ fn fill_actb_par(q32: &[i8], t: usize, cols: usize, ng: usize, ntt: usize, pool:
     }
 }
 
+/// Fused quantize + ActB fill for the 8x8 Q4_K GEMM activation: one
+/// pool region partitioned by 4-token tiles — each worker quantizes its
+/// tokens, then fills their ActB tiles from its own quantized rows.
+/// Per-token/per-tile math is the existing quantizer/`fill_actb_range`
+/// code verbatim, so the buffers are byte-identical to the two-region
+/// build (`quantize_groups_par` + `fill_actb_par`); small shapes keep
+/// the two-region path. Removes one fork-join barrier (and the cold
+/// q32 re-read between regions) per GEMM activation build.
+fn quantize_fill_gemm8x8(x: &[f32], t: usize, cols: usize, ng32: usize, ntt: usize, q32: &mut Vec<i8>, s32: &mut Vec<f32>, sum32: &mut Vec<f32>, b: &mut [i8], pool: &Pool) {
+    let nt = pool.threads().min(ntt.max(1));
+    if nt <= 1 || ntt < 2 {
+        quantize_groups_par(x, t, cols, 32, q32, s32, sum32, pool);
+        fill_actb_par(q32, t, cols, ng32, ntt, pool, b);
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = has_avx2();
+    let qaddr = q32.as_mut_ptr() as usize;
+    let saddr = s32.as_mut_ptr() as usize;
+    let sumaddr = sum32.as_mut_ptr() as usize;
+    let xaddr = x.as_ptr() as usize;
+    let baddr = b.as_mut_ptr() as usize;
+    let qlen = q32.len();
+    pool.run(|idx| {
+        if idx >= nt {
+            return;
+        }
+        let (a, e) = split_range(ntt, nt, idx);
+        let t0 = a * 4;
+        let t1 = (e * 4).min(t);
+        if t0 >= t1 {
+            return;
+        }
+        unsafe {
+            let xs = std::slice::from_raw_parts((xaddr as *const f32).add(t0 * cols), (t1 - t0) * cols);
+            let qp = (qaddr as *mut i8).add(t0 * cols);
+            let sp = (saddr as *mut f32).add(t0 * ng32);
+            let sup = (sumaddr as *mut f32).add(t0 * ng32);
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                avx2::quantize_groups_avx2(xs, t1 - t0, ng32, cols, 32, qp, sp, sup);
+            } else {
+                quantize_groups_slice(
+                    xs,
+                    t1 - t0,
+                    cols,
+                    32,
+                    &mut *std::ptr::slice_from_raw_parts_mut(qp as *mut i8, (t1 - t0) * cols),
+                    &mut *std::ptr::slice_from_raw_parts_mut(sp, (t1 - t0) * ng32),
+                    &mut *std::ptr::slice_from_raw_parts_mut(sup, (t1 - t0) * ng32),
+                );
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            quantize_groups_slice(
+                xs,
+                t1 - t0,
+                cols,
+                32,
+                &mut *std::ptr::slice_from_raw_parts_mut(qp as *mut i8, (t1 - t0) * cols),
+                &mut *std::ptr::slice_from_raw_parts_mut(sp, (t1 - t0) * ng32),
+                &mut *std::ptr::slice_from_raw_parts_mut(sup, (t1 - t0) * ng32),
+            );
+            let q = std::slice::from_raw_parts(qaddr as *const i8, qlen);
+            fill_actb_range(q, t, cols, ng32, a, e, baddr as *mut i8);
+        }
+    });
+}
+
+/// Fused quantize + ActB6 fill for the 8x4 Q6_K GEMM activation; see
+/// [`quantize_fill_gemm8x8`] (same one-region tile partitioning).
+fn quantize_fill_gemm6(x: &[f32], t: usize, cols: usize, ng16: usize, ntt: usize, q16: &mut Vec<i8>, s16: &mut Vec<f32>, sum16: &mut Vec<f32>, b: &mut [i8], pool: &Pool) {
+    let nt = pool.threads().min(ntt.max(1));
+    if nt <= 1 || ntt < 2 {
+        quantize_groups_par(x, t, cols, 16, q16, s16, sum16, pool);
+        fill_actb6_par(q16, t, cols, ng16, ntt, pool, b);
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = has_avx2();
+    let qaddr = q16.as_mut_ptr() as usize;
+    let saddr = s16.as_mut_ptr() as usize;
+    let sumaddr = sum16.as_mut_ptr() as usize;
+    let xaddr = x.as_ptr() as usize;
+    let baddr = b.as_mut_ptr() as usize;
+    let qlen = q16.len();
+    pool.run(|idx| {
+        if idx >= nt {
+            return;
+        }
+        let (a, e) = split_range(ntt, nt, idx);
+        let t0 = a * 4;
+        let t1 = (e * 4).min(t);
+        if t0 >= t1 {
+            return;
+        }
+        unsafe {
+            let xs = std::slice::from_raw_parts((xaddr as *const f32).add(t0 * cols), (t1 - t0) * cols);
+            let qp = (qaddr as *mut i8).add(t0 * cols);
+            let sp = (saddr as *mut f32).add(t0 * ng16);
+            let sup = (sumaddr as *mut f32).add(t0 * ng16);
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                avx2::quantize_groups_avx2(xs, t1 - t0, ng16, cols, 16, qp, sp, sup);
+            } else {
+                quantize_groups_slice(
+                    xs,
+                    t1 - t0,
+                    cols,
+                    16,
+                    &mut *std::ptr::slice_from_raw_parts_mut(qp as *mut i8, (t1 - t0) * cols),
+                    &mut *std::ptr::slice_from_raw_parts_mut(sp, (t1 - t0) * ng16),
+                    &mut *std::ptr::slice_from_raw_parts_mut(sup, (t1 - t0) * ng16),
+                );
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            quantize_groups_slice(
+                xs,
+                t1 - t0,
+                cols,
+                16,
+                &mut *std::ptr::slice_from_raw_parts_mut(qp as *mut i8, (t1 - t0) * cols),
+                &mut *std::ptr::slice_from_raw_parts_mut(sp, (t1 - t0) * ng16),
+                &mut *std::ptr::slice_from_raw_parts_mut(sup, (t1 - t0) * ng16),
+            );
+            let q = std::slice::from_raw_parts(qaddr as *const i8, qlen);
+            fill_actb6_range(q, t, cols, ng16, a, e, baddr as *mut i8);
+        }
+    });
+}
+
 /// Parallel per-group quantization into pre-sized flat buffers.
 fn quantize_groups_par(x: &[f32], t: usize, cols: usize, group: usize, q: &mut Vec<i8>, s: &mut Vec<f32>, sum: &mut Vec<f32>, pool: &Pool) {
     let ng = cols / group;
@@ -1751,8 +1922,7 @@ impl XQuant {
             out.sum32 = take_vec(&mut p.sum32, t * ng32);
             out.actb = ActB { t, cols, ng: ng32, ntt, b: take_vec(&mut p.actb_b, ntt * ng32 * 128) };
         });
-        quantize_groups_par(x, t, cols, 32, &mut out.q32, &mut out.s32, &mut out.sum32, pool);
-        fill_actb_par(&out.q32, t, cols, ng32, ntt, pool, &mut out.actb.b);
+        quantize_fill_gemm8x8(x, t, cols, ng32, ntt, &mut out.q32, &mut out.s32, &mut out.sum32, &mut out.actb.b, pool);
         out
     }
 
@@ -1789,8 +1959,7 @@ impl XQuant {
             out.sum16 = take_vec(&mut p.sum16, t * ng16);
             out.actb6 = ActB { t, cols, ng: ng16, ntt, b: take_vec(&mut p.actb6_b, ntt * ng16 * 2 * 4 * 32) };
         });
-        quantize_groups_par(x, t, cols, 16, &mut out.q16, &mut out.s16, &mut out.sum16, pool);
-        fill_actb6_par(&out.q16, t, cols, ng16, ntt, pool, &mut out.actb6.b);
+        quantize_fill_gemm6(x, t, cols, ng16, ntt, &mut out.q16, &mut out.s16, &mut out.sum16, &mut out.actb6.b, pool);
         out
     }
 
