@@ -218,6 +218,108 @@ fn copy_kv_valid_rows(dst: &mut [f32], src: &[f32], cap: usize, hd: usize, nkv: 
     }
 }
 
+/// Parallel K+V compact copy (see [`compact_kv_rows`]): one pool region
+/// over head slabs when the copy is large, serial below the grain.
+/// Pure copies into disjoint slabs — bit-identical for any pool size.
+fn compact_kv_rows_par(src_k: &[f32], src_v: &[f32], cap: usize, hd: usize, nkv: usize, valid: usize, pool: &Pool) -> (Vec<f32>, Vec<f32>) {
+    let mut k = uninit_f32_vec(nkv * valid * hd);
+    let mut v = uninit_f32_vec(nkv * valid * hd);
+    let slab = valid * hd;
+    if slab * nkv * 8 >= (1 << 20) && pool.threads() > 1 {
+        let nt = pool.threads().min(nkv.max(1));
+        let ka = src_k.as_ptr() as usize;
+        let va = src_v.as_ptr() as usize;
+        let kd = k.as_mut_ptr() as usize;
+        let vd = v.as_mut_ptr() as usize;
+        pool.run(|idx| {
+            if idx >= nt {
+                return;
+            }
+            let (h0, h1) = crate::pool::split_range(nkv, nt, idx);
+            for hh in h0..h1 {
+                let s = hh * cap * hd;
+                let d = hh * slab;
+                unsafe {
+                    std::ptr::copy_nonoverlapping((ka as *const f32).add(s), (kd as *mut f32).add(d), slab);
+                    std::ptr::copy_nonoverlapping((va as *const f32).add(s), (vd as *mut f32).add(d), slab);
+                }
+            }
+        });
+    } else {
+        for hh in 0..nkv {
+            let b = hh * cap * hd;
+            let d = hh * slab;
+            k[d..d + slab].copy_from_slice(&src_k[b..b + slab]);
+            v[d..d + slab].copy_from_slice(&src_v[b..b + slab]);
+        }
+    }
+    (k, v)
+}
+
+/// Parallel K+V scatter copy (see [`scatter_kv_rows`]).
+fn scatter_kv_rows_par(dst_k: &mut [f32], dst_v: &mut [f32], src_k: &[f32], src_v: &[f32], cap: usize, hd: usize, nkv: usize, valid: usize, pool: &Pool) {
+    let slab = valid * hd;
+    if slab * nkv * 8 >= (1 << 20) && pool.threads() > 1 {
+        let nt = pool.threads().min(nkv.max(1));
+        let ka = src_k.as_ptr() as usize;
+        let va = src_v.as_ptr() as usize;
+        let kd = dst_k.as_mut_ptr() as usize;
+        let vd = dst_v.as_mut_ptr() as usize;
+        pool.run(|idx| {
+            if idx >= nt {
+                return;
+            }
+            let (h0, h1) = crate::pool::split_range(nkv, nt, idx);
+            for hh in h0..h1 {
+                let s = hh * slab;
+                let d = hh * cap * hd;
+                unsafe {
+                    std::ptr::copy_nonoverlapping((ka as *const f32).add(s), (kd as *mut f32).add(d), slab);
+                    std::ptr::copy_nonoverlapping((va as *const f32).add(s), (vd as *mut f32).add(d), slab);
+                }
+            }
+        });
+    } else {
+        for hh in 0..nkv {
+            let d = hh * cap * hd;
+            let s = hh * slab;
+            dst_k[d..d + slab].copy_from_slice(&src_k[s..s + slab]);
+            dst_v[d..d + slab].copy_from_slice(&src_v[s..s + slab]);
+        }
+    }
+}
+
+/// Parallel K+V strided valid-row copy (see [`copy_kv_valid_rows`]).
+fn copy_kv_valid_rows_par(dst_k: &mut [f32], dst_v: &mut [f32], src_k: &[f32], src_v: &[f32], cap: usize, hd: usize, nkv: usize, valid: usize, pool: &Pool) {
+    let slab = valid * hd;
+    if slab * nkv * 8 >= (1 << 20) && pool.threads() > 1 {
+        let nt = pool.threads().min(nkv.max(1));
+        let ka = src_k.as_ptr() as usize;
+        let va = src_v.as_ptr() as usize;
+        let kd = dst_k.as_mut_ptr() as usize;
+        let vd = dst_v.as_mut_ptr() as usize;
+        pool.run(|idx| {
+            if idx >= nt {
+                return;
+            }
+            let (h0, h1) = crate::pool::split_range(nkv, nt, idx);
+            for hh in h0..h1 {
+                let s = hh * cap * hd;
+                unsafe {
+                    std::ptr::copy_nonoverlapping((ka as *const f32).add(s), (kd as *mut f32).add(s), slab);
+                    std::ptr::copy_nonoverlapping((va as *const f32).add(s), (vd as *mut f32).add(s), slab);
+                }
+            }
+        });
+    } else {
+        for hh in 0..nkv {
+            let b = hh * cap * hd;
+            dst_k[b..b + slab].copy_from_slice(&src_k[b..b + slab]);
+            dst_v[b..b + slab].copy_from_slice(&src_v[b..b + slab]);
+        }
+    }
+}
+
 /// Compact prefix snapshot for serve-mode KV reuse: KV rows for
 /// positions `0..pos` only (full-attention layers), live ring slots
 /// only (sliding layers), and short-conv histories. Restoring it into a
@@ -256,21 +358,42 @@ impl PrefixSnap {
             match kind {
                 LayerKind::Full => {
                     let c = model.kv[li].as_ref().unwrap();
-                    let k = compact_kv_rows(&c.k, c.cap, hd, nkv, pos);
-                    let v = compact_kv_rows(&c.v, c.cap, hd, nkv, pos);
+                    let (k, v) = compact_kv_rows_par(&c.k, &c.v, c.cap, hd, nkv, pos, &model.pool);
                     full.push((li, k, v));
                 }
                 LayerKind::Sliding => {
                     let c = model.kv[li].as_ref().unwrap();
                     let valid = pos.min(c.cap);
-                    let k = compact_kv_rows(&c.k, c.cap, hd, nkv, valid);
-                    let v = compact_kv_rows(&c.v, c.cap, hd, nkv, valid);
+                    let (k, v) = compact_kv_rows_par(&c.k, &c.v, c.cap, hd, nkv, valid, &model.pool);
                     ring.push((li, k, v));
                 }
                 LayerKind::Conv => {}
             }
         }
         Self { pos, full, ring, conv: model.conv_states.clone(), logits: None }
+    }
+
+    /// Resident bytes a capture at `pos` would produce, computed from
+    /// config/cache shapes without copying (budget pre-checks; must
+    /// track [`PrefixSnap::approx_bytes`] of the captured snapshot).
+    pub fn estimate_bytes(model: &Model, pos: usize, with_logits: bool) -> usize {
+        let hd = model.config.head_dim;
+        let nkv = model.config.n_head_kv;
+        let mut n: usize = if with_logits { model.config.vocab } else { 0 };
+        for (li, kind) in model.config.layer_kinds.iter().enumerate() {
+            match kind {
+                LayerKind::Full => n += 2 * nkv * pos * hd,
+                LayerKind::Sliding => {
+                    let cap = model.kv[li].as_ref().map_or(0, |c| c.cap);
+                    n += 2 * nkv * pos.min(cap) * hd;
+                }
+                LayerKind::Conv => {}
+            }
+        }
+        for c in model.conv_states.iter().flatten() {
+            n += c.hist.len();
+        }
+        n * 4
     }
 
     /// Approximate resident bytes (KV + ring + conv histories + logits).
@@ -300,8 +423,7 @@ impl PrefixSnap {
         // outside the active window are never read before being overwritten.
         for (li, k, v) in &self.full {
             let c = model.kv[*li].as_mut().unwrap();
-            scatter_kv_rows(&mut c.k, k, c.cap, hd, nkv, pos);
-            scatter_kv_rows(&mut c.v, v, c.cap, hd, nkv, pos);
+            scatter_kv_rows_par(&mut c.k, &mut c.v, k, v, c.cap, hd, nkv, pos, &model.pool);
         }
         for (li, k, v) in &self.ring {
             let c = model.kv[*li].as_mut().unwrap();
@@ -309,8 +431,7 @@ impl PrefixSnap {
             // tail of each head slab is left untouched and is never read
             // before the tokens that reuse those slots are appended.
             let valid = k.len() / (nkv * hd);
-            scatter_kv_rows(&mut c.k, k, c.cap, hd, nkv, valid);
-            scatter_kv_rows(&mut c.v, v, c.cap, hd, nkv, valid);
+            scatter_kv_rows_par(&mut c.k, &mut c.v, k, v, c.cap, hd, nkv, valid, &model.pool);
         }
         model.conv_states = self.conv.clone();
         model.pos = pos;
@@ -352,8 +473,7 @@ impl SeqState {
                     let n = nkv * c.cap * hd;
                     let mut k = uninit_f32_vec(n);
                     let mut v = uninit_f32_vec(n);
-                    copy_kv_valid_rows(&mut k, &c.k, c.cap, hd, nkv, valid);
-                    copy_kv_valid_rows(&mut v, &c.v, c.cap, hd, nkv, valid);
+                    copy_kv_valid_rows_par(&mut k, &mut v, &c.k, &c.v, c.cap, hd, nkv, valid, &model.pool);
                     kv.push(Some(KvCache { k, v, cap: c.cap }));
                 }
             }

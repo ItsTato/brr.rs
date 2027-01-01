@@ -3204,21 +3204,33 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                 pending[0].offset = end;
                 if prefix_cache_on && !pending[0].has_images && !was_exact && ((end >= 64 && end % 64 == 0) || end == plen || shared_boundary) {
                     let prefix: Vec<u32> = pending[0].prompt_ids[..end].to_vec();
-                    let mut snap = PrefixSnap::capture(&model);
-                    if end == plen {
-                        snap.logits = Some(logits.clone());
-                    }
-                    if let Some(idx) = prefix_snaps.iter().position(|(pre, s)| s.pos == end && *pre == prefix) {
-                        prefix_snaps.remove(idx);
-                    }
-                    prefix_snaps.push((prefix, snap));
-                    while prefix_snaps.len() > prefix_max_entries.max(1)
-                        || (prefix_budget_bytes > 0 && prefix_snaps.iter().map(|(_, s)| s.approx_bytes()).sum::<usize>() > prefix_budget_bytes)
-                    {
-                        prefix_snaps.remove(0);
-                    }
-                    if prefix_log {
-                        eprintln!("[prefix] snapshot at {} tok ({} cached)", end, prefix_snaps.len());
+                    // Dedup before copying: an identical (pos, prefix)
+                    // snapshot (with logits when this capture would carry
+                    // them) already exists — refresh its LRU position
+                    // instead of paying a full KV copy.
+                    if let Some(idx) = prefix_snaps.iter().position(|(pre, s)| s.pos == end && *pre == prefix && (end < plen || s.logits.is_some())) {
+                        let entry = prefix_snaps.remove(idx);
+                        prefix_snaps.push(entry);
+                    } else if prefix_budget_bytes == 0 || PrefixSnap::estimate_bytes(&model, end, end == plen) <= prefix_budget_bytes {
+                        // Budget pre-check: a snapshot that alone exceeds
+                        // the budget would be evicted right after capture;
+                        // skip the copy entirely.
+                        let mut snap = PrefixSnap::capture(&model);
+                        if end == plen {
+                            snap.logits = Some(logits.clone());
+                        }
+                        if let Some(idx) = prefix_snaps.iter().position(|(pre, s)| s.pos == end && *pre == prefix) {
+                            prefix_snaps.remove(idx);
+                        }
+                        prefix_snaps.push((prefix, snap));
+                        while prefix_snaps.len() > prefix_max_entries.max(1)
+                            || (prefix_budget_bytes > 0 && prefix_snaps.iter().map(|(_, s)| s.approx_bytes()).sum::<usize>() > prefix_budget_bytes)
+                        {
+                            prefix_snaps.remove(0);
+                        }
+                        if prefix_log {
+                            eprintln!("[prefix] snapshot at {} tok ({} cached)", end, prefix_snaps.len());
+                        }
                     }
                 }
                 if prefill_log {
