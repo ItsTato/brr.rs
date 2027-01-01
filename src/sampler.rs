@@ -253,8 +253,15 @@ pub struct Sampler {
     /// Occurrence counts for the tokens touched by the current context.
     /// Dense for O(1) lookups with a vocab of 128k (512 KiB), cleared through
     /// `touched` so a call costs O(context + distinct tokens), not O(vocab).
+    /// Retained across calls: contexts grow append-only in every caller,
+    /// so each call only tallies the delta (see `pen_history`).
     counts: Vec<u32>,
     touched: Vec<u32>,
+    /// Last context tallied into `counts` and the vocab it was tallied
+    /// against; a new context extends it (delta tally) or mismatches
+    /// (full recount).
+    pen_history: Vec<u32>,
+    pen_vocab: usize,
     /// `(token id, scaled logit)` candidates for the current draw, ordered by
     /// descending logit (ties: ascending token id) after sorting.
     candidates: Vec<(u32, f32)>,
@@ -278,6 +285,8 @@ impl Sampler {
             rng,
             counts: Vec::new(),
             touched: Vec::new(),
+            pen_history: Vec::new(),
+            pen_vocab: 0,
             candidates: Vec::new(),
             topk_heap: Vec::new(),
             probs: Vec::new(),
@@ -377,6 +386,8 @@ impl Sampler {
             }
         }
         self.touched.clear();
+        self.pen_history.clear();
+        self.pen_vocab = 0;
     }
 
     /// Apply repetition, presence and frequency penalties in place to the
@@ -400,8 +411,24 @@ impl Sampler {
         }
 
         // Tally occurrences, remembering the first time each token is seen.
-        self.touched.clear();
-        for &tok in context {
+        // Incremental: when the new context extends the last tallied one
+        // (append-only growth in every caller) at the same vocab, only
+        // the delta is tallied — integer counts make this exactly
+        // equivalent to a full recount. Any mismatch (rollback, new
+        // prompt, vocab change) falls back to a full recount.
+        let extend = vocab == self.pen_vocab
+            && context.len() >= self.pen_history.len()
+            && context.starts_with(&self.pen_history);
+        let tally_from = if extend {
+            self.pen_history.len()
+        } else {
+            for &tok in &self.touched {
+                self.counts[tok as usize] = 0;
+            }
+            self.touched.clear();
+            0
+        };
+        for &tok in &context[tally_from..] {
             let idx = tok as usize;
             if idx < vocab {
                 let c = &mut self.counts[idx];
@@ -411,6 +438,9 @@ impl Sampler {
                 *c = c.saturating_add(1);
             }
         }
+        self.pen_vocab = vocab;
+        self.pen_history.clear();
+        self.pen_history.extend_from_slice(context);
 
         for &tok in &self.touched {
             let idx = tok as usize;
@@ -435,9 +465,9 @@ impl Sampler {
                     *logit -= freq * count as f32;
                 }
             }
-            self.counts[idx] = 0;
         }
-        self.touched.clear();
+        // counts/touched are retained: the next call tallies only the
+        // context delta (see above) instead of recounting from scratch.
     }
 
     /// Sample a token id from `logits`.
@@ -1849,6 +1879,43 @@ mod tests {
         assert_eq!(s.touched.as_ptr(), ptrs.1);
         assert_eq!(s.candidates.as_ptr(), ptrs.2);
         assert_eq!(s.probs.as_ptr(), ptrs.3);
+    }
+
+    #[test]
+    fn penalty_tally_incremental_matches_fresh_recount() {
+        let cfg = SamplerConfig {
+            greedy: true,
+            repetition_penalty: 1.3,
+            presence_penalty: 0.2,
+            frequency_penalty: 0.05,
+            ..Default::default()
+        };
+        let vocab = 16;
+        let base: Vec<f32> = (0..vocab).map(|i| 3.0 - (i as f32) * 0.3).collect();
+        let history: Vec<u32> = vec![1, 2, 3, 2, 4, 2, 3, 5, 2, 6, 7, 2];
+        let mut inc = Sampler::new(cfg.clone());
+        for end in 1..=history.len() {
+            let mut logits = base.clone();
+            let tok = inc.sample(&mut logits, &history[..end]);
+            let mut fresh = Sampler::new(cfg.clone());
+            let mut expected_logits = base.clone();
+            let expected = fresh.sample(&mut expected_logits, &history[..end]);
+            assert_eq!(tok, expected, "prefix {end}");
+            assert_eq!(logits, expected_logits, "penalized logits at prefix {end}");
+        }
+        // Rollback to a shorter prefix forces a recount; regrowth after
+        // that must still match a fresh sampler exactly.
+        let mut logits = base.clone();
+        let tok = inc.sample(&mut logits, &history[..3]);
+        let mut fresh = Sampler::new(cfg.clone());
+        let mut expected_logits = base.clone();
+        assert_eq!(tok, fresh.sample(&mut expected_logits, &history[..3]));
+        assert_eq!(logits, expected_logits);
+        let mut logits = base.clone();
+        let tok = inc.sample(&mut logits, &history);
+        let mut expected_logits = base.clone();
+        assert_eq!(tok, fresh.sample(&mut expected_logits, &history));
+        assert_eq!(logits, expected_logits);
     }
 
     #[test]
