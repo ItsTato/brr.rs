@@ -1381,6 +1381,7 @@ struct ActiveMeta {
     streaming: bool,
     thinking: bool,
     in_think: bool,
+    answer_started: bool,
     reasoning_ids: Vec<u32>,
     /// Text already emitted as `Token` events (stable prefix of the
     /// decoded output, trailing U+FFFD held back for split chars).
@@ -3001,6 +3002,7 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                             streaming,
                             thinking: p.thinking,
                             in_think,
+                            answer_started: false,
                             reasoning_ids,
                             sent_text: sent_text.clone(),
                             reply: p.reply,
@@ -3040,6 +3042,17 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
             for b in 0..metas.len() {
                 let row = &mut batch_logits[b * vocab..(b + 1) * vocab];
                 let hist = std::mem::take(&mut metas[b].history);
+                if metas[b].thinking && !metas[b].in_think && !metas[b].answer_started {
+                    // The model sometimes emits EOS immediately after
+                    // </think>, ending the reply with an empty answer.
+                    // Mask stop tokens until the first answer token exists
+                    // so a thinking reply always yields an answer.
+                    for &sid in &stops {
+                        if (sid as usize) < row.len() {
+                            row[sid as usize] = f32::NEG_INFINITY;
+                        }
+                    }
+                }
                 let next = metas[b].sampler.sample(row, &hist);
                 metas[b].history = hist;
                 metas[b].history.push(next);
@@ -3056,6 +3069,9 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                         }
                         if is_close {
                             metas[b].in_think = false;
+                        }
+                        if !metas[b].in_think && !is_close {
+                            metas[b].answer_started = true;
                         }
                         if metas[b].streaming {
                             let full = tok.decode(&metas[b].out_ids, true);

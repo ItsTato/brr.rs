@@ -313,7 +313,10 @@ prefill, and stop handling are shared):
   return a real HTTP error status. Stop strings are applied in the
   handler with suffix holdback (bytes that could still become a stop
   match are withheld until the next piece decides), so streamed text
-  never emits a stop sequence. Token events are tagged reasoning vs
+  never emits a stop sequence. The scheduler also masks stop tokens
+  until the first answer token after `</think>` is sampled, preventing
+  empty-answer endings when the model tries to EOS right after
+  reasoning. Token events are tagged reasoning vs
   answer by think state in the scheduler (the `</think>` close token's
   own piece is suppressed — it is not detokenizer-skipped), so OpenAI
   streams carry `reasoning_content` deltas separate from `content`,
