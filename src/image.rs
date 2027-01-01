@@ -56,7 +56,8 @@
 //! * PNG `tRNS` transparency is ignored (alpha is dropped anyway).
 //! * External-fallback decoding (`load_with_fallback` for files,
 //!   `load_bytes_with_fallback` for in-memory payloads) invokes `magick` / `convert`
-//!   (ImageMagick) as a subprocess writing `ppm:-` to stdout when native decoding fails.
+//!   (ImageMagick), then `ffmpeg`, as a subprocess writing a PPM to stdout when native
+//!   decoding fails.
 
 use std::ffi::OsString;
 use std::fs;
@@ -144,8 +145,8 @@ impl RgbImage {
         Err("unrecognized image format (native decoders: PPM P6/P3, PNG, BMP)".to_string())
     }
 
-    /// Loads an image natively, falling back to ImageMagick (`magick`, then `convert`) converting
-    /// the file to a PPM on stdout. Useful for JPEG/WebP/GIF/etc.
+    /// Loads an image natively, falling back to ImageMagick (`magick`, then `convert`), then
+    /// `ffmpeg`, converting the file to a PPM on stdout. Useful for JPEG/WebP/GIF/etc.
     pub fn load_with_fallback(path: &Path) -> Result<Self, String> {
         match Self::load(path) {
             Ok(img) => Ok(img),
@@ -161,9 +162,9 @@ impl RgbImage {
     }
 
     /// Decodes an in-memory image natively (see [`RgbImage::load_bytes`]), falling back to
-    /// ImageMagick (`magick`, then `convert`) when the native decoders fail. The bytes are
-    /// written to a uniquely-named temporary file (no extension: the converter sniffs the
-    /// contents), converted to a PPM on stdout, and the temporary file is always removed.
+    /// ImageMagick (`magick`, then `convert`), then `ffmpeg`, when the native decoders fail.
+    /// The bytes are written to a uniquely-named temporary file (no extension: the converter
+    /// sniffs the contents), converted to a PPM on stdout, and the temporary file is always removed.
     /// Useful for JPEG/WebP/GIF/etc. payloads received over the API, where there is no path.
     pub fn load_bytes_with_fallback(bytes: &[u8]) -> Result<Self, String> {
         match Self::load_bytes(bytes) {
@@ -184,7 +185,7 @@ impl RgbImage {
                             .collect();
                         if !failures.is_empty() && failures.iter().all(|f| f.ends_with(": not found in PATH")) {
                             Err(format!(
-                                "failed to decode image: native decoder: {native_err}; external fallback failed: no converter (magick/convert) was found in PATH (install ImageMagick or add `magick`/`convert` to PATH to decode JPEG/WebP/GIF/etc. payloads)"
+                                "failed to decode image: native decoder: {native_err}; external fallback failed: no converter (magick/convert/ffmpeg) was found in PATH (install ImageMagick or ffmpeg, or add `magick`/`convert`/`ffmpeg` to PATH, to decode JPEG/WebP/GIF/etc. payloads)"
                             ))
                         } else {
                             Err(format!(
@@ -250,21 +251,32 @@ impl RgbImage {
     }
 }
 
-/// Tries `magick`, then `convert`, converting `path` to a PPM on stdout and decoding it.
-/// On failure returns one failure string per converter tried.
+/// Tries `magick`, then `convert` (ImageMagick), then `ffmpeg`, converting `path` to a PPM
+/// on stdout and decoding it. On failure returns one failure string per converter tried.
 fn decode_via_converters(path: &Path) -> Result<RgbImage, Vec<String>> {
     let mut failures: Vec<String> = Vec::new();
     for program in ["magick", "convert"] {
-        match run_convert_to_ppm(program, path) {
-            Ok(Some(ppm)) => match decode_ppm(&ppm) {
-                Ok(img) => return Ok(img),
-                Err(e) => failures.push(format!("{program}: invalid PPM output: {e}")),
-            },
-            Ok(None) => failures.push(format!("{program}: not found in PATH")),
-            Err(e) => failures.push(format!("{program}: {e}")),
+        match decode_converter_output(program, run_convert_to_ppm(program, path)) {
+            Ok(img) => return Ok(img),
+            Err(f) => failures.push(f),
         }
     }
-    Err(failures)
+    match decode_converter_output("ffmpeg", run_ffmpeg_to_ppm(path)) {
+        Ok(img) => Ok(img),
+        Err(f) => {
+            failures.push(f);
+            Err(failures)
+        }
+    }
+}
+
+/// Decodes one converter's PPM stdout, or formats its failure as `<program>: …`.
+fn decode_converter_output(program: &str, output: Result<Option<Vec<u8>>, String>) -> Result<RgbImage, String> {
+    match output {
+        Ok(Some(ppm)) => decode_ppm(&ppm).map_err(|e| format!("{program}: invalid PPM output: {e}")),
+        Ok(None) => Err(format!("{program}: not found in PATH")),
+        Err(e) => Err(format!("{program}: {e}")),
+    }
 }
 
 /// Counter making [`TempImageFile`] names unique within a process even when the
@@ -315,21 +327,53 @@ impl Drop for TempImageFile {
     }
 }
 
-/// Runs `program <path> -depth 8 ppm:-` and returns its stdout. `Ok(None)` means the program is
-/// not installed.
-fn run_convert_to_ppm(program: &str, path: &Path) -> Result<Option<Vec<u8>>, String> {
-    // Guard against file names that ImageMagick would parse as an option.
+/// Path argument for an external converter, guarded against being parsed as an option.
+fn converter_input_arg(path: &Path) -> OsString {
     let mut arg: OsString = path.as_os_str().to_os_string();
     if let Some(s) = arg.to_str() {
         if s.starts_with('-') {
             arg = OsString::from(format!("./{s}"));
         }
     }
+    arg
+}
+
+/// Runs `program <path> -depth 8 ppm:-` (ImageMagick) and returns its stdout.
+/// `Ok(None)` means the program is not installed.
+fn run_convert_to_ppm(program: &str, path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let args: Vec<OsString> = vec![
+        converter_input_arg(path),
+        OsString::from("-depth"),
+        OsString::from("8"),
+        OsString::from("ppm:-"),
+    ];
+    run_capture(program, &args)
+}
+
+/// Runs `ffmpeg -v error -i <path> -frames:v 1 -f image2pipe -vcodec ppm pipe:1` and returns
+/// its stdout (a single-frame PPM). `ffmpeg` has no `ppm` muxer (`-f ppm` is rejected);
+/// `ppm` is a *codec* used with the `image2pipe` muxer. `Ok(None)` means ffmpeg is not installed.
+fn run_ffmpeg_to_ppm(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let args: Vec<OsString> = vec![
+        OsString::from("-v"),
+        OsString::from("error"),
+        OsString::from("-i"),
+        converter_input_arg(path),
+        OsString::from("-frames:v"),
+        OsString::from("1"),
+        OsString::from("-f"),
+        OsString::from("image2pipe"),
+        OsString::from("-vcodec"),
+        OsString::from("ppm"),
+        OsString::from("pipe:1"),
+    ];
+    run_capture("ffmpeg", &args)
+}
+
+/// Runs `program args…`, returning stdout on success. `Ok(None)` means not installed.
+fn run_capture(program: &str, args: &[OsString]) -> Result<Option<Vec<u8>>, String> {
     let output = match Command::new(program)
-        .arg(&arg)
-        .arg("-depth")
-        .arg("8")
-        .arg("ppm:-")
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2194,11 +2238,11 @@ mod tests {
         candidates.into_iter().find(|p| p.is_file())
     }
 
-    /// Whether an executable `magick` or `convert` is present in PATH.
+    /// Whether an executable `magick`, `convert`, or `ffmpeg` is present in PATH.
     fn converter_in_path() -> bool {
         let Some(path_var) = std::env::var_os("PATH") else { return false };
         for dir in std::env::split_paths(&path_var) {
-            for name in ["magick", "convert"] {
+            for name in ["magick", "convert", "ffmpeg"] {
                 let p = dir.join(name);
                 let Ok(meta) = fs::metadata(&p) else { continue };
                 if !meta.is_file() {
@@ -2252,11 +2296,11 @@ mod tests {
                 assert!(!converter_in_path(), "JPEG fallback failed even though a converter is in PATH: {e}");
                 assert!(e.contains("failed to decode image"), "error must say decoding failed, got: {e}");
                 assert!(
-                    e.contains("no converter (magick/convert) was found in PATH"),
+                    e.contains("no converter (magick/convert/ffmpeg) was found in PATH"),
                     "error must clearly report the missing converter, got: {e}"
                 );
                 assert!(!e.contains("brr-image-"), "error must not leak the temp path, got: {e}");
-                eprintln!("skipping JPEG success check: no magick/convert in PATH ({e})");
+                eprintln!("skipping JPEG success check: no magick/convert/ffmpeg in PATH ({e})");
             }
         }
     }
