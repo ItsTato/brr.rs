@@ -314,9 +314,11 @@ prefill, and stop handling are shared):
   handler with suffix holdback (bytes that could still become a stop
   match are withheld until the next piece decides), so streamed text
   never emits a stop sequence. The scheduler also masks stop tokens
-  until the first answer token after `</think>` is sampled, preventing
-  empty-answer endings when the model tries to EOS right after
-  reasoning. Token events are tagged reasoning vs
+  until the first visible (non-whitespace) answer token after
+  `</think>` is sampled, preventing empty-answer endings when the
+  model emits a newline after the close tag and then EOS; reasoning
+  is also force-closed past `BRR_REASONING_MAX_TOKENS` (default 1024,
+  0 = unlimited) by substituting the close token for the sampled one. Token events are tagged reasoning vs
   answer by think state in the scheduler (the `</think>` close token's
   own piece is suppressed — it is not detokenizer-skipped), so OpenAI
   streams carry `reasoning_content` deltas separate from `content`,
@@ -325,6 +327,19 @@ prefill, and stop handling are shared):
   Absent `max_tokens`/`num_predict` means unbounded (until EOS,
   clamped to remaining context at ingest) — the previous 128-token
   default truncated replies mid-thought once thinking was enabled.
+- **Tool calling**: chat requests may carry `tools` (OpenAI or Ollama
+  shape). Definitions are injected into the system prompt in the
+  `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`
+  format this checkpoint emits; generated tool blocks are parsed back
+  into structured calls (`tool_calls` on both APIs, finish reason
+  `tool_calls` on OpenAI), stripped from `content`, and history
+  assistant `tool_calls` round-trip into the same text form. In
+  streaming mode the answer phase is buffered when tools are present
+  so tool-call text never leaks into the content channel (reasoning
+  still streams live); non-tool streams are unaffected. `/api/show`
+  advertises `capabilities` incl. `tools`/`thinking`/`vision`
+  (vision only with `--mmproj`) and `lfm3-vl.context_length` from
+  `--ctx`.
 - **Multimodal**: with `--mmproj`, chat endpoints accept images —
   OpenAI `image_url` parts carrying base64 `data:` URLs (remote URLs
   are rejected, never fetched) and Ollama per-message `images` base64

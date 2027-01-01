@@ -1700,6 +1700,7 @@ struct ServeApiInfo {
     modified_unix: i64,
     quant: String,
     has_vision: bool,
+    context_length: i64,
 }
 
 fn unix_now() -> i64 {
@@ -1874,6 +1875,170 @@ fn payload_to_vision_image(bytes: &[u8]) -> Result<VisionImage, String> {
 
 const IMAGE_SPAN: &str = "<|vision_start|><|image|><|vision_end|>";
 
+fn json_render(v: &Json) -> String {
+    match v {
+        Json::Null => "null".to_string(),
+        Json::Bool(b) => b.to_string(),
+        Json::Num(n) => {
+            if n.fract() == 0.0 && n.abs() < 9e15 {
+                format!("{}", *n as i64)
+            } else {
+                format!("{n}")
+            }
+        }
+        Json::Str(s) => format!("\"{}\"", jesc(s)),
+        Json::Arr(a) => format!("[{}]", a.iter().map(json_render).collect::<Vec<_>>().join(",")),
+        Json::Obj(o) => format!("{{{}}}", o.iter().map(|(k, val)| format!("\"{}\":{}", jesc(k), json_render(val))).collect::<Vec<_>>().join(",")),
+    }
+}
+
+/// Parse one `<tool_call>...<function=NAME>...` block body into
+/// (name, arguments-JSON-string). Parameter values keep JSON typing
+/// (numbers/bools/objects/arrays round-trip; anything else is a string).
+fn parse_one_tool_block(inner: &str, names: &[String]) -> Option<(String, String)> {
+    let fstart = inner.find("<function=")?;
+    let after = &inner[fstart + "<function=".len()..];
+    let name_end = after.find('>')?;
+    let name = after[..name_end].trim();
+    if !names.iter().any(|n| n == name) {
+        return None;
+    }
+    let mut params: Vec<(String, String)> = Vec::new();
+    let mut rest = &after[name_end + 1..];
+    while let Some(ps) = rest.find("<parameter=") {
+        let a2 = &rest[ps + "<parameter=".len()..];
+        let kend = a2.find('>')?;
+        let key = a2[..kend].trim();
+        let vstart = kend + 1;
+        let vend = a2[vstart..].find("</parameter>")?;
+        let raw = a2[vstart..vstart + vend].trim();
+        let rendered = match json_parse(raw) {
+            Some(Json::Num(_)) | Some(Json::Bool(_)) | Some(Json::Arr(_)) | Some(Json::Obj(_)) => raw.to_string(),
+            _ => format!("\"{}\"", jesc(raw)),
+        };
+        if !key.is_empty() {
+            params.push((key.to_string(), rendered));
+        }
+        rest = &a2[vstart + vend + "</parameter>".len()..];
+    }
+    let args = format!("{{{}}}", params.iter().map(|(k, v)| format!("\"{}\":{}", jesc(k), v)).collect::<Vec<_>>().join(","));
+    Some((name.to_string(), args))
+}
+
+/// Extract tool calls from generated answer text: `<tool_call>` blocks
+/// (the format this checkpoint emits), with a whole-text JSON
+/// `{name, arguments}` fallback. Only names from the request's tool
+/// list are accepted. Returns (calls, text with tool blocks removed).
+fn extract_tool_calls(text: &str, names: &[String]) -> (Vec<(String, String)>, String) {
+    if names.is_empty() {
+        return (Vec::new(), text.to_string());
+    }
+    let mut calls: Vec<(String, String)> = Vec::new();
+    let mut cleaned = String::new();
+    let mut rest = text;
+    loop {
+        match rest.find("<tool_call>") {
+            Some(s) => {
+                cleaned.push_str(&rest[..s]);
+                let after = &rest[s + "<tool_call>".len()..];
+                match after.find("</tool_call>") {
+                    Some(e) => {
+                        if let Some(call) = parse_one_tool_block(&after[..e], names) {
+                            calls.push(call);
+                        }
+                        rest = &after[e + "</tool_call>".len()..];
+                    }
+                    None => {
+                        cleaned.push_str(&rest[s..]);
+                        break;
+                    }
+                }
+            }
+            None => {
+                cleaned.push_str(rest);
+                break;
+            }
+        }
+    }
+    if calls.is_empty() {
+        let t = text.trim();
+        if t.starts_with('{') {
+            if let Some(v) = json_parse(t) {
+                if let Some(name) = v.get("name").and_then(|x| x.as_str()) {
+                    if names.iter().any(|n| n == name) {
+                        let args = match v.get("arguments") {
+                            Some(a @ Json::Obj(_)) => json_render(a),
+                            Some(Json::Str(s)) => {
+                                if json_parse(s).is_some() {
+                                    s.clone()
+                                } else {
+                                    "{}".to_string()
+                                }
+                            }
+                            _ => "{}".to_string(),
+                        };
+                        calls.push((name.to_string(), args));
+                        return (calls, String::new());
+                    }
+                }
+            }
+        }
+        return (calls, text.to_string());
+    }
+    (calls, cleaned.trim().to_string())
+}
+
+/// Tool names + prompt text describing them, from a request `tools`
+/// array (OpenAI or Ollama shape). Empty when no tools were supplied.
+fn tools_text_from(v: &Json) -> (Vec<String>, String) {
+    let Some(arr) = v.get("tools").and_then(|x| x.as_arr()) else {
+        return (Vec::new(), String::new());
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    for t in arr {
+        let f = t.get("function").unwrap_or(t);
+        let Some(name) = f.get("name").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        names.push(name.to_string());
+        let desc = f.get("description").and_then(|x| x.as_str()).unwrap_or("");
+        let params = f.get("parameters");
+        let required: Vec<String> = params
+            .and_then(|p| p.get("required"))
+            .and_then(|x| x.as_arr())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        let mut plist: Vec<String> = Vec::new();
+        if let Some(Json::Obj(props)) = params.and_then(|p| p.get("properties")) {
+            for (k, pv) in props {
+                let ty = pv.get("type").and_then(|x| x.as_str()).unwrap_or("any");
+                let mut p = format!("{k}: {ty}");
+                if required.iter().any(|r| r == k) {
+                    p.push_str(" (required)");
+                }
+                plist.push(p);
+            }
+        }
+        if plist.is_empty() {
+            lines.push(format!("- {name}(): {desc}"));
+        } else {
+            lines.push(format!("- {name}({}): {desc}", plist.join(", ")));
+        }
+    }
+    if names.is_empty() {
+        return (Vec::new(), String::new());
+    }
+    let text = format!(
+        "Available tools:\n{}\nWhen you need a tool, reply with exactly one block and nothing after it: <tool_call><function=TOOL_NAME><parameter=PARAMETER_NAME>VALUE</parameter></function></tool_call> (one <parameter> element per argument; omit <parameter> elements entirely for tools with no arguments).",
+        lines.join("\n")
+    );
+    (names, text)
+}
+
 /// Extract chat messages from an OpenAI/Ollama `messages` array. Text
 /// content parts are concatenated; image parts (OpenAI `image_url` data
 /// URLs, Ollama `images` base64 arrays) are decoded/preprocessed here and
@@ -1933,6 +2098,32 @@ fn extract_chat_messages(v: &Json) -> Result<(Vec<ChatMessage>, Vec<VisionImage>
                 content = format!("{spans}{content}");
             }
         }
+        if let Some(calls) = m.get("tool_calls").and_then(|x| x.as_arr()) {
+            for call in calls {
+                let f = call.get("function").unwrap_or(call);
+                let Some(name) = f.get("name").and_then(|x| x.as_str()) else {
+                    continue;
+                };
+                if name.is_empty() {
+                    continue;
+                }
+                let mut block = format!("<tool_call>\n<function={name}>\n");
+                let args_val = f.get("arguments").or_else(|| call.get("arguments"));
+                let obj: Vec<(String, Json)> = match args_val {
+                    Some(Json::Obj(o)) => o.clone(),
+                    Some(Json::Str(s)) => match json_parse(s) {
+                        Some(Json::Obj(o)) => o,
+                        _ => Vec::new(),
+                    },
+                    _ => Vec::new(),
+                };
+                for (k, val) in &obj {
+                    block.push_str(&format!("<parameter={k}>{}</parameter>\n", json_render(val)));
+                }
+                block.push_str("</function>\n</tool_call>");
+                content.push_str(&block);
+            }
+        }
         out.push(ChatMessage::new(role, content));
     }
     Ok((out, images))
@@ -1973,8 +2164,10 @@ fn drive_stream(
     prm: &GenParams,
     ctype: &str,
     headers_sent: &mut bool,
+    tool_mode: bool,
+    tool_names: &[String],
     on_piece: &mut dyn FnMut(&str, bool, bool) -> String,
-    on_final: &mut dyn FnMut(&str, usize, usize) -> String,
+    on_final: &mut dyn FnMut(&str, usize, usize, &[(String, String)]) -> String,
 ) -> Result<(), String> {
     use std::io::Write;
     fn send_headers(stream: &mut std::net::TcpStream, ctype: &str, sent: &mut bool) {
@@ -1987,6 +2180,7 @@ fn drive_stream(
         );
     }
     let mut buffer = String::new();
+    let mut answer_buf = String::new();
     let mut buffer_reasoning = false;
     let mut buffer_started = false;
     let mut stopped = false;
@@ -1995,6 +2189,21 @@ fn drive_stream(
         match rx.recv() {
             Ok(Ok(ServeEvent::Token(piece, reasoning))) => {
                 if stopped {
+                    continue;
+                }
+                if tool_mode && !reasoning {
+                    // Buffer the answer phase: if it turns out to be a
+                    // tool call it must not leak into the content channel.
+                    answer_buf.push_str(&piece);
+                    for stop in &prm.stops {
+                        if !stop.is_empty() {
+                            if let Some(idx) = answer_buf.find(stop.as_str()) {
+                                answer_buf.truncate(idx);
+                                stopped = true;
+                                break;
+                            }
+                        }
+                    }
                     continue;
                 }
                 if buffer_started && reasoning != buffer_reasoning && !buffer.is_empty() {
@@ -2067,10 +2276,19 @@ fn drive_stream(
                 if !stopped && !buffer.is_empty() {
                     let out = std::mem::take(&mut buffer);
                     let chunk = on_piece(&out, first_piece, buffer_reasoning);
+                    first_piece = false;
                     let _ = stream.write_all(chunk.as_bytes());
                     let _ = stream.flush();
                 }
-                let chunk = on_final(&finish, completion_tokens, prompt_tokens);
+                let calls: Vec<(String, String)> = if tool_mode { extract_tool_calls(&answer_buf, tool_names).0 } else { Vec::new() };
+                if tool_mode && calls.is_empty() && !answer_buf.is_empty() {
+                    let out = std::mem::take(&mut answer_buf);
+                    let chunk = on_piece(&out, first_piece, false);
+                    first_piece = false;
+                    let _ = stream.write_all(chunk.as_bytes());
+                    let _ = stream.flush();
+                }
+                let chunk = on_final(&finish, completion_tokens, prompt_tokens, &calls);
                 let _ = stream.write_all(chunk.as_bytes());
                 let _ = stream.flush();
                 return Ok(());
@@ -2080,14 +2298,14 @@ fn drive_stream(
                     return Err(e);
                 }
                 eprintln!("[brr] serve stream error: {e}");
-                let chunk = on_final("stop", 0, 0);
+                let chunk = on_final("stop", 0, 0, &[]);
                 let _ = stream.write_all(chunk.as_bytes());
                 let _ = stream.flush();
                 return Ok(());
             }
             Err(_) => {
                 if *headers_sent {
-                    let chunk = on_final("stop", 0, 0);
+                    let chunk = on_final("stop", 0, 0, &[]);
                     let _ = stream.write_all(chunk.as_bytes());
                     let _ = stream.flush();
                 }
@@ -2267,7 +2485,7 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
                 return;
             }
         };
-        let (msgs, msg_images) = match extract_chat_messages(&v) {
+        let (mut msgs, msg_images) = match extract_chat_messages(&v) {
             Ok(m) => m,
             Err(e) => {
                 openai_err(&mut stream, 400, &e, "invalid_request_error");
@@ -2277,6 +2495,15 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
         if !msg_images.is_empty() && !api.has_vision {
             openai_err(&mut stream, 400, "multimodal input requires the server to be started with --mmproj", "invalid_request_error");
             return;
+        }
+        let (tool_names, tools_text) = tools_text_from(&v);
+        if !tools_text.is_empty() {
+            if msgs.first().map(|m| m.role == "system").unwrap_or(false) {
+                msgs[0].content.push_str("\n\n");
+                msgs[0].content.push_str(&tools_text);
+            } else {
+                msgs.insert(0, ChatMessage::system(tools_text));
+            }
         }
         let opts = ChatOptions { add_generation_prompt: true, enable_thinking: true, preserve_thinking: false };
         let rendered = match chat::render_chat(&msgs, &opts) {
@@ -2304,10 +2531,15 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
                         };
                         format!("data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{delta},\"finish_reason\":null}}]}}\n\n", unix_now(), jesc(&model))
                     };
-                    let mut fmt_final = |finish: &str, _ntok: usize, _pntok: usize| -> String {
-                        format!("data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish}\"}}]}}\n\ndata: [DONE]\n\n", unix_now(), jesc(&model))
+                    let mut fmt_final = |finish: &str, _ntok: usize, _pntok: usize, calls: &[(String, String)]| -> String {
+                        if !calls.is_empty() {
+                            let tc: Vec<String> = calls.iter().enumerate().map(|(i, (name, args))| format!("{{\"index\":{i},\"id\":\"call_{}_{i}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}", unix_now(), jesc(name), jesc(args))).collect();
+                            format!("data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n", unix_now(), jesc(&model), tc.join(","))
+                        } else {
+                            format!("data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish}\"}}]}}\n\ndata: [DONE]\n\n", unix_now(), jesc(&model))
+                        }
                     };
-                    if let Err(e) = drive_stream(&mut stream, rx, &prm, "text/event-stream", &mut headers_sent, &mut fmt_piece, &mut fmt_final) {
+                    if let Err(e) = drive_stream(&mut stream, rx, &prm, "text/event-stream", &mut headers_sent, !tool_names.is_empty(), &tool_names, &mut fmt_piece, &mut fmt_final) {
                         openai_err(&mut stream, 500, &e, "server_error");
                     }
                 }
@@ -2320,7 +2552,14 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
                 let now = unix_now();
                 let cid = format!("chatcmpl-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
                 let reasoning_field = if reasoning.is_empty() { String::new() } else { format!(",\"reasoning_content\":\"{}\"", jesc(&reasoning)) };
-                respond(&mut stream, 200, &format!("{{\"id\":\"{cid}\",\"object\":\"chat.completion\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"{reasoning_field}}},\"finish_reason\":\"{finish}\"}}],\"usage\":{{\"prompt_tokens\":{pntok},\"completion_tokens\":{ntok},\"total_tokens\":{}}}}}", jesc(&api.model_id), jesc(&text), pntok + ntok));
+                let (calls, content_out) = extract_tool_calls(&text, &tool_names);
+                let finish_out = if calls.is_empty() { finish.clone() } else { "tool_calls".to_string() };
+                let tool_calls_field = if calls.is_empty() {
+                    String::new()
+                } else {
+                    format!(",\"tool_calls\":[{}]", calls.iter().enumerate().map(|(i, (n, a))| format!("{{\"id\":\"call_{now}_{i}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}", jesc(n), jesc(a))).collect::<Vec<_>>().join(","))
+                };
+                respond(&mut stream, 200, &format!("{{\"id\":\"{cid}\",\"object\":\"chat.completion\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"{reasoning_field}{tool_calls_field}}},\"finish_reason\":\"{finish_out}\"}}],\"usage\":{{\"prompt_tokens\":{pntok},\"completion_tokens\":{ntok},\"total_tokens\":{}}}}}", jesc(&api.model_id), jesc(&content_out), pntok + ntok));
             }
             Err(e) => openai_err(&mut stream, 500, &e, "server_error"),
         }
@@ -2362,10 +2601,10 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
                             let mut fmt_piece = |out: &str, _first: bool, _reasoning: bool| -> String {
                                 format!("data: {{\"id\":\"{cid}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"text\":\"{}\",\"index\":{idx},\"finish_reason\":null}}]}}\n\n", unix_now(), jesc(&model), jesc(out))
                             };
-                            let mut fmt_final = |finish: &str, _ntok: usize, _pntok: usize| -> String {
+                            let mut fmt_final = |finish: &str, _ntok: usize, _pntok: usize, _calls: &[(String, String)]| -> String {
                                 format!("data: {{\"id\":\"{cid}\",\"object\":\"text_completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"text\":\"\",\"index\":{idx},\"finish_reason\":\"{finish}\"}}]}}\n\n", unix_now(), jesc(&model))
                             };
-                            if let Err(e) = drive_stream(&mut stream, rx, &prm, "text/event-stream", &mut headers_sent, &mut fmt_piece, &mut fmt_final) {
+                            if let Err(e) = drive_stream(&mut stream, rx, &prm, "text/event-stream", &mut headers_sent, false, &[], &mut fmt_piece, &mut fmt_final) {
                                 if !headers_sent {
                                     openai_err(&mut stream, 500, &e, "server_error");
                                 }
@@ -2422,7 +2661,8 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
         return;
     }
     if method == "POST" && p == "/api/show" {
-        respond(&mut stream, 200, &format!("{{\"license\":\"\",\"modelfile\":\"# brr (LFM3-VL-2B)\\n\",\"parameters\":\"\",\"template\":\"\",\"details\":{},\"model_info\":{{\"general.architecture\":\"lfm3-vl\",\"general.name\":\"{}\"}}}}", details_json, jesc(&api.model_id)));
+        let caps = if api.has_vision { "[\"completion\",\"tools\",\"thinking\",\"vision\"]" } else { "[\"completion\",\"tools\",\"thinking\"]" };
+        respond(&mut stream, 200, &format!("{{\"license\":\"\",\"capabilities\":{caps},\"modelfile\":\"# brr (LFM3-VL-2B)\\n\",\"parameters\":\"\",\"template\":\"\",\"details\":{},\"model_info\":{{\"general.architecture\":\"lfm3-vl\",\"general.name\":\"{}\",\"lfm3-vl.context_length\":{}}}}}", details_json, jesc(&api.model_id), api.context_length));
         return;
     }
     if method == "POST" && p == "/api/chat" {
@@ -2433,7 +2673,7 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
                 return;
             }
         };
-        let (msgs, msg_images) = match extract_chat_messages(&v) {
+        let (mut msgs, msg_images) = match extract_chat_messages(&v) {
             Ok(m) => m,
             Err(e) => {
                 plain_err(&mut stream, 400, &e);
@@ -2443,6 +2683,15 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
         if !msg_images.is_empty() && !api.has_vision {
             plain_err(&mut stream, 400, "multimodal input requires the server to be started with --mmproj");
             return;
+        }
+        let (tool_names, tools_text) = tools_text_from(&v);
+        if !tools_text.is_empty() {
+            if msgs.first().map(|m| m.role == "system").unwrap_or(false) {
+                msgs[0].content.push_str("\n\n");
+                msgs[0].content.push_str(&tools_text);
+            } else {
+                msgs.insert(0, ChatMessage::system(tools_text));
+            }
         }
         let think = v.get("think").and_then(|x| x.as_bool()).unwrap_or(true);
         let opts = ChatOptions { add_generation_prompt: true, enable_thinking: think, preserve_thinking: false };
@@ -2468,11 +2717,16 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
                             format!("{{\"model\":\"{}\",\"created_at\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"done\":false}}\n", jesc(&model), rfc3339(unix_now()), jesc(out))
                         }
                     };
-                    let mut fmt_final = |finish: &str, ntok: usize, pntok: usize| -> String {
+                    let mut fmt_final = |finish: &str, ntok: usize, pntok: usize, calls: &[(String, String)]| -> String {
                         let total_ns = t0.elapsed().as_nanos() as u64;
-                        format!("{{\"model\":\"{}\",\"created_at\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"\"}},\"done\":true,\"done_reason\":\"{}\",\"total_duration\":{},\"load_duration\":0,\"prompt_eval_count\":{},\"prompt_eval_duration\":0,\"eval_count\":{},\"eval_duration\":{}}}\n", jesc(&model), rfc3339(unix_now()), finish, total_ns, pntok, ntok, total_ns)
+                        let tc_field = if calls.is_empty() {
+                            String::new()
+                        } else {
+                            format!(",\"tool_calls\":[{}]", calls.iter().map(|(n, a)| format!("{{\"function\":{{\"name\":\"{}\",\"arguments\":{}}}}}", jesc(n), a)).collect::<Vec<_>>().join(","))
+                        };
+                        format!("{{\"model\":\"{}\",\"created_at\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"\"{tc_field}}},\"done\":true,\"done_reason\":\"{}\",\"total_duration\":{},\"load_duration\":0,\"prompt_eval_count\":{},\"prompt_eval_duration\":0,\"eval_count\":{},\"eval_duration\":{}}}\n", jesc(&model), rfc3339(unix_now()), finish, total_ns, pntok, ntok, total_ns)
                     };
-                    if let Err(e) = drive_stream(&mut stream, rx, &prm, "application/x-ndjson", &mut headers_sent, &mut fmt_piece, &mut fmt_final) {
+                    if let Err(e) = drive_stream(&mut stream, rx, &prm, "application/x-ndjson", &mut headers_sent, !tool_names.is_empty(), &tool_names, &mut fmt_piece, &mut fmt_final) {
                         plain_err(&mut stream, 500, &e);
                     }
                 }
@@ -2484,7 +2738,13 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
             Ok((text, reasoning, ntok, pntok, finish)) => {
                 let total_ns = t0.elapsed().as_nanos() as u64;
                 let thinking_field = if reasoning.is_empty() { String::new() } else { format!(",\"thinking\":\"{}\"", jesc(&reasoning)) };
-                let resp = format!("{{\"model\":\"{}\",\"created_at\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"{thinking_field}}},\"done\":true,\"done_reason\":\"{}\",\"total_duration\":{},\"load_duration\":0,\"prompt_eval_count\":{},\"prompt_eval_duration\":0,\"eval_count\":{},\"eval_duration\":{}}}", jesc(&api.model_id), rfc3339(unix_now()), jesc(&text), finish, total_ns, pntok, ntok, total_ns);
+                let (calls, content_out) = extract_tool_calls(&text, &tool_names);
+                let tool_calls_field = if calls.is_empty() {
+                    String::new()
+                } else {
+                    format!(",\"tool_calls\":[{}]", calls.iter().map(|(n, a)| format!("{{\"function\":{{\"name\":\"{}\",\"arguments\":{}}}}}", jesc(n), a)).collect::<Vec<_>>().join(","))
+                };
+                let resp = format!("{{\"model\":\"{}\",\"created_at\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"{thinking_field}{tool_calls_field}}},\"done\":true,\"done_reason\":\"{}\",\"total_duration\":{},\"load_duration\":0,\"prompt_eval_count\":{},\"prompt_eval_duration\":0,\"eval_count\":{},\"eval_duration\":{}}}", jesc(&api.model_id), rfc3339(unix_now()), jesc(&content_out), finish, total_ns, pntok, ntok, total_ns);
                 respond(&mut stream, 200, &resp);
             }
             Err(e) => plain_err(&mut stream, 500, &e),
@@ -2517,11 +2777,11 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
                     let mut fmt_piece = |out: &str, _first: bool, _reasoning: bool| -> String {
                         format!("{{\"model\":\"{}\",\"created_at\":\"{}\",\"response\":\"{}\",\"done\":false}}\n", jesc(&model), rfc3339(unix_now()), jesc(out))
                     };
-                    let mut fmt_final = |finish: &str, ntok: usize, pntok: usize| -> String {
+                    let mut fmt_final = |finish: &str, ntok: usize, pntok: usize, _calls: &[(String, String)]| -> String {
                         let total_ns = t0.elapsed().as_nanos() as u64;
                         format!("{{\"model\":\"{}\",\"created_at\":\"{}\",\"response\":\"\",\"done\":true,\"done_reason\":\"{}\",\"total_duration\":{},\"load_duration\":0,\"prompt_eval_count\":{},\"prompt_eval_duration\":0,\"eval_count\":{},\"eval_duration\":{}}}\n", jesc(&model), rfc3339(unix_now()), finish, total_ns, pntok, ntok, total_ns)
                     };
-                    if let Err(e) = drive_stream(&mut stream, rx, &prm, "application/x-ndjson", &mut headers_sent, &mut fmt_piece, &mut fmt_final) {
+                    if let Err(e) = drive_stream(&mut stream, rx, &prm, "application/x-ndjson", &mut headers_sent, false, &[], &mut fmt_piece, &mut fmt_final) {
                         plain_err(&mut stream, 500, &e);
                     }
                 }
@@ -2618,6 +2878,10 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
         }
         stops.extend_from_slice(&c.stop_ids);
         let think_close_id: Option<u32> = tok.token_to_id(chat::THINK_CLOSE);
+        // Reasoning-token budget: force-close the think block (inject
+        // the close token) past this many reasoning tokens so runaway
+        // reasoning still hands over to an answer. 0 = unlimited.
+        let reasoning_cap: usize = std::env::var("BRR_REASONING_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
         let max_seqs = c.seqs.max(1);
         let stem = c.model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "lfm3-vl-2b".to_string());
         let model_id = if stem.to_lowercase().starts_with("lfm3-vl-2b") { "LFM3-VL:2B".to_string() } else { stem.clone() };
@@ -2643,6 +2907,7 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
             modified_unix,
             quant,
             has_vision: encoder.is_some(),
+            context_length: max_seq as i64,
         });
         let listener = std::net::TcpListener::bind((c.host.as_str(), c.port as u16))
             .map_err(|e| format!("bind {}:{}: {e}", c.host, c.port))?;
@@ -3053,7 +3318,12 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                         }
                     }
                 }
-                let next = metas[b].sampler.sample(row, &hist);
+                let mut next = metas[b].sampler.sample(row, &hist);
+                if metas[b].thinking && metas[b].in_think && reasoning_cap > 0 && metas[b].reasoning_ids.len() >= reasoning_cap {
+                    if let Some(close_id) = think_close_id {
+                        next = close_id;
+                    }
+                }
                 metas[b].history = hist;
                 metas[b].history.push(next);
                 if stops.contains(&next) {
@@ -3070,8 +3340,16 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                         if is_close {
                             metas[b].in_think = false;
                         }
-                        if !metas[b].in_think && !is_close {
-                            metas[b].answer_started = true;
+                        if !metas[b].in_think && !is_close && !metas[b].answer_started {
+                            // Only a visible (non-whitespace) answer token
+                            // lifts the stop mask: models often emit a
+                            // newline right after </think> and then EOS,
+                            // which previously satisfied the guard and
+                            // still ended with a blank answer.
+                            let piece = tok.decode(&[next], true);
+                            if piece.chars().any(|c| !c.is_whitespace()) {
+                                metas[b].answer_started = true;
+                            }
                         }
                         if metas[b].streaming {
                             let full = tok.decode(&metas[b].out_ids, true);
