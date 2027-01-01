@@ -171,14 +171,18 @@ struct Projector {
     b2: Vec<f32>,     // [OUT_DIM]
 }
 
-fn gpu_eligible(threads: usize) -> bool {
-    if std::env::var_os("BRR_NO_GPU").is_some() {
+fn gpu_eligible(_threads: usize) -> bool {
+    if crate::kernels::env_on("BRR_NO_GPU") {
         return false;
     }
     match std::env::var("BRR_GPU").ok().as_deref() {
         Some("1") | Some("true") | Some("on") => true,
         Some("0") | Some("false") | Some("off") => false,
-        _ => threads <= 2,
+        // GPU offload is opt-in until a CPU-vs-GPU bitwise golden test
+        // proves bit-identical results (fast-math-free builds still
+        // contract FMAs differently); auto-enabling it at low thread
+        // counts violated default-path bit parity.
+        _ => false,
     }
 }
 
@@ -452,7 +456,7 @@ impl VisionEncoder {
         } else {
             None
         };
-        if std::env::var_os("BRR_GPU_DEBUG").is_some() {
+        if crate::kernels::env_on("BRR_GPU_DEBUG") {
             eprintln!("[vision] GPU offload: {}", if gpu.is_some() { "enabled" } else { "unavailable/disabled" });
         }
         Ok(Self {
@@ -909,7 +913,7 @@ fn has_avx2_fma() -> bool {
         use std::sync::OnceLock;
         static CACHE: OnceLock<bool> = OnceLock::new();
         *CACHE.get_or_init(|| {
-            if std::env::var_os("BRR_VISION_SCALAR").is_some() {
+            if crate::kernels::env_on("BRR_VISION_SCALAR") {
                 return false;
             }
             std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")

@@ -21,6 +21,23 @@ use std::sync::OnceLock;
 use std::arch::x86_64::*;
 
 #[inline]
+/// Value-aware boolean env gate: true when the variable is present and
+/// not explicitly off (`0`/`false`/`off`/`no`, case-insensitive, trimmed).
+/// Unset = false. This makes `BRR_W6=0` disable the path instead of
+/// silently enabling it (the presence-only trap).
+pub(crate) fn env_on(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(v) => {
+            let v = v.trim();
+            !(v.eq_ignore_ascii_case("0")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("no"))
+        }
+        Err(_) => false,
+    }
+}
+
 pub fn has_avx2() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -1378,7 +1395,7 @@ pub unsafe fn matmul_q6k_exact(pool: &Pool, w: &W6E, xq: &XQuant, t: usize, y: &
     let yaddr = y.as_mut_ptr() as usize;
     let waddr = w as *const W6E as usize;
     let xaddr = xq as *const XQuant as usize;
-    let one_tok = std::env::var_os("BRR_Q6E_1TOK").is_some();
+    let one_tok = env_on("BRR_Q6E_1TOK");
     pool.run(|idx| {
         if idx >= nt { return; }
         let (w0, w1) = split_range(w.nwt, nt, idx);
@@ -2263,7 +2280,7 @@ fn gemm8x8_min_t() -> usize {
 /// (measured ~20% slower). Default 8; `BRR_NO_BATCH_GEMM8X8=1` falls back
 /// to `BRR_GEMM8X8_MIN_T`; `BRR_BATCH_GEMM8X8_MIN_T` overrides.
 fn batch_gemm8x8_min_t() -> usize {
-    if std::env::var_os("BRR_NO_BATCH_GEMM8X8").is_some() {
+    if env_on("BRR_NO_BATCH_GEMM8X8") {
         return gemm8x8_min_t();
     }
     std::env::var("BRR_BATCH_GEMM8X8_MIN_T")
@@ -2295,7 +2312,7 @@ fn gemm6_min_t() -> usize {
 /// penalized / sampled trajectories on near-tie prompts. Set `BRR_W6=1` to
 /// enable it explicitly; default output stays bit-parity with the row kernel.
 fn w6_enabled() -> bool {
-    std::env::var_os("BRR_W6").is_some() && std::env::var_os("BRR_NO_W6").is_none()
+    env_on("BRR_W6") && !env_on("BRR_NO_W6")
 }
 
 /// Token prefix length eligible for the 8x8 Q4_K GEMM (0 = not eligible).
@@ -2309,8 +2326,8 @@ fn gemm8x8_tq(t: usize) -> usize {
     if t % 4 == 0 {
         if t >= min_t { t } else { 0 }
     } else if t >= min_t
-        && std::env::var_os("BRR_GEMM8X8_TAIL").is_some()
-        && std::env::var_os("BRR_NO_GEMM8X8_TAIL").is_none()
+        && env_on("BRR_GEMM8X8_TAIL")
+        && !env_on("BRR_NO_GEMM8X8_TAIL")
     {
         let tq = t & !3;
         if tq >= min_t && tq >= 4 { tq } else { 0 }
@@ -2330,7 +2347,7 @@ fn gemm8x8_tq(t: usize) -> usize {
 /// default for one-shot prompts and set `BRR_Q6EXACT_MIN_T=32` for
 /// repeated/serve workloads.
 fn q6e_enabled() -> bool {
-    std::env::var_os("BRR_NO_Q6EXACT").is_none()
+    !env_on("BRR_NO_Q6EXACT")
 }
 
 /// Call counter gating the small-t Q6E path below: the repack build
@@ -2352,7 +2369,7 @@ fn q6e_min_t() -> usize {
 /// Large-t fp32-panel GEMM gate: enabled for t >= BRR_F32GEMM_MIN_T
 /// (default 256) on Q4/Q6 mats with AVX2, unless BRR_NO_F32GEMM is set.
 fn f32_gemm_enabled(t: usize, quantized: bool) -> bool {
-    if !quantized || std::env::var_os("BRR_NO_F32GEMM").is_some() {
+    if !quantized || env_on("BRR_NO_F32GEMM") {
         return false;
     }
     let min_t: usize = std::env::var("BRR_F32GEMM_MIN_T")
@@ -2701,7 +2718,7 @@ impl Mat {
 
     fn w8_inner(&self, pool: Option<&Pool>) -> &Option<W8> {
         self.w8.get_or_init(|| {
-            if std::env::var_os("BRR_NO_PANELS").is_some() {
+            if env_on("BRR_NO_PANELS") {
                 return None;
             }
             let MatData::Q4K(packed) = &self.data else {
@@ -2730,7 +2747,7 @@ impl Mat {
 
     fn w6_inner(&self, pool: Option<&Pool>) -> &Option<W6> {
         self.w6.get_or_init(|| {
-            if std::env::var_os("BRR_NO_PANELS").is_some() || std::env::var_os("BRR_NO_W6").is_some() {
+            if env_on("BRR_NO_PANELS") || env_on("BRR_NO_W6") {
                 return None;
             }
             let MatData::Q6K(packed) = &self.data else {
@@ -2763,7 +2780,7 @@ impl Mat {
 
     fn q6e_inner(&self, pool: Option<&Pool>) -> &Option<W6E> {
         self.q6e.get_or_init(|| {
-            if std::env::var_os("BRR_NO_PANELS").is_some() || std::env::var_os("BRR_NO_Q6EXACT").is_some() {
+            if env_on("BRR_NO_PANELS") || env_on("BRR_NO_Q6EXACT") {
                 return None;
             }
             let MatData::Q6K(packed) = &self.data else {
@@ -2795,7 +2812,7 @@ impl Mat {
 
     fn panel_inner(&self, pool: Option<&Pool>) -> &Option<AlignedVec<f32>> {
         self.panel.get_or_init(|| {
-            if std::env::var_os("BRR_NO_PANELS").is_some() {
+            if env_on("BRR_NO_PANELS") {
                 return None;
             }
             let bytes = self.rows * self.cols * 4;
@@ -3240,7 +3257,7 @@ impl Mat {
             && matches!(gate.data, MatData::Q4K(_))
             && matches!(up.data, MatData::Q4K(_))
             && has_avx2()
-            && std::env::var_os("BRR_NO_GEMM8X8").is_none())
+            && !env_on("BRR_NO_GEMM8X8"))
         {
             return false;
         }
@@ -3269,7 +3286,7 @@ impl Mat {
             && self.cols % 256 == 0
             && matches!(self.data, MatData::Q4K(_))
             && has_avx2()
-            && std::env::var_os("BRR_NO_GEMM8X8").is_none())
+            && !env_on("BRR_NO_GEMM8X8"))
         {
             return false;
         }
@@ -3299,7 +3316,7 @@ impl Mat {
             && t % 4 == 0
             && cols % 256 == 0
             && has_avx2()
-            && std::env::var_os("BRR_NO_GEMM8X8").is_none()
+            && !env_on("BRR_NO_GEMM8X8")
             && mats.iter().all(|m| matches!(m.data, MatData::Q4K(_)) && m.rows % 8 == 0))
         {
             return false;
@@ -3332,7 +3349,7 @@ impl Mat {
             && self.cols % 256 == 0
             && matches!(self.data, MatData::Q4K(_))
             && has_avx2()
-            && std::env::var_os("BRR_NO_GEMM8X8").is_none())
+            && !env_on("BRR_NO_GEMM8X8"))
         {
             return false;
         }
@@ -3384,7 +3401,7 @@ impl Mat {
             && self.rows % 8 == 0
             && self.cols % 256 == 0
             && has_avx2()
-            && std::env::var_os("BRR_NO_GEMM8X8").is_none()
+            && !env_on("BRR_NO_GEMM8X8")
         {
             if let Some(w8) = self.w8_with_pool(pool) {
                 let cols = self.cols;
@@ -3484,7 +3501,7 @@ impl Mat {
             self.matmul_f32_prebuilt(x, t, y, pool);
             return;
         }
-        if std::env::var_os("BRR_NO_PANELS").is_none()
+        if !env_on("BRR_NO_PANELS")
             && f32_gemm_enabled(t, matches!(self.data, MatData::Q4K(_) | MatData::Q6K(_)))
         {
             self.matmul_f32_panel(x, t, y, pool);
@@ -3551,8 +3568,8 @@ impl Mat {
                 if t8_ok
                     && self.rows % 8 == 0
                     && self.cols % 256 == 0
-                    && std::env::var_os("BRR_NO_GEMM8X8").is_none()
-                    && std::env::var_os("BRR_NO_PANELS").is_none()
+                    && !env_on("BRR_NO_GEMM8X8")
+                    && !env_on("BRR_NO_PANELS")
                 {
                     return true;
                 }
@@ -3565,7 +3582,7 @@ impl Mat {
                 }
                 let tq = t & !3;
                 if w6_enabled()
-                    && std::env::var_os("BRR_NO_PANELS").is_none()
+                    && !env_on("BRR_NO_PANELS")
                     && self.rows % 8 == 0
                     && self.cols % 256 == 0
                     && t >= gemm6_min_t()
@@ -3580,10 +3597,10 @@ impl Mat {
             _ => return false,
         }
         if matches!(self.data, MatData::Q4K(_) | MatData::Q6K(_)) {
-            if t >= self.panel_min_t() && std::env::var_os("BRR_NO_PANELS").is_none() {
+            if t >= self.panel_min_t() && !env_on("BRR_NO_PANELS") {
                 return true;
             }
-            if std::env::var_os("BRR_NO_PANELS").is_none() && f32_gemm_enabled(t, true) {
+            if !env_on("BRR_NO_PANELS") && f32_gemm_enabled(t, true) {
                 return true;
             }
         }
@@ -3605,7 +3622,7 @@ impl Mat {
     /// XQuant across matrices, only for the odd-sized steps.
     pub fn matmul_many_batch(mats: &[&Mat], x: &[f32], t: usize, ys: &mut [&mut [f32]], pool: &Pool) {
         let min_w8 = batch_gemm8x8_min_t();
-        if t >= min_w8 && t % 4 != 0 && t >= 12 && has_avx2() && std::env::var_os("BRR_NO_GEMM8X8").is_none() {
+        if t >= min_w8 && t % 4 != 0 && t >= 12 && has_avx2() && !env_on("BRR_NO_GEMM8X8") {
             for (m, y) in mats.iter().zip(ys.iter_mut()) {
                 assert_eq!(m.cols, mats[0].cols);
                 m.matmul_batch(x, t, y, pool);
@@ -3633,7 +3650,7 @@ impl Mat {
         };
         if t8 > 0
             && has_avx2()
-            && std::env::var_os("BRR_NO_GEMM8X8").is_none()
+            && !env_on("BRR_NO_GEMM8X8")
         {
             let mut elig: Vec<(usize, &W8)> = Vec::new();
             let allow_build = !batch_path
@@ -3674,7 +3691,7 @@ impl Mat {
             }
         }
         if t >= 128
-            && std::env::var_os("BRR_NO_F32GEMM").is_none()
+            && !env_on("BRR_NO_F32GEMM")
             && mats.iter().all(|m| matches!(m.data, MatData::Q4K(_) | MatData::Q6K(_)))
             && has_avx2()
         {

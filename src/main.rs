@@ -571,8 +571,9 @@ impl<'a> SpecGen<'a> {
             // repeated spans so the fallback is plain decode with no scan
             // overhead. With DSpark active a missed lookup is a single hash
             // probe per round, so keep it enabled for late repetitions.
-            if self.draft.is_none() && self.lk_misses >= self.lk_miss_limit {
+            if (self.draft.is_none() || self.dspark_off) && self.lk_misses >= self.lk_miss_limit {
                 self.lookup_off = true;
+                self.lookup_index.release();
             }
         }
         if draft_tokens.is_none() && self.draft.is_some() && !self.dspark_off && ds_want > 0 {
@@ -692,6 +693,7 @@ impl<'a> SpecGen<'a> {
                     && (self.lk_accepted as f64) < 0.5 * (self.lk_drafted as f64)))
         {
             self.lookup_off = true;
+            self.lookup_index.release();
         }
         Ok(ids)
     }
@@ -1408,6 +1410,10 @@ struct PendingPrefill {
     /// snapshots captured while earlier admissions prefilled — e.g. a
     /// shared system prompt from concurrent clients — are usable.
     restored: bool,
+    /// Image admissions embed vision features that token ids alone do
+    /// not determine, so they must neither hit nor populate the prefix
+    /// cache (a hit would silently restore another request's image state).
+    has_images: bool,
     max_tokens: usize,
     temperature: f32,
     top_k: usize,
@@ -3047,6 +3053,7 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                             emb,
                             offset: 0,
                             restored: false,
+                            has_images: !req.images.is_empty(),
                             max_tokens: eff_max,
                             temperature: req.temperature,
                             top_k: req.top_k,
@@ -3104,7 +3111,7 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                     pending[0].restored = true;
                     let plen = pending[0].prompt_ids.len();
                     let mut best: Option<usize> = None;
-                    if prefix_cache_on {
+                    if prefix_cache_on && !pending[0].has_images {
                         for (idx, (pre, snap)) in prefix_snaps.iter().enumerate() {
                             if snap.pos > plen || snap.pos == 0 || pending[0].prompt_ids[..snap.pos] != pre[..] {
                                 continue;
@@ -3195,7 +3202,7 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                     (end, logits)
                 };
                 pending[0].offset = end;
-                if prefix_cache_on && !was_exact && ((end >= 64 && end % 64 == 0) || end == plen || shared_boundary) {
+                if prefix_cache_on && !pending[0].has_images && !was_exact && ((end >= 64 && end % 64 == 0) || end == plen || shared_boundary) {
                     let prefix: Vec<u32> = pending[0].prompt_ids[..end].to_vec();
                     let mut snap = PrefixSnap::capture(&model);
                     if end == plen {
@@ -3453,8 +3460,14 @@ fn main() {
         } else {
             None
         };
+        // serve loads its own encoder in cmd_serve (for API-carried
+        // images); the CLI --image flag has no effect there, so don't
+        // load a second (unused) encoder copy for it.
+        if cmd == "serve" && !c.images.is_empty() {
+            eprintln!("[brr] warning: --image is ignored by serve (send images via the chat APIs)");
+        }
         let mut encoder = match &c.mmproj {
-            Some(p) if !c.images.is_empty() => Some(VisionEncoder::load(p)?),
+            Some(p) if !c.images.is_empty() && cmd != "serve" => Some(VisionEncoder::load(p)?),
             _ => None,
         };
         if let Some(enc) = encoder.as_mut() {

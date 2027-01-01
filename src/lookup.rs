@@ -84,6 +84,13 @@ impl PromptLookup {
         self.link.clear();
     }
 
+    /// Drop all retained index memory (called when lookup is disabled
+    /// for the rest of a run, so long generations don't keep the
+    /// table + link arrays alive for nothing).
+    pub fn release(&mut self) {
+        *self = Self::default();
+    }
+
     fn grow(&mut self, new_cap: usize) {
         let old_keys = std::mem::replace(&mut self.keys, vec![0u64; new_cap]);
         let old_heads = std::mem::replace(&mut self.heads, vec![NONE; new_cap]);
@@ -169,6 +176,11 @@ impl PromptLookup {
             return None;
         }
         let max_l = 8usize.min(n - 1);
+        // Bound total chain-walk work per call: on pathological
+        // repetitive histories the newest-first chains can be O(n) per
+        // suffix length. Proposals are draft-only (exact verify
+        // downstream), so giving up here cannot change emitted tokens.
+        let mut visits = 0usize;
         for l in (3..=max_l).rev() {
             let s = n - l;
             let key = pack3(history[s], history[s + 1], history[s + 2]);
@@ -180,6 +192,10 @@ impl PromptLookup {
             // reproduces the original scan from newest to oldest.
             let mut jj = self.heads[idx];
             while jj != NONE {
+                visits += 1;
+                if visits > 512 {
+                    return None;
+                }
                 let j = jj as usize;
                 if j < s {
                     // A continuation of at least 3 tokens must already exist

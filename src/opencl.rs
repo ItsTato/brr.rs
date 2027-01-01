@@ -371,7 +371,9 @@ __kernel void pgemm_hybrid(
                 }
                 return None;
             }
-            let opts = CString::new("-cl-mad-enable -cl-fast-relaxed-math").unwrap();
+            // No fast-math build flags: -cl-fast-relaxed-math (and the
+            // implied MAD contraction) breaks CPU bit-parity.
+            let opts = CString::new("").unwrap();
             let br = unsafe {
                 (lib.build_program)(
                     program,
@@ -384,7 +386,7 @@ __kernel void pgemm_hybrid(
             };
             if br != CL_SUCCESS {
                 // Keep failures silent unless diagnostics are requested.
-                if std::env::var_os("BRR_GPU_DEBUG").is_some() {
+                if crate::kernels::env_on("BRR_GPU_DEBUG") {
                     let mut n: usize = 0;
                     unsafe {
                         (lib.get_program_build_info)(
@@ -491,7 +493,7 @@ __kernel void pgemm_hybrid(
                 return false;
             }
             let flops = 2u64 * m as u64 * n as u64 * k as u64;
-            let force = std::env::var_os("BRR_GPU_FORCE").is_some();
+            let force = crate::kernels::env_on("BRR_GPU_FORCE");
             if !force && flops < 800_000_000 {
                 return false;
             }
@@ -594,8 +596,19 @@ __kernel void pgemm_hybrid(
                 (&k_i as *const i32) as *const c_void,
                 (&p0_i as *const i32) as *const c_void,
             ];
+            // Exact per-argument sizes: passing 8 for the i32 scalars
+            // makes clSetKernelArg fail (or read garbage) on strict drivers.
+            let arg_sizes = [
+                std::mem::size_of::<ClMem>(),
+                std::mem::size_of::<ClMem>(),
+                std::mem::size_of::<ClMem>(),
+                std::mem::size_of::<i32>(),
+                std::mem::size_of::<i32>(),
+                std::mem::size_of::<i32>(),
+                std::mem::size_of::<i32>(),
+            ];
             for (i, a) in args.iter().enumerate() {
-                if (self.lib.set_kernel_arg)(self.kernel, i as u32, 8, *a) != CL_SUCCESS {
+                if (self.lib.set_kernel_arg)(self.kernel, i as u32, arg_sizes[i], *a) != CL_SUCCESS {
                     return false;
                 }
             }
