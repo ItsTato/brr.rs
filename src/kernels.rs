@@ -3235,10 +3235,22 @@ impl Mat {
 
     /// Fused per-chunk f32 panel GEMM for quantized matrices with 16-row
     /// panels (all model/draft weights): dequantize one 16x256 block into a
-    /// 16 KB L1-resident chunk with the AVX2 transpose and apply it to all
-    /// tokens before moving to the next column block. Bit-identical to the
-    /// old full-panel `gemm_tile_f32_panel` / resident-panel GEMM for full
-    /// 16-row panels, while avoiding full-panel L2/L3 write+read traffic.
+    /// 16 KB L1-resident chunk with the AVX2 transpose and apply it to a
+    /// cache-sized token tile. Bit-identical to the old full-panel
+    /// `gemm_tile_f32_panel` / resident-panel GEMM for full 16-row panels.
+    ///
+    /// The previous loop order was panel-outer: every 16-row panel streamed
+    /// the whole `[t, cols]` activation matrix again, so for `t >= 512` and
+    /// `cols >= 2048` the activation matrix (>L3) was re-read from DRAM once
+    /// per panel (e.g. 960 panels x 8 MB for FFN gate+up at t=1022), leaving
+    /// the fused f32 panel path memory-bound at ~175 GFLOP/s. We now tile
+    /// both tokens (`TB`) and 16-row panels (`PB`), loop `bi` outside the
+    /// panel block and keep the token-tile activation slice hot in L2 across
+    /// `PB` panels while each panel's output tile stays in L2 across `bi`.
+    /// Quantized weights are re-dequantized once per token tile; that is a
+    /// tiny stream (0.56 B/weight) compared with the eliminated activation
+    /// re-reads. Per output element the ascending-`bi` partial accumulation
+    /// order is unchanged, so results stay bit-identical to the old loop.
     fn matmul_f32_panel_fused(&self, x: &[f32], t: usize, y: &mut [f32], pool: &Pool) {
         assert_eq!(x.len(), t * self.cols);
         assert_eq!(y.len(), t * self.rows);
@@ -3246,74 +3258,113 @@ impl Mat {
         let cols = self.cols;
         let npanels = rows / 16;
         let nblk = cols / QK_K;
-        let nt = pool.threads().min(npanels).max(1);
+        // Cache tiling: x slice for one 256-col block is TB*1 KiB, and the
+        // panel-block output tile is TB*PB*64 B; the active set (x slice +
+        // y tile + 16 KiB weight chunk) fits a core's 256 KiB L2. Larger
+        // token tiles amortize repeated weight dequant for long prompts.
+        // When the whole activation matrix already fits comfortably in L3
+        // (<=3 MiB), keep the original panel-outer loop (TB>=t, PB=1) so
+        // small prefills pay no repeated dequant at all. Env overrides are
+        // for A/B tuning.
+        let (def_tb, def_pb) = if t.saturating_mul(cols) <= (3 << 20) / 4 {
+            (t.max(1), 1usize)
+        } else if t >= 768 {
+            (192usize, 4usize)
+        } else if t >= 384 {
+            (160, 4)
+        } else {
+            (128, 8)
+        };
+        let tb: usize = std::env::var("BRR_F32_PANEL_TB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(def_tb);
+        let pb: usize = std::env::var("BRR_F32_PANEL_PB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(def_pb)
+            .min(npanels.max(1));
+        let npb = npanels.div_ceil(pb).max(1);
+        let nt = pool.threads().min(npb).max(1);
         let yaddr = y.as_mut_ptr() as usize;
         let xaddr = x.as_ptr() as usize;
         let stride4 = nblk * Q4_K_PACKED_BYTES;
         let stride6 = nblk * Q6_K_BLOCK_BYTES;
-        pool.run(|idx| {
-            if idx >= nt {
-                return;
-            }
-            let (p0, p1) = split_range(npanels, nt, idx);
-            let mut chunk = [0f32; 16 * 256];
-            DEQUANT_ROWS.with(|cell| {
-                let mut rows_v = cell.borrow_mut();
-                let need = 16 * QK_K;
-                if rows_v.len() < need {
-                    rows_v.resize(need, 0.0);
+        let mut t0 = 0usize;
+        while t0 < t {
+            let tlen = tb.min(t - t0);
+            pool.run(|idx| {
+                if idx >= nt {
+                    return;
                 }
-                let blk_rows = &mut rows_v[..need];
-                for p in p0..p1 {
-                    let r0 = p * 16;
-                    for bi in 0..nblk {
-                        for j in 0..16 {
-                            let out = &mut blk_rows[j * QK_K..(j + 1) * QK_K];
-                            match &self.data {
-                                MatData::Q4K(w) => {
-                                    let off = (r0 + j) * stride4 + bi * Q4_K_PACKED_BYTES;
-                                    crate::quant::dequant_q4k_block_opt(&w[off..off + Q4_K_PACKED_BYTES], out);
+                let (b0, b1) = split_range(npb, nt, idx);
+                let mut chunk = [0f32; 16 * 256];
+                DEQUANT_ROWS.with(|cell| {
+                    let mut rows_v = cell.borrow_mut();
+                    let need = 16 * QK_K;
+                    if rows_v.len() < need {
+                        rows_v.resize(need, 0.0);
+                    }
+                    let blk_rows = &mut rows_v[..need];
+                    for b in b0..b1 {
+                        let p0 = b * pb;
+                        let p1 = (p0 + pb).min(npanels);
+                        for bi in 0..nblk {
+                            let kb = bi * QK_K;
+                            let add = bi > 0;
+                            for p in p0..p1 {
+                                let r0 = p * 16;
+                                for j in 0..16 {
+                                    let out = &mut blk_rows[j * QK_K..(j + 1) * QK_K];
+                                    match &self.data {
+                                        MatData::Q4K(w) => {
+                                            let off = (r0 + j) * stride4 + bi * Q4_K_PACKED_BYTES;
+                                            crate::quant::dequant_q4k_block_opt(&w[off..off + Q4_K_PACKED_BYTES], out);
+                                        }
+                                        MatData::Q6K(w) => {
+                                            let off = (r0 + j) * stride6 + bi * Q6_K_BLOCK_BYTES;
+                                            crate::quant::dequant_q6k_block(&w[off..off + Q6_K_BLOCK_BYTES], out);
+                                        }
+                                        MatData::F32(_) => unreachable!("fused f32 panel path is for quantized mats"),
+                                    }
                                 }
-                                MatData::Q6K(w) => {
-                                    let off = (r0 + j) * stride6 + bi * Q6_K_BLOCK_BYTES;
-                                    crate::quant::dequant_q6k_block(&w[off..off + Q6_K_BLOCK_BYTES], out);
+                                pack_panel16(blk_rows, &mut chunk);
+                                unsafe {
+                                    let xp = xaddr as *const f32;
+                                    let yp = yaddr as *mut f32;
+                                    let mut tt = 0usize;
+                                    while tt + 6 <= tlen {
+                                        avx2::f32_kernel_6x16(
+                                            xp.add((t0 + tt) * cols + kb),
+                                            cols,
+                                            chunk.as_ptr(),
+                                            QK_K,
+                                            yp.add((t0 + tt) * rows + r0),
+                                            rows,
+                                            add,
+                                        );
+                                        tt += 6;
+                                    }
+                                    while tt < tlen {
+                                        avx2::f32_kernel_1x16(
+                                            xp.add((t0 + tt) * cols + kb),
+                                            chunk.as_ptr(),
+                                            QK_K,
+                                            yp.add((t0 + tt) * rows + r0),
+                                            add,
+                                        );
+                                        tt += 1;
+                                    }
                                 }
-                                MatData::F32(_) => unreachable!("fused f32 panel path is for quantized mats"),
-                            }
-                        }
-                        pack_panel16(blk_rows, &mut chunk);
-                        let kb = bi * QK_K;
-                        unsafe {
-                            let xp = xaddr as *const f32;
-                            let yp = yaddr as *mut f32;
-                            let mut tt = 0usize;
-                            while tt + 6 <= t {
-                                avx2::f32_kernel_6x16(
-                                    xp.add(tt * cols + kb),
-                                    cols,
-                                    chunk.as_ptr(),
-                                    QK_K,
-                                    yp.add(tt * rows + r0),
-                                    rows,
-                                    bi > 0,
-                                );
-                                tt += 6;
-                            }
-                            while tt < t {
-                                avx2::f32_kernel_1x16(
-                                    xp.add(tt * cols + kb),
-                                    chunk.as_ptr(),
-                                    QK_K,
-                                    yp.add(tt * rows + r0),
-                                    bi > 0,
-                                );
-                                tt += 1;
                             }
                         }
                     }
-                }
+                });
             });
-        });
+            t0 += tlen;
+        }
     }
 
     pub fn matmul_f32_panel(&self, x: &[f32], t: usize, y: &mut [f32], pool: &Pool) {
@@ -7273,32 +7324,37 @@ mod tests {
         let _ = packed;
     }
 
+    #[test]
     fn f32_panel_fused_matches_prebuilt_bitwise() {
         if !has_avx2() {
             return;
         }
-        let (rows, cols, t) = (48usize, 512usize, 130usize);
-        let mut st = 0xfeedfaceu64;
-        let mut rnd = move || {
-            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            ((st >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
-        };
-        let mut data = Vec::new();
-        for _ in 0..rows {
-            let fr: Vec<f32> = (0..cols).map(|_| rnd() * 0.1).collect();
-            data.extend_from_slice(&crate::quant::quantize_q4k_row(&fr));
-        }
-        let mat = Mat::from_q4k_quantized(rows, cols, data);
-        let x: Vec<f32> = (0..t * cols).map(|_| rnd()).collect();
         let pool = Pool::new(4);
-        let mut y1 = vec![0f32; t * rows];
-        let mut y2 = vec![0f32; t * rows];
-        mat.matmul_f32_panel(&x, t, &mut y1, &pool);
-        mat.matmul_f32_prebuilt(&x, t, &mut y2, &pool);
-        assert!(
-            y1.iter().zip(y2.iter()).all(|(a, b)| a.to_bits() == b.to_bits()),
-            "fused f32 panel vs prebuilt bitwise mismatch"
-        );
+        // Small (one panel block) and large t (multiple token/panel blocks)
+        // shapes; the tiled fused loop must stay bit-identical to the
+        // resident-panel reference for every tile boundary.
+        for &(rows, cols, t) in &[(48usize, 512usize, 130usize), (192, 512, 300), (192, 2048, 300), (192, 2048, 800)] {
+            let mut st = 0xfeedfaceu64;
+            let mut rnd = move || {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((st >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+            };
+            let mut data = Vec::new();
+            for _ in 0..rows {
+                let fr: Vec<f32> = (0..cols).map(|_| rnd() * 0.1).collect();
+                data.extend_from_slice(&crate::quant::quantize_q4k_row(&fr));
+            }
+            let mat = Mat::from_q4k_quantized(rows, cols, data);
+            let x: Vec<f32> = (0..t * cols).map(|_| rnd()).collect();
+            let mut y1 = vec![0f32; t * rows];
+            let mut y2 = vec![0f32; t * rows];
+            mat.matmul_f32_panel(&x, t, &mut y1, &pool);
+            mat.matmul_f32_prebuilt(&x, t, &mut y2, &pool);
+            assert!(
+                y1.iter().zip(y2.iter()).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "fused f32 panel vs prebuilt bitwise mismatch rows={rows} cols={cols} t={t}"
+            );
+        }
     }
 
     /// Kernel-level t-split invariance: splitting one `matmul` of `t`
