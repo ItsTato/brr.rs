@@ -6,7 +6,7 @@ use brr::image::{self, RgbImage};
 use brr::lookup::PromptLookup;
 use brr::model::{Config, Model, PrefixSnap, SeqState};
 use brr::sampler::{Sampler, SamplerConfig};
-use brr::tokenizer::Tokenizer;
+use brr::tokenizer::{StreamDecoder, Tokenizer};
 use brr::vision::{VisionEncoder, VisionImage};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -379,25 +379,25 @@ fn build_prompt(c: &Common, tok: &Tokenizer, encoder: Option<&VisionEncoder>) ->
 
 fn build_embeddings(model: &Model, p: &PromptInfo, tok: &Tokenizer) -> Vec<f32> {
     let d = model.config.n_embd;
-    if p.num_image_tokens == 0 {
-        return model.embed_ids(&p.prompt_ids);
-    }
-    let img_tok = tok.token_to_id("<|image|>").unwrap_or(125030);
-    let n_feat = p.image_features.len() / d;
-    let mut emb = vec![0f32; p.prompt_ids.len() * d];
-    let mut fi = 0usize;
-    for (ti, &id) in p.prompt_ids.iter().enumerate() {
-        let dst = &mut emb[ti * d..(ti + 1) * d];
-        if id == img_tok && fi < n_feat {
-            let src = &p.image_features[fi * d..(fi + 1) * d];
-            dst.copy_from_slice(src);
-            fi += 1;
-        } else {
-            model.embed_token(id, dst);
+    // Parallel row-dequant for every token, then overwrite the image
+    // placeholder rows with their vision features. The overwritten rows are
+    // bit-identical to the previous per-token fallback path; extra features
+    // beyond the placeholder count are ignored and a missing feature keeps
+    // its token embedding exactly as before.
+    let mut emb = model.embed_ids(&p.prompt_ids);
+    if p.num_image_tokens > 0 {
+        let img_tok = tok.token_to_id("<|image|>").unwrap_or(125030);
+        let n_feat = p.image_features.len() / d;
+        let mut fi = 0usize;
+        for (ti, &id) in p.prompt_ids.iter().enumerate() {
+            if id == img_tok && fi < n_feat {
+                let dst = &mut emb[ti * d..(ti + 1) * d];
+                let src = &p.image_features[fi * d..(fi + 1) * d];
+                dst.copy_from_slice(src);
+                fi += 1;
+            }
         }
     }
-    // Extra image features beyond the image-token count are ignored as before;
-    // a missing feature falls back to the token embedding.
     emb
 }
 
@@ -743,14 +743,12 @@ fn load_draft(c: &Common, max_seq: usize) -> Result<Option<DraftModel>, String> 
     }
 }
 
-fn stream_print(tok: &Tokenizer, generated: &[u32], printed_len: &mut usize, shown: &mut String, quiet: bool, json: bool) {
+fn stream_print(tok: &Tokenizer, generated: &[u32], dec: &mut StreamDecoder, quiet: bool, json: bool) {
     if !json && !quiet {
-        let text_now = tok.decode(generated, true);
-        if text_now.len() > *printed_len && text_now.starts_with(shown.as_str()) {
-            print!("{}", &text_now[*printed_len..]);
+        let piece = dec.push(tok, generated);
+        if !piece.is_empty() {
+            print!("{piece}");
             let _ = std::io::stdout().flush();
-            *printed_len = text_now.len();
-            *shown = text_now;
         }
     }
 }
@@ -925,8 +923,7 @@ fn cmd_run(
     let mut sampler = Sampler::new(sampler_config(c));
     let mut all_ids = pinfo.prompt_ids.clone();
     let mut generated: Vec<u32> = Vec::new();
-    let mut printed_len = 0usize;
-    let mut shown = String::new();
+    let mut stream_dec = StreamDecoder::new();
 
     let t_prefill = std::time::Instant::now();
     let mut logits = if let Some(dm) = draft_model.as_mut() {
@@ -955,7 +952,7 @@ fn cmd_run(
             generated.push(first);
             all_ids.push(first);
             first_token_s = Some(ttft0.elapsed().as_secs_f64());
-            stream_print(&tok, &generated, &mut printed_len, &mut shown, c.quiet, c.json);
+            stream_print(&tok, &generated, &mut stream_dec, c.quiet, c.json);
             let mut anchor = first;
             let mut spec = SpecGen::new(&mut model, draft_model.as_mut(), lookup_on);
             'spec_loop: while generated.len() < c.max_tokens {
@@ -976,7 +973,7 @@ fn cmd_run(
                     generated.push(id);
                     all_ids.push(id);
                     anchor = id;
-                    stream_print(&tok, &generated, &mut printed_len, &mut shown, c.quiet, c.json);
+                    stream_print(&tok, &generated, &mut stream_dec, c.quiet, c.json);
                 }
             }
             if spec.drafted > 0 || spec.draft.is_some() {
@@ -996,7 +993,7 @@ fn cmd_run(
             if first_token_s.is_none() {
                 first_token_s = Some(ttft0.elapsed().as_secs_f64());
             }
-            stream_print(&tok, &generated, &mut printed_len, &mut shown, c.quiet, c.json);
+            stream_print(&tok, &generated, &mut stream_dec, c.quiet, c.json);
             if step + 1 >= c.max_tokens {
                 break;
             }
@@ -1352,7 +1349,9 @@ enum ServeEvent {
 }
 
 struct ServeReq {
-    prompt: String,
+    /// Prompt token ids already encoded on the connection-handler thread so
+    /// long prompt tokenization never stalls the scheduler's decode loop.
+    prompt_ids: Vec<u32>,
     max_tokens: usize,
     temperature: f32,
     top_k: usize,
@@ -1362,9 +1361,6 @@ struct ServeReq {
     presence_penalty: f32,
     frequency_penalty: f32,
     seed: u64,
-    /// Prompt already carries the chat-template rendering (incl. BOS);
-    /// ingest must not prepend another `<|startoftext|>`.
-    chat_rendered: bool,
     /// Vision features encoded on the connection thread, in placeholder
     /// order, flattened `[total_image_tokens, embd]`; empty for text-only.
     image_feats: Vec<f32>,
@@ -1401,6 +1397,14 @@ struct ActiveMeta {
     /// tokens pile up and flush as one chunk at `Done`.
     sent_reasoning: String,
     sent_answer: String,
+    /// Incremental decoders for the two phases: avoid re-decoding the
+    /// whole growing sequence (O(L^2)) on every streamed token.
+    dec_reasoning: StreamDecoder,
+    dec_answer: StreamDecoder,
+    /// Index in `out_ids` where the answer phase starts: `Some(0)` for
+    /// non-thinking replies, `Some(i+1)` after a `</think>` token at
+    /// index `i`, `None` while the think block is still open.
+    answer_start: Option<usize>,
     reply: std::sync::mpsc::Sender<Result<ServeEvent, String>>,
 }
 
@@ -1414,7 +1418,11 @@ struct ActiveMeta {
 /// cache swap (see report risks).
 struct PendingPrefill {
     prompt_ids: Vec<u32>,
-    emb: Vec<f32>,
+    /// Full embedding matrix for multimodal admissions only. Text-only
+    /// admissions embed each prefill chunk on demand from `prompt_ids`
+    /// instead of materializing `len * D * 4` bytes at ingest (which
+    /// blocked the scheduler and held hundreds of MB for long prompts).
+    emb: Option<Vec<f32>>,
     offset: usize,
     /// Prefix-cache lookup+restore happens lazily when this admission
     /// reaches the head of the pending queue (not at ingest), so
@@ -1723,6 +1731,9 @@ struct ServeApiInfo {
     /// Shared vision encoder for API images; connections encode on
     /// their own threads so the scheduler never stalls on tower compute.
     encoder: Option<std::sync::Arc<VisionEncoder>>,
+    /// Immutable tokenizer shared with connection threads for prompt encode.
+    tokenizer: std::sync::Arc<Tokenizer>,
+    no_bos: bool,
 }
 
 fn unix_now() -> i64 {
@@ -2438,9 +2449,16 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
                 image_feats.extend_from_slice(&enc.encode(vi).map_err(|e| format!("vision encode: {e}"))?);
             }
         }
+        let text = if chat_rendered || api.no_bos {
+            prompt
+        } else {
+            format!("<|startoftext|>{prompt}")
+        };
+        let prompt_ids = api.tokenizer.encode(&text);
+        drop(text);
         let (rtx, rrx) = std::sync::mpsc::channel();
         let req = ServeReq {
-            prompt,
+            prompt_ids,
             max_tokens: prm.max_tokens,
             temperature: prm.temperature,
             top_k: prm.top_k,
@@ -2450,7 +2468,6 @@ fn serve_handle_conn(mut stream: std::net::TcpStream, tx: std::sync::mpsc::Sende
             presence_penalty: prm.presence_penalty,
             frequency_penalty: prm.frequency_penalty,
             seed: prm.seed,
-            chat_rendered,
             image_feats,
             image_token_counts,
             streaming,
@@ -2913,7 +2930,7 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
         } else {
             None
         };
-        let tok = tok_handle.join().map_err(|_| "tokenizer thread panicked".to_string())??;
+        let tok = std::sync::Arc::new(tok_handle.join().map_err(|_| "tokenizer thread panicked".to_string())??);
         let max_seq = c.ctx.unwrap_or(2048);
         let mut model = match weights_handle {
             Some(h) => h.join().map_err(|_| "model load thread panicked".to_string())??,
@@ -2979,6 +2996,8 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
             has_vision: encoder.is_some(),
             context_length: max_seq as i64,
             encoder: encoder.clone(),
+            tokenizer: std::sync::Arc::clone(&tok),
+            no_bos: c.no_bos,
         });
         let listener = std::net::TcpListener::bind((c.host.as_str(), c.port as u16))
             .map_err(|e| format!("bind {}:{}: {e}", c.host, c.port))?;
@@ -3041,18 +3060,16 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
         let mut batch_logits: Vec<f32> = Vec::new();
         eprintln!("[brr] serve: chunked prefill enabled{} (prefix_cache={})", prefill_chunk_env.map(|n| format!(" (chunk_tokens={n})")).unwrap_or_default(), prefix_cache_on);
 
-        // Ingest one request into the pending queue (tokenize + embed once;
-        // no forward yet). embed_ids takes &model and touches no cache
-        // state, so it is safe while another admission is mid-prefill.
+        // Ingest one request into the pending queue (no forward yet).
+        // Prompt tokenization happened on the connection thread; text-only
+        // embeddings are deferred to each prefill chunk below so ingest is
+        // O(1) and long prompts do not allocate or block on a full embedding
+        // matrix. Image admissions still build their feature-blended matrix
+        // here (vision features are not recoverable from token ids alone).
         macro_rules! ingest {
             ($req:expr) => {{
                 let mut req = $req;
-                let text = if req.chat_rendered || c.no_bos {
-                    req.prompt.clone()
-                } else {
-                    format!("<|startoftext|>{}", req.prompt)
-                };
-                let raw_ids = tok.encode(&text);
+                let raw_ids = req.prompt_ids;
                 // Build (prompt_ids, embeddings). Multimodal: expand each
                 // single <|image|> placeholder into its grid token count
                 // and substitute vision features (mirrors prepare_prompt +
@@ -3065,13 +3082,12 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                 let image_feats = std::mem::take(&mut req.image_feats);
                 let image_token_counts = std::mem::take(&mut req.image_token_counts);
                 let has_image_feats = !image_feats.is_empty();
-                let built: Result<(Vec<u32>, Vec<f32>), String> = (|| {
+                let built: Result<(Vec<u32>, Option<Vec<f32>>), String> = (|| {
                     if !has_image_feats {
                         if raw_ids.is_empty() || raw_ids.len() >= max_seq {
                             return Err(format!("prompt too long or empty ({} tokens, ctx {})", raw_ids.len(), max_seq));
                         }
-                        let emb = model.embed_ids(&raw_ids);
-                        return Ok((raw_ids, emb));
+                        return Ok((raw_ids, None));
                     }
                     // Features were encoded on the connection thread.
                     let feats = image_feats;
@@ -3101,7 +3117,7 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                     }
                     let pinfo = PromptInfo { prompt_ids: ids.clone(), image_features: feats, num_image_tokens: total_img, image_sizes: Vec::new() };
                     let emb = build_embeddings(&model, &pinfo, &tok);
-                    Ok((ids, emb))
+                    Ok((ids, Some(emb)))
                 })();
                 match built {
                     Ok((prompt_ids, emb)) => {
@@ -3259,10 +3275,17 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                     let end = (start + chunk_tokens).min(plen);
                     shared_boundary = shared >= 16 && start < shared && end == shared && end < plen;
                     let mut logits = Vec::new();
-                    if end == plen {
-                        model.forward_embeddings_into(&pending[0].emb[start * embd..end * embd], end - start, &mut logits);
+                    let chunk_emb: Vec<f32>;
+                    let input: &[f32] = if let Some(emb) = pending[0].emb.as_deref() {
+                        &emb[start * embd..end * embd]
                     } else {
-                        model.forward_embeddings_hidden(&pending[0].emb[start * embd..end * embd], end - start);
+                        chunk_emb = model.embed_ids(&pending[0].prompt_ids[start..end]);
+                        &chunk_emb
+                    };
+                    if end == plen {
+                        model.forward_embeddings_into(input, end - start, &mut logits);
+                    } else {
+                        model.forward_embeddings_hidden(input, end - start);
                     }
                     (end, logits)
                 };
@@ -3336,19 +3359,33 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                         let _ = p.reply.send(Ok(ServeEvent::Done { text: ans, reasoning, completion_tokens: 1, prompt_tokens: p.prompt_ids.len(), finish: "length".to_string() }));
                     } else if states.len() < max_seqs {
                         states.push(SeqState::clone_from_model(&model));
-                        let first_full = tok.decode(&[first], true);
-                        let first_stable = first_full.trim_end_matches('\u{FFFD}').to_string();
                         let reply_tx = p.reply.clone();
                         let streaming = p.streaming;
                         let is_close = think_close_id == Some(first);
                         let in_think = p.thinking && !is_close;
                         let reasoning_ids: Vec<u32> = if in_think { vec![first] } else { Vec::new() };
+                        let mut dec_reasoning = StreamDecoder::new();
+                        let mut dec_answer = StreamDecoder::new();
+                        let first_stable = if in_think {
+                            dec_reasoning.push(&tok, &reasoning_ids)
+                        } else if is_close {
+                            String::new()
+                        } else {
+                            dec_answer.push(&tok, &[first])
+                        };
                         let (sent_reasoning, sent_answer) = if in_think {
                             (first_stable.clone(), String::new())
                         } else if is_close {
                             (String::new(), String::new())
                         } else {
                             (String::new(), first_stable.clone())
+                        };
+                        let answer_start = if p.thinking {
+                            if is_close { Some(1) } else { None }
+                        } else if is_close {
+                            Some(1)
+                        } else {
+                            Some(0)
                         };
                         metas.push(ActiveMeta {
                             pending: first,
@@ -3365,6 +3402,9 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                             has_images: p.has_images,
                             sent_reasoning,
                             sent_answer,
+                            dec_reasoning,
+                            dec_answer,
+                            answer_start,
                             reply: p.reply,
                         });
                         if streaming && !first_stable.is_empty() && !is_close {
@@ -3434,6 +3474,11 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                         }
                         if is_close {
                             metas[b].in_think = false;
+                            // Record the first close boundary once, matching
+                            // the old linear `position(|id| close)` scan.
+                            if metas[b].answer_start.is_none() || metas[b].answer_start == Some(0) {
+                                metas[b].answer_start = Some(metas[b].out_ids.len());
+                            }
                         }
                         if !metas[b].in_think && !is_close && !metas[b].answer_started {
                             // Only a visible (non-whitespace) answer token
@@ -3449,26 +3494,22 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                         if metas[b].streaming && !is_close {
                             // Emit the new stable suffix of the *current
                             // phase's* decoded stream (reasoning ids while
-                            // in think, answer ids after). The close
-                            // token's own "</think>" text never enters
-                            // either phase stream.
-                            let phase_ids: &[u32] = if reasoning_piece {
-                                &metas[b].reasoning_ids
-                            } else {
-                                let apos = metas[b].out_ids.iter().position(|&id| Some(id) == think_close_id);
-                                match apos {
-                                    Some(i) => &metas[b].out_ids[i + 1..],
-                                    None => &metas[b].out_ids[..],
-                                }
-                            };
-                            let full = tok.decode(phase_ids, true);
-                            let stable = full.trim_end_matches('\u{FFFD}');
-                            let sent = if reasoning_piece { &mut metas[b].sent_reasoning } else { &mut metas[b].sent_answer };
-                            if let Some(piece) = stable.strip_prefix(sent.as_str()) {
+                            // in think, answer ids after), decoding only the
+                            // new/unstable tail via StreamDecoder.
+                            if reasoning_piece {
+                                let mb = &mut metas[b];
+                                let piece = mb.dec_reasoning.push(&tok, &mb.reasoning_ids);
                                 if !piece.is_empty() {
-                                    let piece = piece.to_string();
-                                    *sent = stable.to_string();
-                                    let _ = metas[b].reply.send(Ok(ServeEvent::Token(piece, reasoning_piece)));
+                                    mb.sent_reasoning.push_str(&piece);
+                                    let _ = mb.reply.send(Ok(ServeEvent::Token(piece, true)));
+                                }
+                            } else {
+                                let mb = &mut metas[b];
+                                let start = mb.answer_start.unwrap_or(0);
+                                let piece = mb.dec_answer.push(&tok, &mb.out_ids[start..]);
+                                if !piece.is_empty() {
+                                    mb.sent_answer.push_str(&piece);
+                                    let _ = mb.reply.send(Ok(ServeEvent::Token(piece, false)));
                                 }
                             }
                         }
@@ -3509,6 +3550,10 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                     }
                 }
                 let text = tok.decode(&meta.out_ids, true);
+                let answer_ids: &[u32] = match meta.answer_start {
+                    Some(o) if o <= meta.out_ids.len() => &meta.out_ids[o..],
+                    _ => &[],
+                };
                 if meta.streaming {
                     // Final flush of any unsent tail in the phase the
                     // sequence ended in (held back only by a split-char
@@ -3516,12 +3561,7 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                     let (phase_text, sent) = if meta.in_think {
                         (tok.decode(&meta.reasoning_ids, true), &meta.sent_reasoning)
                     } else if meta.thinking {
-                        let apos = meta.out_ids.iter().position(|&id| Some(id) == think_close_id);
-                        let aids: &[u32] = match apos {
-                            Some(i) => &meta.out_ids[i + 1..],
-                            None => &[],
-                        };
-                        (tok.decode(aids, true), &meta.sent_answer)
+                        (tok.decode(answer_ids, true), &meta.sent_answer)
                     } else {
                         (text.clone(), &meta.sent_answer)
                     };
@@ -3534,12 +3574,7 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                 let finish = if meta.out_ids.len() >= meta.max_tokens { "length" } else { "stop" };
                 let (ans_text, reasoning) = if meta.thinking {
                     let rtext = if meta.reasoning_ids.is_empty() { String::new() } else { tok.decode(&meta.reasoning_ids, true) };
-                    let apos = meta.out_ids.iter().position(|&id| Some(id) == think_close_id);
-                    let aids: &[u32] = match apos {
-                        Some(i) => &meta.out_ids[i + 1..],
-                        None => &[],
-                    };
-                    (tok.decode(aids, true), rtext)
+                    (tok.decode(answer_ids, true), rtext)
                 } else {
                     (text, String::new())
                 };

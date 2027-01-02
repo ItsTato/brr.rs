@@ -2485,18 +2485,24 @@ fn w6_enabled() -> bool {
 }
 
 /// Token prefix length eligible for the 8x8 Q4_K GEMM (0 = not eligible).
-/// Always handles multiples of 4 at/above the threshold. Opt-in
-/// `BRR_GEMM8X8_TAIL=1` extends the fast int8 kernel to non-multiple-of-4
-/// token counts (e.g. t=514 long prompts, which otherwise fall back to the
-/// much slower fp32 panel path) by running the 8x8 GEMM on `t & !3` tokens
-/// and the exact-size generic int8 kernels on the 1-3 token remainder.
+/// Handles every token count at/above the threshold: non-multiples of 4
+/// run the 8x8 GEMM on the `t & !3` prefix and the exact-size generic
+/// int8 kernels on the 1-3 token remainder. This is the default because
+/// the alternative — letting `t % 4` select the much slower fp32-panel
+/// (t>=256) or generic-row (t<256) kernels — made ~75% of prompt lengths
+/// pay 2-3.5x prefill for no quality rule: multiples of 4 already used
+/// the int8 8x8 numerics at every t>=64, so numerics class was a lottery
+/// on prompt length mod 4. For t>=256 the prefix tokens switch from
+/// panel-f32 to the same int8 numerics %4==0 prompts already ship (the
+/// Q6_K panel gate is unaffected). Opt out with `BRR_NO_GEMM8X8_TAIL=1`
+/// or `BRR_GEMM8X8_TAIL=0` to restore the panel/generic dispatch.
 fn gemm8x8_tq(t: usize) -> usize {
     let min_t = gemm8x8_min_t();
     if t % 4 == 0 {
         if t >= min_t { t } else { 0 }
     } else if t >= min_t
-        && env_on("BRR_GEMM8X8_TAIL")
         && !env_on("BRR_NO_GEMM8X8_TAIL")
+        && !matches!(std::env::var("BRR_GEMM8X8_TAIL"), Ok(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
     {
         let tq = t & !3;
         if tq >= min_t && tq >= 4 { tq } else { 0 }
@@ -3464,14 +3470,18 @@ impl Mat {
     /// `Mat::matmul_many([gate, up])` followed by `silu_mul(gate_out, up_out)`.
     /// Returns `false` (without touching `gate_out`) when either matrix would
     /// not take the 8x8 Q4_K path; caller then uses the unfused path.
+    /// Non-multiple-of-4 t (tail enabled, the default) fuses the
+    /// 4-aligned prefix and runs the 1-3 remainder rows through the
+    /// unfused dispatch + standalone `silu_mul_par`, exactly like
+    /// `matmul_dispatch`'s own tail recursion.
     pub fn matmul_many_gate_silu_mul(gate: &Mat, up: &Mat, x: &[f32], t: usize, gate_out: &mut [f32], pool: &Pool) -> bool {
         if gate.rows != up.rows || gate.cols != up.cols {
             return false;
         }
         assert_eq!(x.len(), t * gate.cols);
         assert_eq!(gate_out.len(), t * gate.rows);
-        if !(t >= gemm8x8_min_t()
-            && t % 4 == 0
+        let tq = gemm8x8_tq(t);
+        if !(tq > 0
             && gate.rows % 8 == 0
             && gate.cols % 256 == 0
             && matches!(gate.data, MatData::Q4K(_))
@@ -3484,8 +3494,18 @@ impl Mat {
         let (Some(wg), Some(wu)) = (gate.w8_with_pool(pool), up.w8_with_pool(pool)) else {
             return false;
         };
-        let xq = XQuant::new_gemm8x8(x, t, gate.cols, pool);
+        let xq = XQuant::new_gemm8x8(&x[..tq * gate.cols], tq, gate.cols, pool);
         unsafe { matmul_q4k_gemm8x8_silu_pair(pool, wg, wu, &xq.actb, &xq, gate_out.as_mut_ptr() as usize) };
+        if tq < t {
+            let tail = t - tq;
+            let xt = &x[tq * gate.cols..];
+            let mut g = vec![0f32; tail * gate.rows];
+            let mut u = vec![0f32; tail * up.rows];
+            gate.matmul_dispatch(xt, tail, &mut g, pool, gemm8x8_min_t(), false);
+            up.matmul_dispatch(xt, tail, &mut u, pool, gemm8x8_min_t(), false);
+            silu_mul_par(&mut g, &u, pool);
+            gate_out[tq * gate.rows..].copy_from_slice(&g);
+        }
         true
     }
 
@@ -3500,8 +3520,8 @@ impl Mat {
         assert_eq!(x.len(), t * self.cols);
         assert_eq!(norm_w.len(), self.cols);
         assert_eq!(y.len(), t * self.rows);
-        if !(t >= gemm8x8_min_t()
-            && t % 4 == 0
+        let tq = gemm8x8_tq(t);
+        if !(tq > 0
             && self.rows % 8 == 0
             && self.cols % 256 == 0
             && matches!(self.data, MatData::Q4K(_))
@@ -3513,9 +3533,33 @@ impl Mat {
         let Some(w8) = self.w8_with_pool(pool) else {
             return false;
         };
-        let xq = XQuant::new_gemm8x8_rmsnorm(x, norm_w, eps, t, self.cols, pool);
-        unsafe { matmul_q4k_gemm8x8(pool, w8, &xq.actb, &xq, t, y) };
+        let xq = XQuant::new_gemm8x8_rmsnorm(&x[..tq * self.cols], norm_w, eps, tq, self.cols, pool);
+        unsafe { matmul_q4k_gemm8x8(pool, w8, &xq.actb, &xq, tq, &mut y[..tq * self.rows]) };
+        if tq < t {
+            // 1-3 remainder rows: materialize their normed activations
+            // (the caller's own unfused buffer/kernel, same bits) and
+            // run the generic dispatch on them.
+            let tail = t - tq;
+            let mut tmp = vec![0f32; tail * self.cols];
+            crate::model::rmsnorm_rows(&x[tq * self.cols..], tail, self.cols, norm_w, eps, &mut tmp);
+            self.matmul_dispatch(&tmp, tail, &mut y[tq * self.rows..], pool, gemm8x8_min_t(), false);
+        }
         true
+    }
+
+    /// Shape/env eligibility predicate shared by [`Mat::matmul_many_rmsnorm`]
+    /// and callers that want to skip materializing a pre-norm that the fused
+    /// path will recompute from the un-normed input anyway. Pure function of
+    /// matrix metadata and `t`; a later `false` from the actual fused call
+    /// (e.g. repack memory budget) is safe because callers fall back to the
+    /// normal materialize-then-matmul path.
+    pub fn matmul_many_rmsnorm_eligible(mats: &[&Mat], cols: usize, t: usize) -> bool {
+        gemm8x8_tq(t) > 0
+            && mats.len() >= 2
+            && cols % 256 == 0
+            && has_avx2()
+            && !env_on("BRR_NO_GEMM8X8")
+            && mats.iter().all(|m| m.cols == cols && matches!(m.data, MatData::Q4K(_)) && m.rows % 8 == 0)
     }
 
     /// Fused RMSNorm + multi-matrix 8x8 Q4_K GEMM over `mats` sharing one
@@ -3531,14 +3575,8 @@ impl Mat {
         }
         assert_eq!(x.len(), t * cols);
         assert_eq!(norm_w.len(), cols);
-        if !(mats.len() >= 2
-            && t >= gemm8x8_min_t()
-            && t % 4 == 0
-            && cols % 256 == 0
-            && has_avx2()
-            && !env_on("BRR_NO_GEMM8X8")
-            && mats.iter().all(|m| matches!(m.data, MatData::Q4K(_)) && m.rows % 8 == 0))
-        {
+        let tq = gemm8x8_tq(t);
+        if !Mat::matmul_many_rmsnorm_eligible(mats, cols, t) {
             return false;
         }
         let mut ws: Vec<&W8> = Vec::with_capacity(mats.len());
@@ -3548,9 +3586,18 @@ impl Mat {
                 None => return false,
             }
         }
-        let xq = XQuant::new_gemm8x8_rmsnorm(x, norm_w, eps, t, cols, pool);
+        let xq = XQuant::new_gemm8x8_rmsnorm(&x[..tq * cols], norm_w, eps, tq, cols, pool);
         let yaddrs: Vec<usize> = ys.iter_mut().map(|y| y.as_mut_ptr() as usize).collect();
-        unsafe { matmul_q4k_gemm8x8_multi(pool, &ws, &yaddrs, &xq, t) };
+        unsafe { matmul_q4k_gemm8x8_multi(pool, &ws, &yaddrs, &xq, tq) };
+        if tq < t {
+            let tail = t - tq;
+            let mut tmp = vec![0f32; tail * cols];
+            crate::model::rmsnorm_rows(&x[tq * cols..], tail, cols, norm_w, eps, &mut tmp);
+            for (m, y) in mats.iter().zip(ys.iter_mut()) {
+                let rows = m.rows;
+                m.matmul_dispatch(&tmp, tail, &mut y[tq * rows..], pool, gemm8x8_min_t(), false);
+            }
+        }
         true
     }
 
@@ -3563,8 +3610,8 @@ impl Mat {
         assert_eq!(gate.len(), t * self.cols);
         assert_eq!(up.len(), t * self.cols);
         assert_eq!(y.len(), t * self.rows);
-        if !(t >= gemm8x8_min_t()
-            && t % 4 == 0
+        let tq = gemm8x8_tq(t);
+        if !(tq > 0
             && self.rows % 8 == 0
             && self.cols % 256 == 0
             && matches!(self.data, MatData::Q4K(_))
@@ -3576,8 +3623,14 @@ impl Mat {
         let Some(w8) = self.w8_with_pool(pool) else {
             return false;
         };
-        let xq = XQuant::new_gemm8x8_silu_mul(gate, up, t, self.cols, pool);
-        unsafe { matmul_q4k_gemm8x8(pool, w8, &xq.actb, &xq, t, y) };
+        let xq = XQuant::new_gemm8x8_silu_mul(&gate[..tq * self.cols], &up[..tq * self.cols], tq, self.cols, pool);
+        unsafe { matmul_q4k_gemm8x8(pool, w8, &xq.actb, &xq, tq, &mut y[..tq * self.rows]) };
+        if tq < t {
+            let tail = t - tq;
+            let mut g = gate[tq * self.cols..].to_vec();
+            silu_mul_par(&mut g, &up[tq * self.cols..], pool);
+            self.matmul_dispatch(&g, tail, &mut y[tq * self.rows..], pool, gemm8x8_min_t(), false);
+        }
         true
     }
 
@@ -7429,12 +7482,17 @@ mod tests {
                     assert_eq!(whole1[i].to_bits(), chunked1[i].to_bits(), "Q4 many[1] split bits t={t} i={i}");
                 }
             }
-            // Panel-regime splits (t%4!=0 chunks >=256). t=1022 is the
-            // fused-panel regime (<2048) whole and split; t=4098 is the
-            // resident panel whole, split into fused-sized chunks
-            // (fused == prebuilt bits are covered by
+            // Tail-regime splits (t%4!=0, t>=256): dispatch now runs the
+            // 8x8 GEMM on the `t&!3` prefix plus generic tail tokens by
+            // default (see `gemm8x8_tq`), so whole-vs-split invariance
+            // holds for splits aligned to multiples of 4 (tile grouping
+            // and tail placement are then identical); unaligned splits
+            // move tail tokens between the 8x8 and generic kernels,
+            // whose groupings differ by a few ulp. The fp32-panel kernels
+            // themselves remain split-invariant at any boundary (direct
+            // calls below; fused == prebuilt bits are covered by
             // `f32_panel_fused_matches_prebuilt_bitwise`).
-            for &(t, splits) in &[(1022usize, &[258usize, 258, 506][..]), (4098, &[2047, 2051])] {
+            for &(t, splits) in &[(1022usize, &[260usize, 260, 502][..]), (4098, &[2048, 2050])] {
                 let x: Vec<f32> = (0..t * cols).map(|_| rnd()).collect();
                 let mut whole = vec![0f32; t * rows];
                 mat.matmul(&x, t, &mut whole, &pool);
@@ -7447,6 +7505,23 @@ mod tests {
                 assert_eq!(off, t);
                 for i in 0..t * rows {
                     assert_eq!(whole[i].to_bits(), chunked[i].to_bits(), "Q4 panel split bits t={t} i={i}");
+                }
+            }
+            // Direct fp32-panel split invariance at unaligned boundaries.
+            {
+                let (t, splits) = (1022usize, &[258usize, 258, 506][..]);
+                let x: Vec<f32> = (0..t * cols).map(|_| rnd()).collect();
+                let mut whole = vec![0f32; t * rows];
+                mat.matmul_f32_panel(&x, t, &mut whole, &pool);
+                let mut chunked = vec![0f32; t * rows];
+                let mut off = 0usize;
+                for &c in splits {
+                    mat.matmul_f32_panel(&x[off * cols..(off + c) * cols], c, &mut chunked[off * rows..(off + c) * rows], &pool);
+                    off += c;
+                }
+                assert_eq!(off, t);
+                for i in 0..t * rows {
+                    assert_eq!(whole[i].to_bits(), chunked[i].to_bits(), "Q4 f32-panel split bits t={t} i={i}");
                 }
             }
         }
@@ -8451,6 +8526,92 @@ mod tests {
             assert_eq!(yg0[i].to_bits(), yr0[i].to_bits(), "many matmul_rmsnorm[0] mismatch at {i}");
             assert_eq!(yg1[i].to_bits(), yr1[i].to_bits(), "many matmul_rmsnorm[1] mismatch at {i}");
         }
+    }
+
+    #[test]
+    fn fused_helpers_tail_matches_unfused() {
+        if !has_avx2() {
+            return;
+        }
+        // Tail must be enabled (default); clear any opt-out a sibling
+        // test may have left, restore MIN_T=64 like the %4==0 test.
+        std::env::remove_var("BRR_NO_GEMM8X8");
+        std::env::remove_var("BRR_NO_GEMM8X8_TAIL");
+        std::env::remove_var("BRR_GEMM8X8_TAIL");
+        std::env::set_var("BRR_GEMM8X8_MIN_T", "64");
+        let mut st = 0x2c3d4e5fu64;
+        let mut rnd = move || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((st >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        };
+        let pool = Pool::new(4);
+        let eps = 1e-5f32;
+        let (rows, cols) = (64usize, 512usize);
+        let mkmat = |rnd: &mut dyn FnMut() -> f32| {
+            let mut data = Vec::new();
+            for _ in 0..rows {
+                let fr: Vec<f32> = (0..cols).map(|_| rnd() * 0.1).collect();
+                data.extend_from_slice(&crate::quant::quantize_q4k_row(&fr));
+            }
+            Mat::from_q4k_quantized(rows, cols, data)
+        };
+        let m0 = mkmat(&mut rnd);
+        let m1 = mkmat(&mut rnd);
+        let w: Vec<f32> = (0..cols).map(|_| 0.5 + rnd().abs()).collect();
+        for t in [65usize, 66, 67, 130] {
+            let x: Vec<f32> = (0..t * cols).map(|_| rnd()).collect();
+            let gate: Vec<f32> = (0..t * cols).map(|_| rnd() * 2.0).collect();
+            let up: Vec<f32> = (0..t * cols).map(|_| rnd() * 2.0).collect();
+            // --- matmul_rmsnorm (single) tail vs unfused ---
+            let mut h = vec![0f32; t * cols];
+            crate::model::rmsnorm_rows(&x, t, cols, &w, eps, &mut h);
+            let mut y_ref = vec![0f32; t * rows];
+            m0.matmul(&h, t, &mut y_ref, &pool);
+            let mut y_got = vec![0f32; t * rows];
+            assert!(m0.matmul_rmsnorm(&x, &w, eps, t, &mut y_got, &pool), "rmsnorm tail should fuse at t={t}");
+            for i in 0..y_ref.len() {
+                assert_eq!(y_got[i].to_bits(), y_ref[i].to_bits(), "matmul_rmsnorm tail mismatch t={t} at {i}");
+            }
+            // --- matmul_many_rmsnorm tail vs unfused ---
+            let mut yr0 = vec![0f32; t * rows];
+            let mut yr1 = vec![0f32; t * rows];
+            Mat::matmul_many(&[&m0, &m1], &h, t, &mut [&mut yr0[..], &mut yr1[..]], &pool);
+            let mut yg0 = vec![0f32; t * rows];
+            let mut yg1 = vec![0f32; t * rows];
+            assert!(Mat::matmul_many_rmsnorm(&[&m0, &m1], &x, &w, eps, t, &mut [&mut yg0[..], &mut yg1[..]], &pool), "many rmsnorm tail should fuse at t={t}");
+            for i in 0..yr0.len() {
+                assert_eq!(yg0[i].to_bits(), yr0[i].to_bits(), "many rmsnorm tail[0] mismatch t={t} at {i}");
+                assert_eq!(yg1[i].to_bits(), yr1[i].to_bits(), "many rmsnorm tail[1] mismatch t={t} at {i}");
+            }
+            // --- matmul_silu_mul tail vs unfused ---
+            let mut g_ref = gate.clone();
+            silu_mul_par(&mut g_ref, &up, &pool);
+            let mut ys_ref = vec![0f32; t * rows];
+            m0.matmul(&g_ref, t, &mut ys_ref, &pool);
+            let mut ys_got = vec![0f32; t * rows];
+            assert!(m0.matmul_silu_mul(&gate, &up, t, &mut ys_got, &pool), "silu tail should fuse at t={t}");
+            for i in 0..ys_ref.len() {
+                assert_eq!(ys_got[i].to_bits(), ys_ref[i].to_bits(), "matmul_silu_mul tail mismatch t={t} at {i}");
+            }
+            // --- gate+up silu pair tail vs unfused ---
+            let mut gg_ref = vec![0f32; t * rows];
+            let mut uu_ref = vec![0f32; t * rows];
+            Mat::matmul_many(&[&m0, &m1], &x, t, &mut [&mut gg_ref[..], &mut uu_ref[..]], &pool);
+            silu_mul_par(&mut gg_ref, &uu_ref, &pool);
+            let mut gg_got = vec![0f32; t * rows];
+            assert!(Mat::matmul_many_gate_silu_mul(&m0, &m1, &x, t, &mut gg_got, &pool), "gate silu pair tail should fuse at t={t}");
+            for i in 0..gg_ref.len() {
+                assert_eq!(gg_got[i].to_bits(), gg_ref[i].to_bits(), "gate silu pair tail mismatch t={t} at {i}");
+            }
+        }
+        // Opt-out restores the false fallback (no writes) for tails.
+        std::env::set_var("BRR_NO_GEMM8X8_TAIL", "1");
+        let t = 65usize;
+        let x: Vec<f32> = (0..t * cols).map(|_| rnd()).collect();
+        let mut y = vec![7f32; t * rows];
+        assert!(!m0.matmul_rmsnorm(&x, &w, eps, t, &mut y, &pool), "tail opt-out must not fuse");
+        assert!(y.iter().all(|&v| v == 7.0), "opt-out must not touch y");
+        std::env::remove_var("BRR_NO_GEMM8X8_TAIL");
     }
 
     #[test]

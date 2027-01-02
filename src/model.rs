@@ -1142,9 +1142,27 @@ impl Model {
     /// Build embeddings for token ids: `[ids.len(), D]`.
     pub fn embed_ids(&self, ids: &[u32]) -> Vec<f32> {
         let d = self.config.n_embd;
-        let mut out = vec![0f32; ids.len() * d];
-        for (i, &id) in ids.iter().enumerate() {
-            self.token_embd.dequant_row(id as usize, &mut out[i * d..(i + 1) * d]);
+        let mut out = uninit_f32_vec(ids.len() * d);
+        let nt = self.pool.threads().min(ids.len().max(1));
+        if ids.len() >= 8 && nt > 1 {
+            let out_addr = out.as_mut_ptr() as usize;
+            let emb = &self.token_embd;
+            self.pool.run(|idx| {
+                if idx >= nt {
+                    return;
+                }
+                let (a, b) = crate::pool::split_range(ids.len(), nt, idx);
+                for i in a..b {
+                    let row = unsafe {
+                        std::slice::from_raw_parts_mut((out_addr as *mut f32).add(i * d), d)
+                    };
+                    emb.dequant_row(ids[i] as usize, row);
+                }
+            });
+        } else {
+            for (i, &id) in ids.iter().enumerate() {
+                self.token_embd.dequant_row(id as usize, &mut out[i * d..(i + 1) * d]);
+            }
         }
         out
     }
@@ -2138,15 +2156,28 @@ impl Model {
             }
             // Post-FFN residual add fused with the NEXT layer's pre-norm
             // (one pool region instead of two back-to-back ones; identical
-            // per-row arithmetic). The next iteration's tap capture reads
-            // only `cur`, which the add half has already completed, and
-            // `h_ready` tells it `h` is already normed. Combined time is
-            // charged to profile slot 13.
+            // per-row arithmetic). When the next attention layer's
+            // matmul_many_rmsnorm path is eligible it fuses the pre-norm
+            // into activation quantization and never reads `h`, so skip the
+            // now-unused norm pass (fallback recomputes it if the fused call
+            // unexpectedly declines). Combined time is charged to slot 13.
             let tp_n = std::time::Instant::now();
             if li + 1 < self.config.n_layer && matches!(self.layers[li + 1].op, OpWeights::Attn(_)) {
-                ensure_len(&mut h_v, t * d);
-                rmsnorm_add_norm_rows_par(&down, t, d, &layer.post_ffn_norm, self.config.eps, &mut *cur, &self.layers[li + 1].attn_norm, &mut h_v[..t * d], &self.pool);
-                h_ready = true;
+                let next_fuses_norm = match &self.layers[li + 1].op {
+                    OpWeights::Attn(aw) => Mat::matmul_many_rmsnorm_eligible(
+                        &[&aw.q_proj, &aw.k_proj, &aw.v_proj, &aw.gate_proj],
+                        d,
+                        t,
+                    ),
+                    _ => false,
+                };
+                if next_fuses_norm {
+                    rmsnorm_add_rows_par(&down, t, d, &layer.post_ffn_norm, self.config.eps, &mut *cur, &self.pool);
+                } else {
+                    ensure_len(&mut h_v, t * d);
+                    rmsnorm_add_norm_rows_par(&down, t, d, &layer.post_ffn_norm, self.config.eps, &mut *cur, &self.layers[li + 1].attn_norm, &mut h_v[..t * d], &self.pool);
+                    h_ready = true;
+                }
             } else {
                 rmsnorm_add_rows_par(&down, t, d, &layer.post_ffn_norm, self.config.eps, &mut *cur, &self.pool);
             }

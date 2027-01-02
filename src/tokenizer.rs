@@ -906,6 +906,56 @@ fn build_merge_table(
     Ok((merges, mr.pos))
 }
 
+/// Incremental streaming decoder for an append-only token-id sequence.
+///
+/// Decoding the whole generated sequence on every token is O(L^2) work; the
+/// state here remembers the last id index whose decoded bytes ended on a
+/// stable UTF-8 boundary and re-decodes only the small unstable tail. A
+/// trailing U+FFFD is held back (it may be an incomplete multi-byte sequence
+/// split across token byte spans), matching the previous
+/// `decode(&ids).trim_end_matches('\u{FFFD}')` streaming behavior exactly.
+#[derive(Clone, Debug, Default)]
+pub struct StreamDecoder {
+    start: usize,
+    emitted_in_segment: usize,
+}
+
+impl StreamDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.start = 0;
+        self.emitted_in_segment = 0;
+    }
+
+    /// Decode any newly appended ids and return the newly stable suffix.
+    pub fn push(&mut self, tok: &Tokenizer, ids: &[u32]) -> String {
+        if ids.len() < self.start {
+            self.reset();
+        }
+        if self.start >= ids.len() {
+            return String::new();
+        }
+        let sub = tok.decode(&ids[self.start..], true);
+        let held = sub.ends_with('\u{FFFD}');
+        let stable = if held { sub.trim_end_matches('\u{FFFD}') } else { sub.as_str() };
+        let piece = if stable.len() > self.emitted_in_segment {
+            stable[self.emitted_in_segment..].to_string()
+        } else {
+            String::new()
+        };
+        if held {
+            self.emitted_in_segment = stable.len();
+        } else {
+            self.start = ids.len();
+            self.emitted_in_segment = 0;
+        }
+        piece
+    }
+}
+
 pub struct Tokenizer {
     /// All raw token strings packed contiguously (normal tokens are in GPT-2
     /// byte-level unicode form; added tokens are literal). `spans[id]` is the
@@ -2084,5 +2134,32 @@ mod tests {
         assert_eq!(tk.decode(&[], false), "");
         // Bytes are concatenated across tokens before UTF-8 validation.
         assert_eq!(tk.decode(&[138, 132], false), "ſ");
+
+        // Incremental streaming decode must equal the old full-decode
+        // prefix-stripped behavior at every step (including tokens that
+        // split a multi-byte character across byte spans, and a held-back
+        // trailing U+FFFD that later becomes part of a complete char).
+        for &(text, ids) in REF_CASES {
+            let mut dec = StreamDecoder::new();
+            let mut acc = String::new();
+            for n in 1..=ids.len() {
+                let piece = dec.push(&tk, &ids[..n]);
+                acc.push_str(&piece);
+                let full = tk.decode(&ids[..n], true);
+                let want = full.trim_end_matches('\u{FFFD}');
+                assert_eq!(acc, want, "incremental decode mismatch at {n} for {text:?}");
+            }
+        }
+        {
+            let ids = [138u32, 132, 73, 138, 132];
+            let mut dec = StreamDecoder::new();
+            let mut acc = String::new();
+            for n in 1..=ids.len() {
+                acc.push_str(&dec.push(&tk, &ids[..n]));
+                let full = tk.decode(&ids[..n], true);
+                let want = full.trim_end_matches('\u{FFFD}');
+                assert_eq!(acc, want, "incremental split-char mismatch at {n}");
+            }
+        }
     }
 }
