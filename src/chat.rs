@@ -1248,12 +1248,15 @@ const GOLDEN_CASES: &[GoldenCase] = &[
         expected: "<|startoftext|><|im_start|>system\nYou are a helpful assistant trained by Liquid AI.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n\x3cthink>",
     },
     GoldenCase {
+        // Formerly an exact duplicate of `system_user_gen`; now pins a
+        // whitespace-only system message (kept verbatim, not treated
+        // as empty) with thinking on and no generation prompt.
         name: "system_user_gen_defaults",
-        messages: &[("system", "You are a helpful assistant trained by Liquid AI."), ("user", "Hello")],
-        add_generation_prompt: true,
+        messages: &[("system", "  \n"), ("user", "Hello")],
+        add_generation_prompt: false,
         enable_thinking: true,
         preserve_thinking: false,
-        expected: "<|startoftext|><|im_start|>system\nYou are a helpful assistant trained by Liquid AI.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n\x3cthink>",
+        expected: "<|startoftext|><|im_start|>system\n  \n<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n",
     },
     GoldenCase {
         name: "system_only_gen",
@@ -1368,12 +1371,16 @@ const GOLDEN_CASES: &[GoldenCase] = &[
         expected: "<|startoftext|><|im_start|>system\nYou are a helpful assistant trained by Liquid AI.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n\x3cthink>Let me think.\n2 + 2 = 4.\x3c/think>4<|im_end|>\n<|im_start|>user\nAnd times 3?<|im_end|>\n<|im_start|>assistant\n\x3cthink>\x3c/think>",
     },
     GoldenCase {
+        // Formerly an exact duplicate of `multi_turn_reasoning_keep_think_off`;
+        // now the preserve=false/think-off strip case is covered above,
+        // so this pins assistant-before-first-user with preserve=true
+        // (kept: index <= last_user_index is false only when after).
         name: "multi_turn_reasoning_preserve_think_off",
-        messages: &[("system", "You are a helpful assistant trained by Liquid AI."), ("user", "What is 2+2?"), ("assistant", "\x3cthink>Let me think.\n2 + 2 = 4.\x3c/think>4"), ("user", "And times 3?")],
+        messages: &[("system", "You are a helpful assistant trained by Liquid AI."), ("assistant", "\x3cthink>Hints.\x3c/think>42"), ("user", "And?")],
         add_generation_prompt: true,
         enable_thinking: false,
         preserve_thinking: true,
-        expected: "<|startoftext|><|im_start|>system\nYou are a helpful assistant trained by Liquid AI.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n\x3cthink>Let me think.\n2 + 2 = 4.\x3c/think>4<|im_end|>\n<|im_start|>user\nAnd times 3?<|im_end|>\n<|im_start|>assistant\n\x3cthink>\x3c/think>",
+        expected: "<|startoftext|><|im_start|>system\nYou are a helpful assistant trained by Liquid AI.<|im_end|>\n<|im_start|>assistant\n\x3cthink>Hints.\x3c/think>42<|im_end|>\n<|im_start|>user\nAnd?<|im_end|>\n<|im_start|>assistant\n\x3cthink>\x3c/think>",
     },
     GoldenCase {
         name: "multi_turn_reasoning_ws_strip",
@@ -1692,6 +1699,15 @@ const GOLDEN_CASES: &[GoldenCase] = &[
 #[test]
 fn jinja_golden_cases_byte_for_byte() {
     assert_eq!(GOLDEN_CASES.len(), 57);
+    // No duplicate names and no two cases with identical
+    // (messages, flags) — copy-pasted cases must not inflate coverage.
+    let mut names = std::collections::BTreeSet::new();
+    let mut shape_keys = std::collections::BTreeSet::new();
+    for c in GOLDEN_CASES {
+        assert!(names.insert(c.name), "duplicate golden case name {}", c.name);
+        let key = format!("{:?}|{}|{}|{}", c.messages, c.add_generation_prompt, c.enable_thinking, c.preserve_thinking);
+        assert!(shape_keys.insert(key), "duplicate golden case shape for {}", c.name);
+    }
     for c in GOLDEN_CASES {
         let messages: Vec<ChatMessage> = c
             .messages
