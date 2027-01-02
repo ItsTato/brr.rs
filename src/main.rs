@@ -1393,9 +1393,14 @@ struct ActiveMeta {
     /// Image admission: excluded from finished-KV retention (its
     /// embeddings are not determined by token ids alone).
     has_images: bool,
-    /// Text already emitted as `Token` events (stable prefix of the
-    /// decoded output, trailing U+FFFD held back for split chars).
-    sent_text: String,
+    /// Decoded text already emitted as `Token` events, tracked
+    /// separately for the reasoning and answer phases (stable prefixes
+    /// of each phase's decoded ids, trailing U+FFFD held back). A single
+    /// shared tracker breaks at the </think> boundary: the answer
+    /// prefix can never match the reasoning-prefixed stream, so answer
+    /// tokens pile up and flush as one chunk at `Done`.
+    sent_reasoning: String,
+    sent_answer: String,
     reply: std::sync::mpsc::Sender<Result<ServeEvent, String>>,
 }
 
@@ -3332,12 +3337,19 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                     } else if states.len() < max_seqs {
                         states.push(SeqState::clone_from_model(&model));
                         let first_full = tok.decode(&[first], true);
-                        let sent_text = first_full.trim_end_matches('\u{FFFD}').to_string();
+                        let first_stable = first_full.trim_end_matches('\u{FFFD}').to_string();
                         let reply_tx = p.reply.clone();
                         let streaming = p.streaming;
                         let is_close = think_close_id == Some(first);
                         let in_think = p.thinking && !is_close;
                         let reasoning_ids: Vec<u32> = if in_think { vec![first] } else { Vec::new() };
+                        let (sent_reasoning, sent_answer) = if in_think {
+                            (first_stable.clone(), String::new())
+                        } else if is_close {
+                            (String::new(), String::new())
+                        } else {
+                            (String::new(), first_stable.clone())
+                        };
                         metas.push(ActiveMeta {
                             pending: first,
                             out_ids: vec![first],
@@ -3351,11 +3363,12 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                             answer_started: false,
                             reasoning_ids,
                             has_images: p.has_images,
-                            sent_text: sent_text.clone(),
+                            sent_reasoning,
+                            sent_answer,
                             reply: p.reply,
                         });
-                        if streaming && !sent_text.is_empty() && !is_close {
-                            let _ = reply_tx.send(Ok(ServeEvent::Token(sent_text, in_think)));
+                        if streaming && !first_stable.is_empty() && !is_close {
+                            let _ = reply_tx.send(Ok(ServeEvent::Token(first_stable, in_think)));
                         }
                         if prefill_log {
                             eprintln!("[chunked] t={:.2}s admission complete ({} tok prefilled, actives={})", serve_t0.elapsed().as_secs_f64(), p.prompt_ids.len(), metas.len());
@@ -3433,19 +3446,29 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                                 metas[b].answer_started = true;
                             }
                         }
-                        if metas[b].streaming {
-                            let full = tok.decode(&metas[b].out_ids, true);
+                        if metas[b].streaming && !is_close {
+                            // Emit the new stable suffix of the *current
+                            // phase's* decoded stream (reasoning ids while
+                            // in think, answer ids after). The close
+                            // token's own "</think>" text never enters
+                            // either phase stream.
+                            let phase_ids: &[u32] = if reasoning_piece {
+                                &metas[b].reasoning_ids
+                            } else {
+                                let apos = metas[b].out_ids.iter().position(|&id| Some(id) == think_close_id);
+                                match apos {
+                                    Some(i) => &metas[b].out_ids[i + 1..],
+                                    None => &metas[b].out_ids[..],
+                                }
+                            };
+                            let full = tok.decode(phase_ids, true);
                             let stable = full.trim_end_matches('\u{FFFD}');
-                            if let Some(piece) = stable.strip_prefix(&metas[b].sent_text) {
+                            let sent = if reasoning_piece { &mut metas[b].sent_reasoning } else { &mut metas[b].sent_answer };
+                            if let Some(piece) = stable.strip_prefix(sent.as_str()) {
                                 if !piece.is_empty() {
                                     let piece = piece.to_string();
-                                    metas[b].sent_text = stable.to_string();
-                                    // The close token's own piece is the
-                                    // literal "</think>" text (not in the
-                                    // detokenizer skip set): never emit it.
-                                    if !is_close {
-                                        let _ = metas[b].reply.send(Ok(ServeEvent::Token(piece, reasoning_piece)));
-                                    }
+                                    *sent = stable.to_string();
+                                    let _ = metas[b].reply.send(Ok(ServeEvent::Token(piece, reasoning_piece)));
                                 }
                             }
                         }
@@ -3487,7 +3510,22 @@ fn cmd_serve(c: &Common, tok_handle: std::thread::JoinHandle<Result<Tokenizer, S
                 }
                 let text = tok.decode(&meta.out_ids, true);
                 if meta.streaming {
-                    if let Some(piece) = text.strip_prefix(&meta.sent_text) {
+                    // Final flush of any unsent tail in the phase the
+                    // sequence ended in (held back only by a split-char
+                    // U+FFFD or an empty suffix).
+                    let (phase_text, sent) = if meta.in_think {
+                        (tok.decode(&meta.reasoning_ids, true), &meta.sent_reasoning)
+                    } else if meta.thinking {
+                        let apos = meta.out_ids.iter().position(|&id| Some(id) == think_close_id);
+                        let aids: &[u32] = match apos {
+                            Some(i) => &meta.out_ids[i + 1..],
+                            None => &[],
+                        };
+                        (tok.decode(aids, true), &meta.sent_answer)
+                    } else {
+                        (text.clone(), &meta.sent_answer)
+                    };
+                    if let Some(piece) = phase_text.strip_prefix(sent.as_str()) {
                         if !piece.is_empty() {
                             let _ = meta.reply.send(Ok(ServeEvent::Token(piece.to_string(), meta.in_think)));
                         }
